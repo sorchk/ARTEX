@@ -346,6 +346,7 @@ export function FindingsTab({ taskId }: { taskId: string }) {
         }}
         contextTask={taskId}
         reviewRefreshKey={reviewRefreshKey}
+        viewStateKey={`taskFindings.own.${taskId}`}
       />
       {[
         ...new Set(
@@ -370,6 +371,7 @@ export function FindingsTab({ taskId }: { taskId: string }) {
             }}
             contextTask={taskId}
             readOnly
+            viewStateKey={`taskFindings.inherited.${taskId}.${source}`}
           />
         </div>
       ))}
