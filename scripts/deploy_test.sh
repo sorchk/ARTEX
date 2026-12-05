@@ -159,6 +159,30 @@ case "${1:-}" in
         fi
         exit 0 ;;
     esac ;;
+  network)
+    # $STATE/networks lines: "<id> <name> <subnet> <gateway>"
+    sub="${2:-}"; shift 2 || true
+    case "$sub" in
+      ls) [ -f "$STATE/networks" ] && awk '{print $1}' "$STATE/networks"; exit 0 ;;
+      inspect)
+        fmt=""
+        if [ "${1:-}" = "-f" ] || [ "${1:-}" = "--format" ]; then fmt="$2"; shift 2; fi
+        key="${1:-}"
+        if [ "${2:-}" = "--format" ]; then fmt="$3"; fi
+        line="$( [ -f "$STATE/networks" ] && awk -v k="$key" '$1==k || $2==k' "$STATE/networks" | head -n 1 || true)"
+        [ -n "$line" ] || exit 1
+        set -- $line
+        case "$fmt" in
+          *Gateway*) printf '%s|%s \n' "$3" "$4" ;;
+          *.Name*)   printf '%s\n' "$2" ;;
+          *.Id*)     printf '%s\n' "$1" ;;
+          *Subnet*)  printf '%s \n' "$3" ;;
+        esac
+        exit 0 ;;
+    esac
+    exit 0 ;;
+  images)
+    exit 0 ;;
   ps)
     echo "cid-sbx-1"
     exit 0 ;;
@@ -209,6 +233,17 @@ esac
 exit 0
 STUB
 chmod +x "$BIN_STUB/docker"
+
+cat > "$BIN_STUB/ip" <<'STUB'
+#!/usr/bin/env bash
+STATE="$ARTEX_TEST_STUB_STATE"
+case "$*" in
+  *addr*)  [ -f "$STATE/ip_addr" ] && cat "$STATE/ip_addr" ;;
+  *route*) [ -f "$STATE/ip_route" ] && cat "$STATE/ip_route" ;;
+esac
+exit 0
+STUB
+chmod +x "$BIN_STUB/ip"
 
 cat > "$BIN_STUB/curl" <<'STUB'
 #!/usr/bin/env bash
@@ -340,5 +375,137 @@ fi
 assert_contains "$TMP_DIR/legacy-en.err" "Detected legacy single-container" "en error mentions legacy compose"
 assert_contains "$TMP_DIR/legacy-en.err" "RuoJi6/ARTEX/v0.3.35/docker-compose.yml" "en error includes exact sync URL"
 pass "legacy docker-compose.yml rejection + compose snapshot backup"
+
+# 4. Sandbox subnet auto-selection (no manual .env editing required)
+(
+  # shellcheck source=scripts/deploy-lib.sh
+  . "$REPO_ROOT/scripts/deploy-lib.sh"
+  cidr_overlaps 172.30.0.0/16 172.30.5.0/24 || fail "172.30/16 should overlap 172.30.5/24"
+  cidr_overlaps 172.30.0.0/16 10.0.0.0/8 && fail "172.30/16 must not overlap 10/8"
+  cidr_overlaps 10.230.0.0/16 10.0.0.0/8 || fail "10.230/16 should overlap 10/8"
+  cidr_overlaps 172.30.0.0/16 172.30.9.9 || fail "host route /32 inside subnet should overlap"
+  cidr_overlaps 172.30.0.0/16 fd00::/64 && fail "IPv6 entries must be ignored"
+  assert_eq "$(cidr_first_host 192.168.50.0/24)" "192.168.50.1" "first host of /24"
+  assert_eq "$(cidr_first_host 10.230.0.0/16)" "10.230.0.1" "first host of /16"
+)
+
+SUBNET_DIR="$TMP_DIR/subnet"
+mkdir -p "$SUBNET_DIR"
+reset_net_state() { rm -f "$STATE_STUB/networks" "$STATE_STUB/ip_addr" "$STATE_STUB/ip_route"; : > "$SUBNET_DIR/.env"; }
+subnet_of() { (cd "$SUBNET_DIR" && . "$REPO_ROOT/scripts/deploy-lib.sh" && env_get "$1" .env); }
+run_ensure() { (cd "$SUBNET_DIR" && . "$REPO_ROOT/scripts/deploy-lib.sh" && ensure_sandbox_subnet .env) 2>"$TMP_DIR/subnet.err"; }
+
+# 4a. No conflict -> keep default, .env untouched
+reset_net_state
+printf '2: eth2    inet 127.0.0.1/8 scope global eth2\n3: eth3    inet 10.211.55.18/24 scope global eth3\n' > "$STATE_STUB/ip_addr"
+printf 'default via 10.211.55.1 dev eth0\n10.211.55.0/24 dev eth0 proto kernel\nlocal 127.0.0.1 dev lo table local\n' > "$STATE_STUB/ip_route"
+printf 'n1 bridge 172.17.0.0/16 172.17.0.1\n' > "$STATE_STUB/networks"
+run_ensure
+assert_eq "$(subnet_of ARTEX_SANDBOX_SUBNET)" "" "no conflict keeps default subnet (no .env entry)"
+
+# 4b. Host LAN uses 172.30.x -> auto switch to 10.230.0.0/16
+reset_net_state
+printf '2: eth2    inet 192.168.1.20/24 scope global eth2\n3: eth3    inet 172.30.8.15/16 scope global eth3\n' > "$STATE_STUB/ip_addr"
+run_ensure
+assert_eq "$(subnet_of ARTEX_SANDBOX_SUBNET)" "10.230.0.0/16" "LAN conflict switches subnet"
+assert_eq "$(subnet_of ARTEX_SANDBOX_GATEWAY)" "10.230.0.1" "LAN conflict sets matching gateway"
+assert_contains "$TMP_DIR/subnet.err" "10.230.0.0/16" "subnet switch is reported to the user"
+
+# 4c. Another Docker project owns 172.30 and a VPN route covers 10.230/16 -> skip both
+reset_net_state
+printf 'n1 other_net 172.30.0.0/16 172.30.0.1\n' > "$STATE_STUB/networks"
+printf '10.230.0.0/16 dev tun0\n' > "$STATE_STUB/ip_route"
+run_ensure
+assert_eq "$(subnet_of ARTEX_SANDBOX_SUBNET)" "10.231.0.0/16" "skips Docker network and VPN route conflicts"
+
+# 4d. Existing artex-sandbox network -> reuse its subnet, never renumber on upgrade
+reset_net_state
+printf 'nsbx artex-sandbox 10.233.0.0/16 10.233.0.1\n' > "$STATE_STUB/networks"
+printf '10.233.0.0/16 dev br-x proto kernel\n' > "$STATE_STUB/ip_route"
+run_ensure
+assert_eq "$(subnet_of ARTEX_SANDBOX_SUBNET)" "10.233.0.0/16" "reuses existing sandbox network subnet"
+assert_eq "$(subnet_of ARTEX_SANDBOX_GATEWAY)" "10.233.0.1" "reuses existing sandbox network gateway"
+reset_net_state
+printf 'nsbx artex-sandbox 172.30.0.0/16 172.30.0.1\n' > "$STATE_STUB/networks"
+printf '172.30.0.0/16 dev br-x proto kernel\n' > "$STATE_STUB/ip_route"
+run_ensure
+assert_eq "$(subnet_of ARTEX_SANDBOX_SUBNET)" "" "existing default sandbox network keeps .env untouched"
+
+# 4e. User-specified subnet is respected; missing gateway is filled in
+reset_net_state
+printf 'ARTEX_SANDBOX_SUBNET=192.168.77.0/24\n' > "$SUBNET_DIR/.env"
+printf '2: eth2    inet 192.168.77.5/24 scope global eth2\n' > "$STATE_STUB/ip_addr"
+run_ensure
+assert_eq "$(subnet_of ARTEX_SANDBOX_SUBNET)" "192.168.77.0/24" "user subnet is kept"
+assert_eq "$(subnet_of ARTEX_SANDBOX_GATEWAY)" "192.168.77.1" "missing gateway derived from user subnet"
+reset_net_state
+pass "sandbox subnet auto-selection"
+
+# 5. Rollback when the snapshot has no gateway image (upgrade from a pre-gateway deployment)
+RB="$TMP_DIR/rb-nogw"
+mkdir -p "$RB"
+snap="20261205-020108-upgrade"
+printf 'sha256:rbartex\n' > "$STATE_STUB/images/artex-rollback_artex_${snap}"
+printf 'sha256:gw0335\n' > "$STATE_STUB/images/ruoji6_artex-gateway_v0.3.35"
+rm -f "$STATE_STUB/images/ruoji6_artex-gateway_latest"
+printf 'ARTEX_IMAGE=ruoji6/artex\nARTEX_TAG=v0.3.35\nARTEX_GATEWAY_IMAGE=ruoji6/artex-gateway\n' > "$RB/.env"
+cat > "$RB/meta.env" <<META
+ARTEX_IMAGE_REF=ruoji6/artex:v0.3.34
+ARTEX_ROLLBACK_TAG=artex-rollback/artex:${snap}
+GATEWAY_IMAGE_REF=
+GATEWAY_ROLLBACK_TAG=
+SANDBOX_IMAGE_REF=
+SANDBOX_ROLLBACK_TAG=
+META
+(cd "$RB" && . "$REPO_ROOT/scripts/deploy-lib.sh" && restore_snapshot_images meta.env) >/dev/null 2>&1
+assert_eq "$(cd "$RB" && . "$REPO_ROOT/scripts/deploy-lib.sh" && env_get ARTEX_TAG .env)" "$snap" "rollback pins snapshot tag"
+assert_eq "$(cd "$RB" && . "$REPO_ROOT/scripts/deploy-lib.sh" && env_get ARTEX_GATEWAY_IMAGE .env)" "artex-rollback/gateway" "gateway repo pinned to local rollback image"
+assert_eq "$(cat "$STATE_STUB/images/artex-rollback_gateway_${snap}" 2>/dev/null)" "sha256:gw0335" "gateway rollback tag points at local v0.3.35 image (not :latest)"
+grep -q 'up -d --remove-orphans --no-build' "$REPO_ROOT/scripts/deploy-lib.sh" || fail "rollback compose up must use --no-build"
+pass "rollback without gateway snapshot falls back to local target-version gateway"
+
+# 6. Internal network has a fixed name that sorts before the sandbox network
+#    (Docker picks the default route / published-port target by network name order).
+awk '/^networks:/{n=1} n && /^  artex-internal:/{f=1} f && /name: artex-internal/{ok=1} END{exit !ok}' "$REPO_ROOT/docker-compose.yml" \
+  || fail "docker-compose.yml must pin networks.artex-internal.name: artex-internal"
+first="$(printf 'artex-sandbox\nartex-internal\n' | LC_ALL=C sort | head -n 1)"
+assert_eq "$first" "artex-internal" "artex-internal sorts before default sandbox network name"
+WARN_DIR="$TMP_DIR/netname"; mkdir -p "$WARN_DIR"
+printf 'ARTEX_SANDBOX_NETWORK=aaa-sandbox\nPOSTGRES_PASSWORD=x\n' > "$WARN_DIR/.env"
+(cd "$WARN_DIR" && . "$REPO_ROOT/scripts/deploy-lib.sh" && prepare_env_for_docker v0.3.35 .env) >/dev/null 2>"$TMP_DIR/netname.err" || true
+assert_contains "$TMP_DIR/netname.err" "aaa-sandbox" "warns when custom sandbox network sorts before artex-internal"
+pass "fixed internal network name keeps :8787 off the sandbox bridge"
+
+# 7. git pull that updates the upgrade scripts re-executes update.sh with the new version (once)
+UPSTREAM="$TMP_DIR/upstream"; CLONE="$TMP_DIR/clone"
+mkdir -p "$UPSTREAM/scripts"
+cp "$REPO_ROOT/update.sh" "$REPO_ROOT/install.sh" "$REPO_ROOT/.env.example" "$REPO_ROOT/docker-compose.yml" "$UPSTREAM/"
+cp "$REPO_ROOT/scripts/deploy-lib.sh" "$REPO_ROOT/scripts/artex-sandbox-firewall.sh" "$UPSTREAM/scripts/"
+(
+  cd "$UPSTREAM" && git init -q -b main && git config user.email t@t && git config user.name t
+  git add -A && git commit -qm base
+)
+git clone -q "$UPSTREAM" "$CLONE"
+cat > "$CLONE/.env" <<'ENV'
+ARTEX_IMAGE=ruoji6/artex
+ARTEX_TAG=v0.3.32
+POSTGRES_PASSWORD=pw
+ENV
+mkdir -p "$CLONE/data"
+(
+  cd "$UPSTREAM"
+  printf '\nprintf "REEXEC_NEW_LIB_LOADED\\n" >&2\n' >> scripts/deploy-lib.sh
+  git commit -qam "new deploy-lib"
+)
+printf 'ok\n' > "$STATE_STUB/health_mode"
+( cd "$CLONE" && ARTEX_LANG=en ./update.sh --upgrade --tag v0.3.35 --yes ) >"$TMP_DIR/reexec.out" 2>&1 || { cat "$TMP_DIR/reexec.out"; fail "update.sh with self re-exec failed"; }
+assert_contains "$TMP_DIR/reexec.out" "Upgrade scripts changed; re-running" "update.sh announces re-exec after git pull"
+assert_eq "$(grep -c REEXEC_NEW_LIB_LOADED "$TMP_DIR/reexec.out")" "1" "new deploy-lib loaded exactly once (re-exec, no loop)"
+assert_eq "$(cd "$CLONE" && . ./scripts/deploy-lib.sh 2>/dev/null && env_get ARTEX_TAG .env)" "v0.3.35" "re-executed run still applies requested tag"
+# No script changes upstream -> no re-exec
+( cd "$UPSTREAM" && echo "doc" > NOTES.md && git add NOTES.md && git commit -qm docs )
+( cd "$CLONE" && ARTEX_LANG=en ./update.sh --upgrade --tag v0.3.35 --yes ) >"$TMP_DIR/reexec2.out" 2>&1 || { cat "$TMP_DIR/reexec2.out"; fail "update.sh second run failed"; }
+grep -q "re-running" "$TMP_DIR/reexec2.out" && fail "must not re-exec when scripts are unchanged"
+pass "update.sh re-executes itself once when git pull updates the upgrade scripts"
 
 echo "ALL DEPLOY/UPGRADE/ROLLBACK TESTS PASSED"

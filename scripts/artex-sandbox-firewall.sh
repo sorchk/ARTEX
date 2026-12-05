@@ -16,7 +16,14 @@ sandbox_net="${ARTEX_SANDBOX_NETWORK:-artex-sandbox}"
 tun_dev="${ARTEX_GATEWAY_TUN:-artex-tun0}"
 tun_table="${ARTEX_GATEWAY_ROUTE_TABLE:-218}"
 tun_prio="${ARTEX_GATEWAY_RULE_PRIO:-218}"
-sandbox_subnet="${ARTEX_SANDBOX_SUBNET:-172.30.0.0/16}"
+sandbox_subnet="${ARTEX_SANDBOX_SUBNET:-}"
+if [ -z "$sandbox_subnet" ] && command -v docker >/dev/null 2>&1; then
+  # install.sh / update.sh may auto-pick a non-default subnet; read the real one from Docker.
+  for s in $(docker network inspect "$sandbox_net" --format '{{range .IPAM.Config}}{{.Subnet}} {{end}}' 2>/dev/null || true); do
+    case "$s" in *:*) ;; */*) sandbox_subnet="$s"; break ;; esac
+  done
+fi
+sandbox_subnet="${sandbox_subnet:-172.30.0.0/16}"
 
 if [ "${1:-}" = "--cleanup" ]; then
   # Best-effort removal of residual gateway chains, policy routing, and DOCKER-USER rules.
@@ -93,8 +100,10 @@ if [ -n "$artex_ct" ]; then
   fi
 fi
 
-# Compose prefixes the internal network with the project name.
-internal_net=$(docker network ls --format '{{.Name}}' | awk '/artex-internal$/ {print; exit}')
+# The internal network is named artex-internal; older deployments used the
+# compose project prefix (<project>_artex-internal). Prefer the exact name.
+internal_net=$(docker network ls --format '{{.Name}}' | awk '$0 == "artex-internal" {print; exit}')
+[ -n "$internal_net" ] || internal_net=$(docker network ls --format '{{.Name}}' | awk '/artex-internal$/ {print; exit}')
 if [ -n "$internal_net" ]; then
   internal_cidr=$(docker network inspect "$internal_net" --format '{{(index .IPAM.Config 0).Subnet}}')
   if [ -n "$internal_cidr" ]; then
