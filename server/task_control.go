@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -32,6 +33,35 @@ type intentControlResult struct {
 type parsedTaskID struct {
 	id    string
 	valid bool
+}
+
+// Stable machine codes for the reasons a resume/reopen request can be
+// refused. They travel next to the human readable message so the web UI can
+// localize the reason instead of matching on Chinese text.
+const (
+	codeTaskResumeNoOpenWork = "task_resume_no_open_work"
+	codeTaskResumeRunning    = "task_resume_running"
+	codeTaskResumeQueued     = "task_resume_queued"
+	codeTaskResumeDeleting   = "task_resume_deleting"
+)
+
+// resumeRejectionError is a refusal that carries a stable code in addition to
+// the message shown to the operator and to agents.
+type resumeRejectionError struct {
+	code    string
+	message string
+}
+
+func (e *resumeRejectionError) Error() string { return e.message }
+
+// resumeRejectionCode returns the stable code of a resume refusal, or "" when
+// the error is unrelated to resume semantics.
+func resumeRejectionCode(err error) string {
+	var rejection *resumeRejectionError
+	if errors.As(err, &rejection) {
+		return rejection.code
+	}
+	return ""
 }
 
 // normalizeBatchTaskIDs trims, canonicalizes and de-duplicates the ids of one
@@ -209,10 +239,10 @@ func (s *Server) resumeOrReopenTask(t *Task, cause error) (taskControlResult, er
 			return s.applyTaskControlWithCause(t, "resume", cause)
 		}
 		if lifecycle.Queued {
-			return out, fmt.Errorf("任务当前已在排队等待运行，无需恢复")
+			return out, &resumeRejectionError{code: codeTaskResumeQueued, message: "任务当前已在排队等待运行，无需恢复"}
 		}
 		if s.engine.Started(t.ID) {
-			return out, fmt.Errorf("任务当前正在运行，无需恢复")
+			return out, &resumeRejectionError{code: codeTaskResumeRunning, message: "任务当前正在运行，无需恢复"}
 		}
 		mode := s.resumeAdmissionMode(t)
 		queued, err := s.admitTask(t, mode)
@@ -225,13 +255,13 @@ func (s *Server) resumeOrReopenTask(t *Task, cause error) (taskControlResult, er
 	}
 
 	if !s.engine.beginTaskOperation(t.ID) {
-		return out, fmt.Errorf("任务正在删除，无法恢复")
+		return out, &resumeRejectionError{code: codeTaskResumeDeleting, message: "任务正在删除，无法恢复"}
 	}
 	defer s.engine.decInflight(t.ID)
 
 	current, exists := s.m.Task(t.ID)
 	if !exists || current != t || s.engine.IsDeleting(t.ID) {
-		return out, fmt.Errorf("任务正在删除，无法恢复")
+		return out, &resumeRejectionError{code: codeTaskResumeDeleting, message: "任务正在删除，无法恢复"}
 	}
 	lifecycle = t.lifecycleSnapshot()
 	if !isTerminalStatus(lifecycle.Status) {
@@ -257,7 +287,10 @@ func (s *Server) resumeOrReopenTask(t *Task, cause error) (taskControlResult, er
 		if gErr == nil && len(goals) == 0 && lifecycle.FirstRunAt == 0 {
 			mode = "bootstrap"
 		} else {
-			return out, fmt.Errorf("任务所有目标均已达成且没有待执行(open)的意图，无法直接恢复；请先通过 set_goals/set_task_goals 新增目标，或通过 add_intent/add_task_intent 下发新意图（系统会自动将任务拉回运行态）")
+			return out, &resumeRejectionError{
+				code:    codeTaskResumeNoOpenWork,
+				message: "任务所有目标均已达成且没有待执行(open)的意图，无法直接恢复；请先通过 set_goals/set_task_goals 新增目标，或通过 add_intent/add_task_intent 下发新意图（系统会自动将任务拉回运行态）",
+			}
 		}
 	}
 	queued, err := s.admitTask(t, mode)

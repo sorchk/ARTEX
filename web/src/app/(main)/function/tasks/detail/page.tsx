@@ -4,7 +4,16 @@ import * as React from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 
-import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CheckIcon, CircleAlertIcon, PauseIcon, PlayIcon } from "lucide-react";
+import {
+  ArchiveIcon,
+  ArrowLeftIcon,
+  BrainIcon,
+  CheckIcon,
+  CircleAlertIcon,
+  PauseIcon,
+  PlayIcon,
+  RotateCcwIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { IntelligencePanel } from "@/components/intelligence-panel";
@@ -39,6 +48,8 @@ import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { taskError } from "@/i18n/task-runtime";
+import { useLiveTranslation } from "@/i18n/use-live-translation";
 import { type UITranslate, useUITranslation } from "@/i18n/use-ui-translation";
 import { api } from "@/lib/api";
 import type { LLMProfile, Task } from "@/lib/types";
@@ -300,6 +311,7 @@ function TaskWorkerControl({ task, onUpdated }: { task: Task; onUpdated: (task: 
 
 function TaskDetailInner() {
   const { ui, liveUI } = useUITranslation();
+  const { liveT } = useLiveTranslation();
 
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -319,6 +331,7 @@ function TaskDetailInner() {
   const [pendingAgentNames, setPendingAgentNames] = React.useState<string[]>([]);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
+  const [resuming, setResuming] = React.useState(false);
 
   React.useEffect(() => {
     api
@@ -419,6 +432,22 @@ function TaskDetailInner() {
     } catch (error) {
       toast.error(ui("screen.fa7db0fef1c788", { v0: (error as Error).message }));
       setArchiving(false);
+    }
+  }
+
+  // 终态任务(done/failed/timeout)的原地重开:后端在仍有 open 目标或 open 意图时
+  // 把任务拉回 running/queued,否则返回 409 并说明原因。
+  async function resumeTask() {
+    if (!task || resuming) return;
+    setResuming(true);
+    try {
+      await api.resumeTask(task.id);
+      toast.success(ui("screen.97440ba0107053"));
+      load();
+    } catch (error) {
+      toast.error(ui("screen.b50e3ec91f5284", { v0: taskError(error, liveT) }));
+    } finally {
+      setResuming(false);
     }
   }
 
@@ -540,6 +569,28 @@ function TaskDetailInner() {
             {controlIcon}
             {controlLabel}
           </Button>
+          {terminal && (
+            <AlertDialog>
+              <AlertDialogTrigger asChild>
+                <Button size="sm" variant="outline" disabled={resuming}>
+                  <RotateCcwIcon data-icon="inline-start" />
+                  {ui("screen.d23ca20596ea97")}
+                </Button>
+              </AlertDialogTrigger>
+              <AlertDialogContent>
+                <AlertDialogHeader>
+                  <AlertDialogTitle>{ui("screen.3642b3f1f305f5")}</AlertDialogTitle>
+                  <AlertDialogDescription>{ui("screen.0bdeaab8c3ecca")}</AlertDialogDescription>
+                </AlertDialogHeader>
+                <AlertDialogFooter>
+                  <AlertDialogCancel>{ui("screen.2cd0f3be8738a8")}</AlertDialogCancel>
+                  <AlertDialogAction onClick={() => void resumeTask()}>
+                    {ui("screen.e0534b8a4e46a0")}
+                  </AlertDialogAction>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
+          )}
         </div>
         <p className="truncate text-xs text-muted-foreground">{task.goal}</p>
         <TaskWorkerControl

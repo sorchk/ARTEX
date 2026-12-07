@@ -1452,6 +1452,10 @@ func (s *Server) resumeTask(w http.ResponseWriter, r *http.Request) {
 	}
 	result, err := s.resumeOrReopenTask(t, agent.AbortPausedByUser)
 	if err != nil {
+		if code := resumeRejectionCode(err); code != "" {
+			writeProductError(w, 409, code, err.Error(), nil)
+			return
+		}
 		writeErr(w, 409, err.Error())
 		return
 	}

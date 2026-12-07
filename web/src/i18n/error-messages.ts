@@ -63,6 +63,19 @@ export const errorMessages = {
     "代理地址无效：{{detail}}",
     "Invalid proxy URL: {{detail}}",
   ],
+  "error.task_resume_no_open_work": [
+    "所有目标均已达成且没有待执行的意图，无法直接恢复；请先新增目标或重跑意图后再恢复。",
+    "All goals are met and no intent is pending, so the task cannot be resumed. Add a goal or rerun an intent first.",
+  ],
+  "error.task_resume_running": [
+    "任务当前正在运行，无需恢复。",
+    "The task is already running, so it does not need to be resumed.",
+  ],
+  "error.task_resume_queued": [
+    "任务当前已在排队等待运行，无需恢复。",
+    "The task is already queued to run, so it does not need to be resumed.",
+  ],
+  "error.task_resume_deleting": ["任务正在删除，无法恢复。", "The task is being deleted and cannot be resumed."],
   "update.available": ["新版本", "Update available"],
   "update.hint": ["发现新版本 {{version}}，点击前往更新", "Version {{version}} is available. Click to update."],
 } satisfies Record<string, readonly [string, string]>;

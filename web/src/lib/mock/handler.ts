@@ -1009,6 +1009,60 @@ function controlMockTask(id: string, action: "pause" | "resume"): BatchControlIt
   return { id, ok: true, status: task.status, queued: false };
 }
 
+// 终态任务原地重开:对齐后端 POST /api/tasks/{id}/resume —— 有剩余目标/意图时
+// 拉回 running,否则拒绝并说明原因。错误码与后端保持一致,便于前端本地化。
+type MockResumeResult = BatchControlItem & { code?: string };
+
+function resumeMockTask(id: string): MockResumeResult {
+  const task = mockTasks.find((item) => item.id === id);
+  if (!task) return { id, ok: false, error: "任务不存在" };
+  const terminal = task.status === "done" || task.status === "failed" || task.status === "timeout";
+  if (!terminal) {
+    // 非终态:暂停的直接继续,已在排队/运行中的没有可恢复的动作。
+    if (task.paused || task.status === "paused") {
+      task.paused = false;
+      task.queued = false;
+      task.status = "running";
+      task.engine_mode = "exploring";
+      task.run_segment_started_unix = Math.floor(Date.now() / 1000);
+      return { id, ok: true, status: task.status, queued: false };
+    }
+    if (task.queued || task.status === "queued") {
+      return {
+        id,
+        ok: false,
+        status: task.status,
+        code: "task_resume_queued",
+        error: "任务当前已在排队等待运行，无需恢复",
+      };
+    }
+    return {
+      id,
+      ok: false,
+      status: task.status,
+      code: "task_resume_running",
+      error: "任务当前正在运行，无需恢复",
+    };
+  }
+  const hasOpenWork = (task.goals_met ?? 0) < (task.goals_total ?? 0);
+  if (!hasOpenWork) {
+    return {
+      id,
+      ok: false,
+      status: task.status,
+      code: "task_resume_no_open_work",
+      error: "任务所有目标均已达成且没有待执行(open)的意图，无法直接恢复",
+    };
+  }
+  task.paused = false;
+  task.queued = false;
+  task.status = "running";
+  task.engine_mode = "exploring";
+  task.completed_at = undefined;
+  task.run_segment_started_unix = Math.floor(Date.now() / 1000);
+  return { id, ok: true, status: task.status, queued: false };
+}
+
 function sortMockConversations() {
   mockConversations.sort((a, b) => {
     const aPinned = a.pinned_at ? 1 : 0;
@@ -1725,6 +1779,16 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const action = b.action === "resume" ? "resume" : "pause";
     const result = controlMockTask(seg[1], action);
     if (!result.ok) throw new Error(result.error ?? "任务状态已变化");
+    const task = mockTasks.find((item) => item.id === seg[1]);
+    return { id: seg[1], paused: Boolean(task?.paused), queued: Boolean(task?.queued), status: task?.status ?? "" };
+  }
+  if (seg[0] === "tasks" && seg.length === 3 && seg[2] === "resume" && m === "POST") {
+    const result = resumeMockTask(seg[1]);
+    if (!result.ok) {
+      const error = new Error(result.error ?? "任务状态已变化") as Error & { code?: string };
+      if (result.code) error.code = result.code;
+      throw error;
+    }
     const task = mockTasks.find((item) => item.id === seg[1]);
     return { id: seg[1], paused: Boolean(task?.paused), queued: Boolean(task?.queued), status: task?.status ?? "" };
   }

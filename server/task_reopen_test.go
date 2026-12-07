@@ -341,9 +341,25 @@ func TestHTTPResumeTaskEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Done task with no open goals/intents → 409.
+	// Done task with no open goals/intents → 409 carrying a stable product code
+	// so the task detail page can localize the refusal instead of showing the
+	// backend's Chinese text in English UI.
 	if rec := postResume(task.ID); rec.Code != http.StatusConflict {
 		t.Fatalf("done task with no work status = %d body=%s, want 409", rec.Code, rec.Body.String())
+	} else {
+		var conflict struct {
+			Error string `json:"error"`
+			Code  string `json:"code"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &conflict); err != nil {
+			t.Fatal(err)
+		}
+		if conflict.Code != codeTaskResumeNoOpenWork {
+			t.Fatalf("409 body = %s, want code %q", rec.Body.String(), codeTaskResumeNoOpenWork)
+		}
+		if conflict.Error == "" {
+			t.Fatalf("409 body = %s, want the original error message preserved", rec.Body.String())
+		}
 	}
 
 	// Add an open intent → POST /api/tasks/{id}/resume reopens to 200 running.
@@ -434,5 +450,81 @@ func TestAutoAndMainAgentToolResolutionIncludesReopenTools(t *testing.T) {
 	}
 	if mcpRes.IsError || !strings.Contains(toolResultText(mcpRes), `"running"`) {
 		t.Fatalf("mcp resume_task on done task = %+v, want running", mcpRes)
+	}
+}
+
+// A timed-out task that still has an open goal is exactly the case the task
+// detail page's 恢复 button targets: POST /api/tasks/{id}/resume reopens it in
+// place (running, no completed_at) instead of demanding new goals/intents.
+func TestHTTPResumeTaskReopensTimeoutTask(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) - skipping", err)
+	}
+	defer m.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	td := t.TempDir()
+	s := New(ctx, m, td, td, td)
+	planner, worker := new(agent.Planner), new(agent.Worker)
+	s.engine.SetAuthoritativeAgentResolver(func(*Task) (*agent.Planner, *agent.Worker) {
+		return planner, worker
+	})
+	h := s.Handler()
+	token, err := signJWT(s.jwtKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	task, err := m.CreateTask("timeout resume", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+	if _, err := task.Store.AddGoal(map[string]any{"text": "边界服务仍可利用"}, "system"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetTaskStatus(task.ID, "timeout"); err != nil {
+		t.Fatal(err)
+	}
+	live, ok := m.Task(task.ID)
+	if !ok {
+		t.Fatalf("task %s not found after timeout", task.ID)
+	}
+	if snapshot := live.lifecycleSnapshot(); snapshot.Status != "timeout" || snapshot.CompletedAt == 0 {
+		t.Fatalf("timeout snapshot = %+v, want status=timeout with completed_at set", snapshot)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/tasks/"+task.ID+"/resume", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("resume timeout task status = %d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+	var body taskControlResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.ID != task.ID || (body.Status != "running" && body.Status != "queued") || body.Paused {
+		t.Fatalf("resume body = %+v, want id=%s status=running|queued paused=false", body, task.ID)
+	}
+
+	live, ok = m.Task(task.ID)
+	if !ok {
+		t.Fatalf("task %s missing after resume", task.ID)
+	}
+	after := live.lifecycleSnapshot()
+	// 恢复后任务必须离开终态(具体是直接 running 还是先进队列取决于当时的运行槽位),
+	// 并且超时写入的 completed_at 要被清掉,后续才能真正继续探索。
+	if isTerminalStatus(after.Status) {
+		t.Fatalf("status after resume = %q, want a non-terminal status", after.Status)
+	}
+	if after.CompletedAt != 0 {
+		t.Fatalf("completed_at after resume = %d, want cleared", after.CompletedAt)
+	}
+	if after.Paused {
+		t.Fatalf("paused after resume = true, want false")
 	}
 }

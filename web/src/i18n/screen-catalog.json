@@ -2913,6 +2913,16 @@
     "Start from a finding and save an independent retest conclusion."
   ],
   "screen.repeaterDestination": ["目标", "Destination"],
+  "screen.d23ca20596ea97": ["恢复任务", "Resume task"],
+  "screen.3642b3f1f305f5": ["确认恢复该任务？", "Resume this task?"],
+  "screen.0bdeaab8c3ecca": [
+    "恢复后任务将重新打开，并继续执行剩余的探索目标。",
+    "The task will be reopened and will continue with the remaining exploration goals."
+  ],
+  "screen.97440ba0107053": [
+    "任务已重新打开，将继续执行剩余探索任务",
+    "The task has been reopened and will continue the remaining exploration tasks"
+  ],
   "builtinAgentDescription.0": [
     "把渗透任务目标拆解成若干独立、可验证的子目标。",
     "Split test goals into independent, verifiable subgoals."

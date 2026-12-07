@@ -603,6 +603,10 @@ export const api = {
   deleteTask: (id: string, options: DeleteTaskOptions) => del<DeleteTaskResult>(`/tasks/${id}`, options),
   controlTask: (id: string, action: "pause" | "resume") =>
     post<{ id: string; paused: boolean; queued: boolean; status: string }>(`/tasks/${id}/control`, { action }),
+  // 终态任务(done/failed/timeout)原地重开:后端在仍有 open 目标或 open 意图时
+  // 把任务拉回 running/queued,否则返回 409 并说明原因。
+  resumeTask: (id: string) =>
+    post<{ id: string; paused: boolean; queued: boolean; status: string }>(`/tasks/${id}/resume`),
   controlTasksBatch: (taskIds: string[], action: "pause" | "resume") =>
     post<{ items: BatchControlItem[] }>("/tasks/control/batch", { task_ids: taskIds, action }),
   taskArchives: (input?: { page?: number; size?: number; q?: string; state?: string }) => {
