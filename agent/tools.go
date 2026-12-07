@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/surface"
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -63,6 +65,13 @@ type ToolSet struct {
 	// auto-scope hook (insertAssets) is skipped, and add_task_scope/list_untested_assets
 	// are filtered out of the agent's tool list. The scope field stays regardless.
 	coverageDisabled bool
+	// knowledgeEnabled mirrors tasks.vuln_knowledge_enabled=true. Stored as the
+	// positive form so the zero value means DISABLED — matching the DB default
+	// (false) and the bypass principle: with the switch off the record_fact
+	// schema must not even mention the optional `assertions` field, so the
+	// model's prompt and the facts it writes are identical to a build without
+	// the knowledge pack.
+	knowledgeEnabled bool
 	// ownerNode is the exploration node that writes attach to: assets this run
 	// touches get anchored to it as lineage/provenance (NOT visibility — the asset
 	// graph is global and shared). Worker = its claimed intent; planner = begin root.
@@ -183,6 +192,15 @@ func (t *ToolSet) SetCoverageEnabled(enabled bool) { t.coverageDisabled = !enabl
 
 // CoverageDisabled reports whether the coverage feature is off for this task.
 func (t *ToolSet) CoverageDisabled() bool { return t.coverageDisabled }
+
+// SetKnowledgeEnabled records whether this task uses the vuln knowledge pack
+// (default off). When on, record_fact accepts an optional `assertions` array
+// so the worker can state which capability a fact proves; when off, the
+// field is absent from the schema and any value the model invents is dropped.
+func (t *ToolSet) SetKnowledgeEnabled(enabled bool) { t.knowledgeEnabled = enabled }
+
+// KnowledgeEnabled reports whether the knowledge pack is on for this task.
+func (t *ToolSet) KnowledgeEnabled() bool { return t.knowledgeEnabled }
 
 // coverageOnlyTools are the LLM tools that only make sense when asset coverage is
 // on. When the feature is off they are filtered out of the agent's tool list so
@@ -1241,20 +1259,26 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 // --- worker write tools ---
 
 func (t *ToolSet) addFinding() actool.CoreTool {
-	return writeTool("report_finding", "记录确认的漏洞，用 evidence 提供命令输出、日志等可验证证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。", obj(map[string]any{
+	schema := obj(map[string]any{
 		"vulnclass": str("漏洞类别"), "name": str("漏洞名称"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要"),
 		"intent_id": idp("当前任务的意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id"},
 		"evidence":         str("证据/PoC 文本"),
 		"evidence_hint_id": idp("可选：本任务中对应此漏洞的提示节点 ID，自动携带其结构化 traffic_refs；不能引用继承提示或其他漏洞的提示"),
 		"traffic_refs": map[string]any{"type": "array", "description": "可选；HTTP/HTTPS 漏洞先检索并逐条核实请求/响应确实支持漏洞结论，再按复现顺序填写真实 ID。TCP 等非 HTTP 漏洞、未采集或找不到确切记录时省略或传 []，不阻止上报；可在 evidence 说明原因并提供其他可验证证据。不要猜测 ID、按域名/时间推定关联或仅为补包重复探测。用途 baseline 正常对照 / proof 漏洞证明 / verification 补充验证 / supporting 辅助证据。",
 			"items": obj(map[string]any{"traffic_id": str("traffic_search 返回的真实流量 ID"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("该流量如何支持漏洞结论")}, "traffic_id")},
-	}, "vulnclass", "severity", "summary"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+	}, "vulnclass", "severity", "summary")
+	// success_criteria 只在知识包开启时暴露给模型（旁路：关闭时 schema 一个字段都不多）。
+	if t.knowledgeEnabled {
+		schema["properties"].(map[string]any)["success_criteria"] = str("如果你正在执行一个来自漏洞知识包的利用面意图，填上该知识包成功判据（success_criteria）的原文片段，说明你满足的是哪一条")
+	}
+	return writeTool("report_finding", "记录确认的漏洞，用 evidence 提供命令输出、日志等可验证证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。", schema, func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
 			VulnClass, Name, Severity, Summary, Evidence string
 			IntentID                                     json.RawMessage   `json:"intent_id"`
 			AssetIDs                                     []json.RawMessage `json:"asset_ids"`
 			TrafficRefs                                  []db.TrafficRef   `json:"traffic_refs"`
 			EvidenceHintID                               json.RawMessage   `json:"evidence_hint_id"`
+			SuccessCriteria                              string            `json:"success_criteria"`
 		}
 		if err := json.Unmarshal(in, &a); err != nil {
 			return actool.Errorf(err.Error()), nil
@@ -1277,7 +1301,13 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
-		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs)}
+		// success_criteria 只在知识包开启时透传（旁路：关闭时模型看不到这个字段，
+		// 即使它硬塞一个进来也不落库，行为与没有知识包时逐字节一致）。
+		successCriteria := ""
+		if t.knowledgeEnabled {
+			successCriteria = strings.TrimSpace(a.SuccessCriteria)
+		}
+		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), SuccessCriteria: successCriteria}
 		var recorded *db.RecordedFinding
 		if t.findingRecorder != nil {
 			recorded, err = t.findingRecorder.Record(ctx, input, refs)
@@ -1288,6 +1318,22 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
+		}
+		// 漏洞知识包 → 能力台账（阶段 5 块 3）：漏洞来自某条利用面意图、且 worker
+		// 引用了该利用面的成功判据时，把这条利用面要求的能力写进台账，让下一轮
+		// 判定层解锁更深的利用面。
+		//
+		// 授予失败只记日志：漏洞已经记上了，不能因为台账写失败而丢漏洞。
+		if t.knowledgeEnabled && successCriteria != "" {
+			// 意图 id 缺省时用 worker 正在执行的那条意图（与 notifyFinding 同源）：
+			// 模型漏填 intent_id 不该让闭环断掉。
+			grantIntent := input.IntentID
+			if grantIntent <= 0 {
+				grantIntent = t.ownerNode
+			}
+			if n := grantFromRecordedFinding(t.taskID, t.as, t.ts, grantIntent, successCriteria, recorded.FindingID); n > 0 {
+				log.Printf("[knowledge] 能力已授予 finding=%d intent=%d grants=%d", recorded.FindingID, grantIntent, n)
+			}
 		}
 		if t.notifyFinding != nil {
 			iid := input.IntentID
@@ -1335,6 +1381,23 @@ type factItem struct {
 	Confidence   string                 `json:"confidence"` // observed（直接看到）| inferred（据现象推断）
 	IntentID     json.RawMessage        `json:"intent_id"`
 	AssetIDs     []json.RawMessage      `json:"asset_ids"`
+	// Assertions is the optional capability claim attached to this fact. It
+	// only exists when the knowledge pack is on for the task; the field is
+	// absent from the schema otherwise, so a build without the pack never
+	// shows the model a way to claim capabilities.
+	Assertions []factAssertion `json:"assertions"`
+}
+
+// factAssertion is one capability claim made about a fact. The evidence
+// quote must appear verbatim in the fact's own text — the knowledge layer
+// checks that before it grants anything, so a model cannot grant itself a
+// capability by writing a quote that is not there.
+type factAssertion struct {
+	CapID         string `json:"cap_id"`
+	Scope         string `json:"scope"`
+	ScopeRef      int64  `json:"scope_ref"`
+	EvidenceQuote string `json:"evidence_quote"`
+	Polarity      string `json:"polarity"`
 }
 
 // recordOneFact 写一条 fact 节点并连到意图（intent→yields→fact）。defaultIntent 为
@@ -1343,16 +1406,13 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 	if strings.TrimSpace(it.Summary) == "" {
 		return 0, fmt.Errorf("summary 不能为空")
 	}
-	payload := map[string]any{"summary": it.Summary}
-	if it.Detail != "" {
-		payload["detail"] = it.Detail
-	}
-	if e := strings.TrimSpace(it.Evidence); e != "" {
-		payload["evidence"] = e
-	}
-	if c := strings.TrimSpace(it.Confidence); c != "" {
-		payload["confidence"] = c
-	}
+	payload := buildFactPayload(map[string]any{
+		"summary":    it.Summary,
+		"detail":     it.Detail,
+		"evidence":   it.Evidence,
+		"confidence": it.Confidence,
+		"assertions": it.Assertions,
+	}, t.knowledgeEnabled)
 	intent := pid(it.IntentID)
 	if intent <= 0 {
 		intent = defaultIntent
@@ -1371,11 +1431,148 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 	if intent > 0 {
 		_ = t.ts.Link(intent, db.RelYields, id) // chain: intent -> fact
 	}
+	// 漏洞知识包(旁路):事实会被折进 digest,版本一旦折掉就再也读不回来,而版本正是
+	// 判定"这个利用面在不在版本区间内"的唯一依据。所以事实一落库就把版本证据
+	// 另存一份到 surface_version_evidence —— n/a 的面因此能被后来的新版本证据复活。
+	if t.knowledgeEnabled {
+		recordKnowledgeVersion(t.taskID, t.as, surface.Fact{
+			ID:         id,
+			Summary:    it.Summary,
+			Detail:     it.Detail,
+			Evidence:   it.Evidence,
+			Confidence: it.Confidence,
+			AssetIDs:   pidList(it.AssetIDs),
+		})
+	}
 	t.writes.Facts++
 	return id, nil
 }
 
+// buildFactPayload turns a fact's fields into the payload stored on the
+// exploration node.
+//
+// Two rules apply here, and both are about the bypass guarantee:
+//
+//   - confidence goes through a whitelist. Only observed and inferred are
+//     stored; anything else (including "verified") becomes inferred, so a
+//     model cannot invent a confidence level that outranks observation.
+//   - assertions are dropped entirely when the knowledge pack is off. The
+//     schema does not offer the field in that case either, so a task with the
+//     switch off stores exactly what it stored before the pack existed.
+func buildFactPayload(fields map[string]any, knowledgeEnabled bool) map[string]any {
+	payload := map[string]any{}
+	// summary is always written (even when empty) — the original code did the
+	// same, and the bypass guarantee means an off task must store the exact
+	// same payload it stored before.
+	payload["summary"], _ = fields["summary"].(string)
+	if s, _ := fields["detail"].(string); s != "" {
+		payload["detail"] = s
+	}
+	if s, _ := fields["evidence"].(string); strings.TrimSpace(s) != "" {
+		payload["evidence"] = strings.TrimSpace(s)
+	}
+	if c, _ := fields["confidence"].(string); strings.TrimSpace(c) != "" {
+		switch strings.ToLower(strings.TrimSpace(c)) {
+		case "observed", "inferred":
+			payload["confidence"] = strings.ToLower(strings.TrimSpace(c))
+		default:
+			payload["confidence"] = "inferred"
+		}
+	}
+	if !knowledgeEnabled {
+		return payload
+	}
+	claims := normalizeFactAssertions(fields["assertions"])
+	if len(claims) > 0 {
+		payload["assertions"] = claims
+	}
+	return payload
+}
+
+// normalizeFactAssertions converts the raw assertions value into the stored
+// shape. Entries without a capability or without a quote are dropped: an
+// assertion without a quote is not a claim, it is a wish.
+func normalizeFactAssertions(raw any) []map[string]any {
+	var out []map[string]any
+	add := func(capID, scope, quote, polarity string, scopeRef int64) {
+		capID = strings.TrimSpace(capID)
+		quote = strings.TrimSpace(quote)
+		if capID == "" || quote == "" {
+			return
+		}
+		polarity = strings.ToLower(strings.TrimSpace(polarity))
+		if polarity != surface.PolarityPositive {
+			polarity = surface.PolarityPositive
+		}
+		claim := map[string]any{
+			"cap_id":         capID,
+			"evidence_quote": quote,
+			"polarity":       polarity,
+		}
+		if s := strings.TrimSpace(scope); s != "" {
+			claim["scope"] = s
+		}
+		if scopeRef > 0 {
+			claim["scope_ref"] = scopeRef
+		}
+		out = append(out, claim)
+	}
+	switch v := raw.(type) {
+	case []factAssertion:
+		for _, a := range v {
+			add(a.CapID, a.Scope, a.EvidenceQuote, a.Polarity, a.ScopeRef)
+		}
+	case []map[string]any:
+		for _, m := range v {
+			capID, _ := m["cap_id"].(string)
+			scope, _ := m["scope"].(string)
+			quote, _ := m["evidence_quote"].(string)
+			polarity, _ := m["polarity"].(string)
+			var ref int64
+			switch r := m["scope_ref"].(type) {
+			case int64:
+				ref = r
+			case float64:
+				ref = int64(r)
+			case int:
+				ref = int64(r)
+			}
+			add(capID, scope, quote, polarity, ref)
+		}
+	case []any:
+		for _, item := range v {
+			if m, ok := item.(map[string]any); ok {
+				out = append(out, normalizeFactAssertions([]map[string]any{m})...)
+			}
+		}
+	}
+	return out
+}
+
 func (t *ToolSet) recordFact() actool.CoreTool {
+	schema := obj(map[string]any{
+		"facts":      map[string]any{"type": "array", "description": "【有多条不同结论时用】事实数组，元素字段同下方顶层字段（summary/detail/evidence/confidence/intent_id/asset_ids）；省略 intent_id 则用顶层 intent_id。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
+		"summary":    str("对本次探索结论的【总结性一句话】（是对 detail 的概括）"),
+		"intent_id":  idp("产生本事实的意图 id（你领到的意图；批量时作为各条默认）"),
+		"detail":     str("本事实的相关细节：把这次探索的多个观察事实都写进这里"),
+		"evidence":   str("【一行】关键证据：命令 + 最能证明结论的那一两行输出。务必简洁，不要粘大段输出（细节放 detail）。"),
+		"confidence": str("observed（输出里直接看到）| inferred（据现象推断）。否定结论务必如实标注。"),
+		"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "相关资产 id（可选，0/1/多个）：该事实涉及哪些资产"},
+	})
+	// assertions 只在知识包开启时暴露给模型（旁路：关闭时 schema 一个字段都不多）。
+	if t.knowledgeEnabled {
+		schema["assertions"] = map[string]any{
+			"type":        "array",
+			"description": "可选。本事实【证明】了哪些能力（cap_id 取上面【可断言的能力】清单里的 id）。evidence_quote 必须逐字出现在本事实的 summary/detail/evidence 里，系统会核对，对不上就不生效。只写你真的看到的。",
+			"items": obj(map[string]any{
+				"cap_id":         str("能力 id，如 db.query_read / auth.session_admin"),
+				"scope":          str("作用域，可省略：asset（默认）| host | network | origin"),
+				"scope_ref":      map[string]any{"type": "integer", "description": "作用域对象 id（asset=资产 id；省略则由 fact 的 asset_ids 推导）"},
+				"evidence_quote": str("本事实里逐字出现的原文片段，用来说明为什么这条事实证明了该能力"),
+				"polarity":       str("positive（默认，证明具备该能力）| negative（证伪，撤销该能力）"),
+			}, "cap_id", "evidence_quote"),
+		}
+	}
 	return t.writeExpTool("record_fact", "把探索【事实/结论】写入探索图，连到产生它的意图（intent_id）。用于记录探索结果——包括指纹/枚举等【正向结论】，和'端口关闭'/'参数不可注入'/'未发现登录入口'等【否定结论】。\n"+
 		"⚠️一次探索的多个观察要【汇总成一条事实】，不要拆成多条，可以合并成一条事实的就尽量用一条事实表示：summary=对本次结论的总结性一句话，detail=相关细节（可含多个具体项）。例：指纹意图→一条事实 {summary:'识别了 X 站点的技术栈与响应特征', detail:'nginx 1.25 / Vue3 / 200 / title=.. / body_len=..'}，而不是状态码、指纹、标题各记一条。一条意图通常只产出一条事实，拆太碎会让图谱无限膨胀。\n"+
 		"★facts 数组用于一次写多条【彼此不同】的结论（每条可省略 intent_id，默认用顶层 intent_id）。返回 ids 数组，与 facts 等长同序。\n"+
@@ -1383,15 +1580,7 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 		"  · evidence=支撑本结论的【一行】关键证据（命令+最能证明的那一两行输出），**务必简洁**——细节已在 detail，这里不要再粘大段输出。\n"+
 		"  · confidence=observed（输出里直接看到）| inferred（据现象推断）。\n"+
 		"  · **否定类结论**（不可注入/端口关闭/未发现入口等）只写\"观察 + 试探性读法\"——陈述你实际看到什么，方向是否放弃由规划者综合全局定；务必给 evidence，手段没穷尽或证据弱（含只探一次、看起来像）标 inferred，确已穷尽且直接看到才标 observed。",
-		obj(map[string]any{
-			"facts":      map[string]any{"type": "array", "description": "【有多条不同结论时用】事实数组，元素字段同下方顶层字段（summary/detail/evidence/confidence/intent_id/asset_ids）；省略 intent_id 则用顶层 intent_id。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
-			"summary":    str("对本次探索结论的【总结性一句话】（是对 detail 的概括）"),
-			"intent_id":  idp("产生本事实的意图 id（你领到的意图；批量时作为各条默认）"),
-			"detail":     str("本事实的相关细节：把这次探索的多个观察事实都写进这里"),
-			"evidence":   str("【一行】关键证据：命令 + 最能证明结论的那一两行输出。务必简洁，不要粘大段输出（细节放 detail）。"),
-			"confidence": str("observed（输出里直接看到）| inferred（据现象推断）。否定结论务必如实标注。"),
-			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "相关资产 id（可选，0/1/多个）：该事实涉及哪些资产"},
-		}),
+		schema,
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				Facts    []factItem `json:"facts"`

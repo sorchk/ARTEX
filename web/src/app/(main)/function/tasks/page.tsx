@@ -3636,6 +3636,7 @@ function CreateTaskSheet({
   const [seedFirstIntent, setSeedFirstIntent] = React.useState(false); // 创建时下发种子意图,worker 免等首轮 planner 直接开跑;默认关闭,走标准先规划再执行
   const [shareGlobalAssets, setShareGlobalAssets] = React.useState(false);
   const [coverageEnabled, setCoverageEnabled] = React.useState(true); // 资产覆盖度功能;默认开。关闭=不计算/展示覆盖度、不累积范围、隐藏范围类工具(company 关联不受影响)
+  const [vulnKnowledgeEnabled, setVulnKnowledgeEnabled] = React.useState(false); // 漏洞知识包;默认关。未安装知识包时开关无效,行为与今天完全一致
   const [workerCount, setWorkerCount] = React.useState(""); // 本任务 Worker 数;空/0=用全局默认
   const [interceptRules, setInterceptRules] = React.useState<AssetInterceptRuleInput[]>([]); // 任务级资产拦截规则(仅本任务生效,不进全局表)
   const [scheduleEnabled, setScheduleEnabled] = React.useState(false);
@@ -3733,6 +3734,7 @@ function CreateTaskSheet({
         seedFirstIntent,
         planHeartbeatSeconds: heartbeatSec,
         coverageEnabled,
+        vulnKnowledgeEnabled,
         shareGlobalAssets,
         workerCount: workerCountNum,
         schedule: scheduleEnabled
@@ -4219,6 +4221,17 @@ function CreateTaskSheet({
                     {translate("taskUI.coverage")}
                   </label>
                   <p className="text-muted-foreground text-xs">{translate("taskUI.coverageHelp")}</p>
+                </div>
+                <div className="grid gap-2">
+                  <label htmlFor="vuln-knowledge-enabled" className="flex items-center gap-2 text-sm">
+                    <Checkbox
+                      id="vuln-knowledge-enabled"
+                      checked={vulnKnowledgeEnabled}
+                      onCheckedChange={(v) => setVulnKnowledgeEnabled(!!v)}
+                    />
+                    {translate("taskUI.vulnKnowledge")}
+                  </label>
+                  <p className="text-muted-foreground text-xs">{translate("taskUI.vulnKnowledgeHelp")}</p>
                 </div>
               </CollapsibleContent>
             </Collapsible>

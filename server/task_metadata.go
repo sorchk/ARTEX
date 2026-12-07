@@ -29,6 +29,8 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 		Pinned            *bool   `json:"pinned"`
 		ShareGlobalAssets *bool   `json:"share_global_assets"`
 		WorkerCount       *int    `json:"worker_count"`
+		// VulnKnowledgeEnabled 切换漏洞知识包增强;nil=不变更。
+		VulnKnowledgeEnabled *bool `json:"vuln_knowledge_enabled"`
 	}
 	if err := decode(r, &request); err != nil {
 		var tooLarge *http.MaxBytesError
@@ -39,8 +41,8 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if request.Name == nil && request.Pinned == nil && request.Remark == nil && request.ShareGlobalAssets == nil && request.WorkerCount == nil {
-		writeErr(w, http.StatusBadRequest, "至少需要提供 name、pinned、remark、share_global_assets 或 worker_count")
+	if request.Name == nil && request.Pinned == nil && request.Remark == nil && request.ShareGlobalAssets == nil && request.WorkerCount == nil && request.VulnKnowledgeEnabled == nil {
+		writeErr(w, http.StatusBadRequest, "至少需要提供 name、pinned、remark、share_global_assets、worker_count 或 vuln_knowledge_enabled")
 		return
 	}
 	if request.WorkerCount != nil && (*request.WorkerCount < 0 || *request.WorkerCount > db.MaxTaskWorkerCount) {
@@ -68,7 +70,7 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 		}
 		request.Remark = &remark
 	}
-	task, err := s.m.UpdateTaskMetadata(taskID, db.TaskPatch{Name: request.Name, Pinned: request.Pinned, Remark: request.Remark, ShareGlobalAssets: request.ShareGlobalAssets, WorkerCount: request.WorkerCount})
+	task, err := s.m.UpdateTaskMetadata(taskID, db.TaskPatch{Name: request.Name, Pinned: request.Pinned, Remark: request.Remark, ShareGlobalAssets: request.ShareGlobalAssets, WorkerCount: request.WorkerCount, VulnKnowledgeEnabled: request.VulnKnowledgeEnabled})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

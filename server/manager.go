@@ -75,6 +75,8 @@ type Task struct {
 	TimeoutSeconds       int                    `json:"timeout_seconds"`
 	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"` // planner 心跳触发间隔(秒)
 	CoverageEnabled      bool                   `json:"coverage_enabled"`       // 资产覆盖度功能开关(创建时定,默认开)
+	// VulnKnowledgeEnabled 是漏洞知识包增强开关(默认关)。关闭时 surface 层完全旁路。
+	VulnKnowledgeEnabled bool                   `json:"vuln_knowledge_enabled"`
 	ShareGlobalAssets    bool                   `json:"share_global_assets"`
 	WorkerCount          int                    `json:"worker_count"` // 本任务 Worker 数;0=用全局默认
 	FirstRunAt           int64                  `json:"first_run_at,omitempty"`
@@ -100,6 +102,8 @@ type Task struct {
 // directly after the task has been published by Manager.
 type taskLifecycleState struct {
 	ShareGlobalAssets   bool
+	// VulnKnowledgeEnabled 是漏洞知识包增强开关;可在任务详情页切换。
+	VulnKnowledgeEnabled bool
 	WorkerCount         int
 	Name                string
 	Remark              string
@@ -141,8 +145,9 @@ func (t *Task) lifecycleSnapshot() taskLifecycleState {
 
 func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 	return taskLifecycleState{
-		ShareGlobalAssets: t.ShareGlobalAssets,
-		WorkerCount:       t.WorkerCount,
+		ShareGlobalAssets:   t.ShareGlobalAssets,
+		VulnKnowledgeEnabled: t.VulnKnowledgeEnabled,
+		WorkerCount:         t.WorkerCount,
 		Name:              t.Name,
 		Remark:            t.Remark,
 		PinnedAt:          t.PinnedAt,
@@ -174,6 +179,7 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	state := t.lifecycleSnapshotLocked()
 	update(&state)
 	t.ShareGlobalAssets = state.ShareGlobalAssets
+	t.VulnKnowledgeEnabled = state.VulnKnowledgeEnabled
 	t.WorkerCount = state.WorkerCount
 	t.Name = state.Name
 	t.Remark = state.Remark
@@ -1219,7 +1225,7 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		NoResultSeconds: pt.NoResultSeconds, NoResultMinFindings: pt.NoResultMinFindings, NoResultMinSeverity: pt.NoResultMinSeverity,
 		NoResultBaseSeconds: pt.NoResultBaseSeconds, NoResultCheckedAt: unixOrZero(pt.NoResultCheckedAt), StopReason: pt.StopReason,
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
-		CoverageEnabled: pt.CoverageEnabled, ShareGlobalAssets: pt.ShareGlobalAssets, WorkerCount: pt.WorkerCount,
+		CoverageEnabled: pt.CoverageEnabled, VulnKnowledgeEnabled: pt.VulnKnowledgeEnabled, ShareGlobalAssets: pt.ShareGlobalAssets, WorkerCount: pt.WorkerCount,
 		FirstRunAt: unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		ActiveRunSeconds: pt.ActiveRunSeconds, RunSegmentStartedAt: unixOrZero(pt.RunSegmentStartedAt),
 		Store: store, Guard: guard.NewWithInterceptor(ic), notify: make(chan struct{}, 1),
@@ -1247,6 +1253,7 @@ func (m *Manager) UpdateTaskMetadata(taskID string, patch pgdb.TaskPatch) (*Task
 	}
 	task.updateLifecycle(func(state *taskLifecycleState) {
 		state.ShareGlobalAssets = updated.ShareGlobalAssets
+		state.VulnKnowledgeEnabled = updated.VulnKnowledgeEnabled
 		state.WorkerCount = updated.WorkerCount
 		state.Name = updated.Name
 		state.Remark = updated.Remark

@@ -184,18 +184,27 @@ worker 探索 ──► 事实(fact) ──► [signals 判定] ──► 能力
 
 ```
 knowledge/vuln/
-├── capabilities.yaml        能力词表（约 60 条，全局共用）
+├── capabilities.yaml        能力词表（53 条，全局共用）
 ├── signals.yaml             判定规则（产品指纹 + 能力绑定）
 ├── playbooks/
 │   ├── h2.yaml              一个产品一个文件
-│   └── log4j.yaml
+│   ├── log4j.yaml
+│   └── bladex.yaml
 ├── vulns/
-│   └── sample.jsonl         已知漏洞离线快照，一行一条
+│   ├── sample.jsonl         已知漏洞离线快照，一行一条（h2 / log4j2 / struts2 / tomcat）
+│   └── bladex.jsonl         同上（bladex / springblade）
 ├── examples/
 │   └── walkthrough.md       端到端演算，验证语义
-├── validate.py              离线校验器（15 项）
+├── CHECKS.md                校验项契约：判定口径的唯一定义
+├── validate.py              离线校验器（21 项：既有 13 + 新增 8）
 └── README.md                格式规范
 ```
+
+当前规模（以 `python3 knowledge/vuln/validate.py` 的输出为准）：**能力 53 条 / playbook 3 个 / 利用面 24 个**（h2 3 条、log4j2 3 条、bladex 18 条）。
+
+> **本文是 v1 设计稿**。问题清单与修订方案见 [DESIGN-v2.md](DESIGN-v2.md)，校验口径见 [CHECKS.md](CHECKS.md)。
+> v1 的目录树、统计数字与 §5.2/§5.3 的版本语义已按新设计更新（bladex 补充、版本 n/a 不再是终态、
+> `unknown_version_policy` 的求值位置），其余内容保留为历史设计记录。
 
 ### 4.1 `capabilities.yaml` — 能力词表
 
@@ -392,12 +401,25 @@ requires:
 | 条件类型 | TRUE（满足） | FALSE（不满足） | UNKNOWN（信息不足） |
 |---|---|---|---|
 | **cap 条件** | 该能力被授予 → 继续 | **暂态**：挂起 parked，等其它能力凑齐后重算 | 缺前置 → 挂起 parked |
-| **version 条件** | 版本落入区间 → 该编号适用 | **终态**：永久排除 `n/a`——版本不会变，挂着也是死条目 | 版本未探明 → 挂起 parked，并把「探版本」作为缺口交给 planner |
+| **version 条件** | 版本落入区间 → 该编号适用 | `n/a`：不排队，但**记录证据来源**，出现新的版本证据时复活重算 | 按 `unknown_version_policy`：`probe` → 视为满足并打 `version_unknown` 标记；`skip` → parked 并把「探版本」作为缺口交给 planner |
 
 差别全在 **FALSE 的性质**：
 
 - cap 的 FALSE 是**暂时的**。`db.query_read` 今天没拿到，明天可能就有了——所以挂起，等条件变化后自动重新求值。这正是「凑齐攻击面再激活」。
-- version 的 FALSE 是**永久的**。目标跑 2.1.220 而 CVE-2022-23221 只到 2.1.210，这条 CVE 对这个目标**永远**不成立。再挂一万轮也不会变，直接排除，别占队列。
+- version 的 FALSE **不排队但不是永久墓碑**。目标跑 2.1.220 而 CVE-2022-23221 只到 2.1.210，这条 CVE 对这个目标**当前**不成立，所以不占候选队列；但它要记住「当时是依据哪条版本证据判的」，因为**版本提取会出错**（两段版本补 0、`version_patterns` 抓到别的组件、prerelease 后缀被剥离）。一次误提取若直接永久排除，就是「假阴不可发现」的最坏形态。因此 `n/a` 必须留证据引用并允许复活。
+
+**版本 UNKNOWN 按策略分支**（这是 `unknown_version_policy` 存在的意义）：
+
+| 版本证据状态 | `probe`（默认） | `skip` |
+|---|---|---|
+| 确证且落在区间内 | 满足 | 满足 |
+| 确证且落在区间外 | `n/a`（可复活） | 同左 |
+| UNKNOWN（两段版本 / 非数字后缀 / 多条冲突 / 单条低置信） | 满足 + `version_unknown` 标记 | parked，注入「探版本」gap |
+| 完全没有版本证据 | 满足 + `version_unknown` 标记 | parked，注入「探版本」gap |
+
+选 `probe` 的理由：版本区间写错最多浪费一次探测（`success_criteria` 仍把关，不会产生假漏洞报告），而让整个产品包因为拿不到版本长期停在 parked 等于增强没装。BladeX 18 条 entry 全是 `probe`，而其版本按 playbook 文件头自认「常常拿不到」——若按「UNKNOWN → parked」处理，整个包会长期停在探版本。
+
+**探版本 gap 限流**：按资产合并去重，每资产每轮至多 1 条，否则同一产品的 18 个 entry 会各产出一条把 planner 的探索预算占满。
 
 ### 5.3 求值算法（纯函数，无 LLM）
 
@@ -417,11 +439,15 @@ Eval(entry, assetID, facts, capIndex) -> (state, missing)
 5. all_of：任一 FALSE → FALSE；任一 UNKNOWN → UNKNOWN；全 TRUE → TRUE
    any_of：某组全 TRUE → TRUE；全部组含 FALSE → FALSE；其余 → UNKNOWN
    none_of：任一 TRUE → FALSE；全部 UNKNOWN → UNKNOWN；其余 → TRUE
-6. version 条件独立判三值（TRUE / FALSE(终态n/a) / UNKNOWN）
+6. version 条件独立判三值，按 unknown_version_policy 分支：
+     确证在区间内  → TRUE
+     确证在区间外  → n/a（记录证据 fact id，可复活）
+     UNKNOWN/无证据 → probe: TRUE + version_unknown 标记
+                      skip : UNKNOWN（parked + 注入「探版本」gap，限流每资产每轮 1 条）
 7. 合并：
    任一 FALSE（cap）        → parked，missing 列出缺的能力
-   version FALSE            → n/a（终态排除，不再排队）
-   全 TRUE 且 version TRUE  → armed
+   version n/a              → 不排队（记录证据来源，出现新版本证据时复活重算）
+   全 TRUE 且 version 满足   → armed（version_unknown 时带标记，意图里写明「成功标准需自证」）
    其余                      → parked，missing 列出缺项
 ```
 
@@ -721,7 +747,7 @@ env ARTEX_KNOWLEDGE_DIR  >  config.json 的 knowledge_dir  >  BaseDir()/knowledg
 |---|---|---|
 | signals 正则漏判 | 存在（§7.5 第 1 轮实例） | 旁路设计使漏判不致命；将来加 LLM 抽取层 |
 | CVE 快照靠人工维护 | 会过时 | 按 NVD/OSV 导出格式追加；校验器保证格式与交叉引用正确 |
-| 版本号提取靠正则 | 版本写法千奇百怪（`1.4.200-beta`、`v1.4.200`、`1.4.200.1`） | 三段比较器忽略 prerelease 后缀；提取失败即 UNKNOWN → 挂起待探 |
+| 版本号提取靠正则 | 版本写法千奇百怪（`1.4.200-beta`、`v1.4.200`、`1.4.200.1`） | 三段比较器忽略 prerelease 后缀；两段/带非数字后缀/多条冲突一律判 UNKNOWN；**提取到错误版本时 `n/a` 可复活**（见 §5.2），不会一次误提取就永久排除 |
 | 复合产品（Spring Boot + 内嵌 Tomcat + H2） | 指纹识别可能只认出最外层 | 允许多个产品同时命中，每个产品独立求值 |
 
 ---
@@ -730,12 +756,20 @@ env ARTEX_KNOWLEDGE_DIR  >  config.json 的 knowledge_dir  >  BaseDir()/knowledg
 
 ```bash
 python3 knowledge/vuln/validate.py --dir knowledge/vuln
-# 输出：能力 53 条 / playbook 2 个 / 利用面 6 个 / 错误 0 / 警告 0
+# 输出（当前数据）：
+#   能力 53 条 / playbook 3 个 / 利用面 24 个 / 错误 N / 警告 N
+#   授予来源缺失 N 条 / 前置悬空 N 条 / 前置循环（仅直接循环）N 条 / 缺 exclude N 条 /
+#   否定守卫不足 N 条 / 版本正则两段 N 条 / grants 无支撑 N 条 / 区间问题 N 条 /
+#   probe_group 失效 N 条
 ```
 
 （`--dir` 可省略，默认就是 `knowledge/vuln`。）
 
-15 项检查：
+**判定口径的唯一定义在 [CHECKS.md](CHECKS.md)** —— 校验器实现它、signals/playbooks 数据按它写、SKILL 按它教 AI 写，三者必须一致。
+
+**共 21 项：既有 13 项（编号与语义不变）+ 新增 8 项（14–21）。**
+
+既有 13 项：
 
 | # | 检查 | 类型 |
 |---|---|---|
@@ -751,16 +785,29 @@ python3 knowledge/vuln/validate.py --dir knowledge/vuln
 | 10 | signals 引用的 cap 存在、scope 合法、`match`/`exclude` 正则可编译 | 跨文件 |
 | 11 | signals 的 `techs.grants` 同样校验 | 跨文件 |
 | 12 | vulns 每行合法 JSON、必填字段齐、区间可解析、CVE 不重复登记 | 结构 |
-| 13 | vulns 的 `playbook_entry` 若非空必须在对应 playbook 里存在 | 交叉引用 |
-| 14 | playbook entry 引用的每个 CVE 必须在 vulns 里登记且 product 一致 | 交叉引用 |
-| 15 | **该 CVE 的区间与 entry 的 `requires.version.ranges` 必须有交集** | 交叉引用 |
+| 13 | vulns 的 `playbook_entry`（字符串或字符串数组）若非空必须在对应 playbook 里存在；playbook entry 引用的每个 CVE 必须在 vulns 里登记且 product 一致；**该 CVE 的区间与 entry 的 `requires.version.ranges` 必须有交集** | 交叉引用 |
 
-第 15 项是这套校验里最有价值的一条：它把「CVE 挂错利用面」这种人工维护错误变成机器可发现的错误。实测把 `sql_alias_exec` 的 ranges 改成 `>=2.5.0`：
+第 13 项里的「区间交集」是这套校验里最有价值的一条：它把「CVE 挂错利用面」这种人工维护错误变成机器可发现的错误。实测把 `sql_alias_exec` 的 ranges 改成 `>=2.5.0`：
 
 ```
 ERROR h2#sql_alias_exec: CVE CVE-2018-10054 的受影响区间 ['=1.4.197']
 与利用面存在区间 ['>=2.5.0'] 无交集（区间写错，或该 CVE 与本利用面无关）
 ```
+
+新增 8 项（详见 CHECKS.md）：
+
+| # | 检查 | 级别 |
+|---|---|---|
+| 14 | 每条能力至少有一个授予来源（`caps[]` / `techs[].grants` / 任一 entry.grants） | error |
+| 15 | entry 的 requires 前置悬空或**直接**循环（只能抓直接循环，语义循环靠 SKILL 禁止清单） | error |
+| 16 | signals 每条 `caps[]` 规则必须有非空 `exclude` | error |
+| 17 | 否定守卫覆盖：`match` 含触发词时 `exclude` 必须覆盖对应否定词 | warn |
+| 18 | `techs[].version_patterns` 的捕获组 1 必须三段必需 | warn |
+| 19 | `entry.grants` 每条能力需在 probe / success_criteria / detect 文本里有支撑词 | error |
+| 20 | 区间问题：20a 同 entry 内重叠 error；20b 同 product 混用 `<X`/`<=X` warn；20c 同 product 跨 entry 的 surface 区间重叠 warn；非数字后缀 warn | error / warn |
+| 21 | `probe_group` 引用必须存在 | error |
+
+**warn 不阻塞**：默认模式下 warn 只打印、不影响退出码；只有 `--strict` 才升级为 error。跨 entry 的 surface 区间重叠（20c）会产出几十条 warn —— 这是正常的真实信号，`probe_group` 是解药，**不要为了压数字去改区间**。
 
 ---
 
@@ -770,7 +817,7 @@ ERROR h2#sql_alias_exec: CVE CVE-2018-10054 的受影响区间 ['=1.4.197']
 
 | 步 | 内容 | 产出 | 验收 |
 |---|---|---|---|
-| 1 | `corpus.go` + `eval.go` + 单测 | 能加载知识包、能算出三值结果 | 用现有 `h2.yaml` / `log4j.yaml` 当夹具，单测覆盖 §7.5 全部四轮跑法 |
+| 1 | `corpus.go` + `eval.go` + 单测 | 能加载知识包、能算出三值结果 | 用现有 `h2.yaml` / `log4j.yaml` / `bladex.yaml` 当夹具，单测覆盖 §7.5 全部四轮跑法 |
 | 2 | `config.go` 的 `KnowledgeDir` + 签名热重载 | 目录缺失时零行为变化 | 删掉整目录跑一遍全流程，行为与今天一致 |
 | 3 | `signals.go` + `scheduler.go` | 能从事实算出 armed/parked | 注入 §7.5 的 fact 序列，断言出同样的 armed/parked 表 |
 | 4 | 接 `planner.go`（先只注入态势，不自动建意图） | planner 能看到「已就绪 / 挂起」 | 日志里能看到态势文本；模型确实去补缺失能力 |

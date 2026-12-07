@@ -72,6 +72,7 @@ export interface Task {
   company_ids?: number[]; // associated company scopes; current company assets join the task at creation
   share_global_assets?: boolean; // opt-in global asset visibility; default false
   coverage_enabled?: boolean; // 资产覆盖度功能开关(创建时定,默认开)；false=不计算/不展示覆盖度
+  vuln_knowledge_enabled?: boolean; // 漏洞知识包开关(默认关)；false=行为与未安装知识包完全一致
   proxy_route?: TaskProxyRoute;
 }
 

@@ -52,7 +52,7 @@ info.version      @asset:7
 ```
 
 指纹：**h2 1.4.200**，落在 `sample.jsonl` 里 CVE-2021-42392
-（`>=1.4.197 <2.0.206`）的受影响区间内。
+（`>=1.1.0 <=2.0.204`）的受影响区间内。
 
 ---
 
@@ -118,17 +118,21 @@ worker 原样看到 payload：
 
 ```yaml
 requires:
-  all_of:  [{cap: info.version, scope: asset}]
+  all_of:  []
   any_of:  [[{cap: input.jdbc_url, scope: asset}], [{cap: exec.cmd, scope: host}]]
   none_of: []
   version: {product: h2, ranges: [">=1.4.197"]}
 ```
 
-- `all_of`：`info.version@asset:7` → 满足
+- `all_of`：空 → 直接满足
 - `any_of`：`input.jdbc_url` 未授予；`exec.cmd@host` 未授予 → **两组都不满足**
 - 结论：**parked**，`missing = [input.jdbc_url@asset, exec.cmd@host]`
 
 版本检查：`1.4.200` 落在 `>=1.4.197` → TRUE（是有效候选，只是前置不齐）。
+
+> 注：版本不是靠 `all_of` 里的 `info.version` 表达的，而是靠独立的 `requires.version` 条件
+> （见 `README.md` §5「条件分两类」）。所以这里 `all_of` 为空 —— `info.version@asset:7`
+> 虽然在本轮已被授予，但它不参与 cap 条件的合取。
 
 ### entry `sql_file_access`
 

@@ -503,6 +503,7 @@ export const api = {
     planHeartbeatSeconds?: number;
     shareGlobalAssets?: boolean;
     coverageEnabled?: boolean;
+    vulnKnowledgeEnabled?: boolean;
     workerCount?: number;
     interceptRules?: AssetInterceptRuleInput[];
     schedule?: ScheduleInput;
@@ -525,6 +526,7 @@ export const api = {
       plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = 后端归一到默认 600(10min)
       share_global_assets: input.shareGlobalAssets ?? false,
       coverage_enabled: input.coverageEnabled ?? true, // 默认开;false=关闭资产覆盖度功能
+      vuln_knowledge_enabled: input.vulnKnowledgeEnabled ?? false, // 默认关;未装知识包时行为不变
       worker_count: input.workerCount ?? 0, // 0 = 用全局默认 workers
       intercept_rules: input.interceptRules ?? [], // 任务级资产拦截规则
       schedule: input.schedule ? schedulePayload(input.schedule) : undefined,
@@ -556,7 +558,14 @@ export const api = {
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
   updateTask: (
     id: string,
-    input: { name?: string; pinned?: boolean; remark?: string; share_global_assets?: boolean; worker_count?: number },
+    input: {
+      name?: string;
+      pinned?: boolean;
+      remark?: string;
+      share_global_assets?: boolean;
+      worker_count?: number;
+      vuln_knowledge_enabled?: boolean;
+    },
   ) => patch<Task>(`/tasks/${id}`, input),
   renameTask: (id: string, name: string) => patch<Task>(`/tasks/${id}`, { name }),
   pinTask: (id: string, pinned: boolean) => patch<Task>(`/tasks/${id}`, { pinned }),

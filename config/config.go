@@ -28,6 +28,9 @@ type Database struct {
 type Config struct {
 	Database Database `json:"database"`
 	SkillDir string   `json:"skill_dir"`
+	// KnowledgeDir points at the vuln knowledge pack root (knowledge/vuln).
+	// Empty means "not installed" — the surface layer then stays a no-op.
+	KnowledgeDir string `json:"knowledge_dir"`
 }
 
 // BaseDir is the directory that anchors all runtime artifacts (config.json and
@@ -123,6 +126,30 @@ func SkillDir() string {
 		d = filepath.Join(BaseDir(), "skills")
 	}
 	_ = os.MkdirAll(d, 0o755)
+	return d
+}
+
+// KnowledgeDir returns the vuln knowledge pack root with precedence:
+//
+//	env ARTEX_KNOWLEDGE_DIR  >  config file (knowledge_dir)  >  BaseDir()/knowledge/vuln
+//
+// It returns "" when the directory does not exist, so callers can treat a
+// missing pack as "not installed" and stay a no-op. Unlike SkillDir it never
+// creates the directory: the pack is data, and an empty directory would look
+// like an installed-but-empty pack.
+func KnowledgeDir() string {
+	var d string
+	if v := strings.TrimSpace(os.Getenv("ARTEX_KNOWLEDGE_DIR")); v != "" {
+		d = v
+	} else if v := strings.TrimSpace(Load().KnowledgeDir); v != "" {
+		d = v
+	} else {
+		d = filepath.Join(BaseDir(), "knowledge", "vuln")
+	}
+	info, err := os.Stat(d)
+	if err != nil || !info.IsDir() {
+		return ""
+	}
 	return d
 }
 

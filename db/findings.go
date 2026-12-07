@@ -40,6 +40,12 @@ type DBFinding struct {
 	ReportConversationID *int64 `json:"report_conversation_id,omitempty"`
 	CreatedAt            time.Time
 	TaskDescription      string // populated via LEFT JOIN on tasks
+
+	// SuccessCriteria 是漏洞知识包开启时 worker 引用的成功判据原文
+	// (entry.success_criteria 的某一条)。知识包关闭时为空串。
+	// 它是能力台账成立与否的证据链起点：grants 只由代码在 finding 成立时授予,
+	// 判据原文留在漏洞行里供人工复核。
+	SuccessCriteria string `json:"success_criteria"`
 }
 
 // Finding triage states (findings.status).
@@ -111,8 +117,13 @@ func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary
 
 // findingSelectCols is the column list (with task_description join) every finding
 // list query selects, so scanFinding stays in sync across callers.
+//
+// success_criteria 紧跟在 f.evidence 之后：db/finding_cases.go 里那一处
+// `strings.Replace(findingSelectCols, "f.evidence,", "”::text,", 1)` 只替换
+// "f.evidence," 这段文本、不改列数，所以新列既不能插进该子串中间，也不能自己
+// 含有 "f.evidence,"。
 const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.name, ''), f.severity, f.summary,
-		f.evidence, f.worker, f.asset_ids, COALESCE(f.status, 'pending'), COALESCE(f.remark, ''), f.created_at,
+		f.evidence, COALESCE(f.success_criteria, ''), f.worker, f.asset_ids, COALESCE(f.status, 'pending'), COALESCE(f.remark, ''), f.created_at,
 	       COALESCE(t.description, '') AS task_description, f.evidence_version, f.report_evidence_version,
 	(SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id)`
 
@@ -127,7 +138,7 @@ func scanFindings(rows interface {
 		f := &DBFinding{}
 		var aidsJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
-			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.Remark, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount); err != nil {
+			&f.Summary, &f.Evidence, &f.SuccessCriteria, &f.Worker, &aidsJSON, &f.Status, &f.Remark, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
@@ -544,7 +555,7 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 		f := &DBFinding{}
 		var aidsJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
-			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.Remark, &f.CreatedAt,
+			&f.Summary, &f.Evidence, &f.SuccessCriteria, &f.Worker, &aidsJSON, &f.Status, &f.Remark, &f.CreatedAt,
 			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.Report); err != nil {
 			return nil, err
 		}
@@ -711,7 +722,7 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 		LEFT JOIN tasks t ON f.task_id = t.id
 		WHERE f.id = $1`, id).Scan(
 		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
-		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.Remark, &f.CreatedAt,
+		&f.Summary, &f.Evidence, &f.SuccessCriteria, &f.Worker, &aidsJSON, &f.Status, &f.Remark, &f.CreatedAt,
 		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.Report, &reportConv)
 	if err == sql.ErrNoRows {
 		return nil, nil

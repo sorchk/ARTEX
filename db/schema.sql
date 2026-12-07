@@ -241,6 +241,9 @@ END $$;
 CREATE INDEX IF NOT EXISTS idx_expnodes_part     ON exploration_nodes(exploration_id, kind);
 CREATE INDEX IF NOT EXISTS idx_expnodes_frontier ON exploration_nodes(exploration_id, priority DESC)
     WHERE kind='intent' AND state='open';
+-- 按状态查在飞节点（漏洞知识包排程要枚举所有 open/running 的利用面意图，
+-- 不能只取"最近 N 条"，否则老的在飞意图会被漏掉、同一利用面被重复建）。
+CREATE INDEX IF NOT EXISTS idx_expnodes_state    ON exploration_nodes(exploration_id, kind, state);
 DROP TRIGGER IF EXISTS trg_expnodes_upd ON exploration_nodes;
 CREATE TRIGGER trg_expnodes_upd BEFORE UPDATE ON exploration_nodes
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -531,6 +534,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     stop_reason TEXT NOT NULL DEFAULT '',
     plan_heartbeat_seconds INTEGER NOT NULL DEFAULT 300,
     coverage_enabled BOOLEAN NOT NULL DEFAULT true,
+    -- 漏洞知识包(knowledge/vuln)总开关。默认 false=关闭,行为与接入前完全一致。
+    -- 开启后 surface 层才会注入态势/建意图/读能力台账;知识包目录缺失时仍 no-op。
+    vuln_knowledge_enabled BOOLEAN NOT NULL DEFAULT false,
     worker_count   INTEGER NOT NULL DEFAULT 0, -- 0=用全局默认 workers
     pinned_at      TIMESTAMPTZ,
     first_run_at   TIMESTAMPTZ,
@@ -563,6 +569,9 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued BOOLEAN NOT NULL DEFAULT false
 -- 给 agent 开放 add_task_scope/list_untested_assets;false=全部关闭(见 task_scope.go)。
 -- 存量任务默认 true 保持原行为;company 关联(task_scope kind=company)不受此开关影响。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS coverage_enabled BOOLEAN NOT NULL DEFAULT true;
+-- 漏洞知识包(knowledge/vuln)总开关;补旧库。false(默认)=不启用,行为与接入前完全一致。
+-- 开启后 surface 层才注入态势/建意图/读能力台账;知识包目录缺失时仍为 no-op。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS vuln_knowledge_enabled BOOLEAN NOT NULL DEFAULT false;
 -- Global asset reuse is opt-in, including for pre-existing tasks.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS share_global_assets BOOLEAN NOT NULL DEFAULT false;
 -- 任务级 Worker 运行数量;0=用全局默认(settings.workers)。补旧库。
@@ -1195,6 +1204,11 @@ CREATE TABLE IF NOT EXISTS findings (
     report_conversation_id BIGINT REFERENCES conversations(id) ON DELETE SET NULL,
     -- 人工备注；默认空，供漏洞详情页与列表记录复核/排查备忘。
     remark      TEXT NOT NULL DEFAULT '',
+    -- 漏洞知识包开启时，worker 报告漏洞时引用的成功判据原文（entry.success_criteria
+    -- 的某一条片段）。知识包关闭时为空串。这一列是「能力台账能否成立」的证据链
+    -- 起点：grants 只由代码在 finding 成立时授予，判据原文留在漏洞行里供人工复核，
+    -- 便于事后核对"当时凭什么认为这条判据成立"。
+    success_criteria TEXT NOT NULL DEFAULT '',
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending';
@@ -1202,6 +1216,13 @@ ALTER TABLE findings ADD COLUMN IF NOT EXISTS name   TEXT NOT NULL DEFAULT '';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS report TEXT NOT NULL DEFAULT '';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS report_conversation_id BIGINT REFERENCES conversations(id) ON DELETE SET NULL;
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS remark TEXT NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS success_criteria TEXT NOT NULL DEFAULT '';
+
+-- 归档恢复走 `INSERT INTO findings SELECT * FROM json_populate_recordset(NULL::findings,$1::json)`：
+-- json_populate_recordset 对归档里**缺失的列显式写 NULL**，绕过 SQL DEFAULT，于是
+-- success_criteria 列出现之前导出的旧归档恢复时会撞 NOT NULL 约束，整批恢复失败。
+-- 兼容处理放在 Go 侧（db/finding_traffic_archive.go 的 normalizeArchivedFindingVersions），
+-- 与 remark / evidence_version 走同一处，不额外引入触发器。
 CREATE INDEX IF NOT EXISTS idx_findings_task ON findings(task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_findings_time ON findings(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_findings_status ON findings(status, created_at DESC);
@@ -1715,3 +1736,66 @@ CREATE TABLE IF NOT EXISTS mcp_audit_log (
     duration_ms BIGINT NOT NULL DEFAULT 0,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- 漏洞知识包能力台账：某任务在某资产/主机上已获得的能力。
+-- 只由代码写入（grants 授予），模型不能直接声明自己拿到了能力。
+-- 详见 knowledge/vuln/DESIGN-v2.md §2.4。
+CREATE TABLE IF NOT EXISTS cap_grants (
+    id             BIGSERIAL PRIMARY KEY,
+    task_id        BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    cap            TEXT NOT NULL,              -- capabilities.yaml 的 id，如 exec.cmd
+    scope          TEXT NOT NULL CHECK (scope IN ('asset','host','network','origin')),
+    scope_ref      BIGINT NOT NULL DEFAULT 0,  -- asset/host: assets.id；network/origin: 0
+    surface_id     TEXT NOT NULL DEFAULT '',  -- product/entry；非 grants 来源时为空
+    source_finding_id BIGINT REFERENCES findings(id) ON DELETE SET NULL,
+    source_fact_id    BIGINT REFERENCES exploration_nodes(id) ON DELETE SET NULL,
+    state          TEXT NOT NULL DEFAULT 'active'
+                   CHECK (state IN ('active','revoked')),
+    granted_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    revoked_at     TIMESTAMPTZ,
+    note           TEXT NOT NULL DEFAULT ''
+);
+-- 同一任务下同一次授予只留一条：重复 confirmed 不产生新行。
+CREATE UNIQUE INDEX IF NOT EXISTS uq_cap_grants_one
+    ON cap_grants(task_id, cap, scope, scope_ref, surface_id);
+CREATE INDEX IF NOT EXISTS idx_cap_grants_task ON cap_grants(task_id, state);
+CREATE INDEX IF NOT EXISTS idx_cap_grants_ref  ON cap_grants(task_id, scope, scope_ref);
+
+-- 版本证据：记录某个产品当时被观测到的版本原文与归一化结果。
+-- 版本判为 n/a 后若出现新证据需要复活，此表是唯一依据（否则事实折叠后证据会丢）。
+CREATE TABLE IF NOT EXISTS surface_version_evidence (
+    id            BIGSERIAL PRIMARY KEY,
+    task_id       BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    product       TEXT NOT NULL,
+    version       TEXT NOT NULL,              -- 归一化后的三段版本
+    raw_quote     TEXT NOT NULL,              -- 原文片段，用于人工复核
+    source_fact_id BIGINT REFERENCES exploration_nodes(id) ON DELETE SET NULL,
+    confidence    TEXT NOT NULL DEFAULT 'observed'
+                  CHECK (confidence IN ('observed','inferred')),
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_surface_version_task ON surface_version_evidence(task_id, product, created_at DESC);
+
+-- 漏洞知识包阶段 6：每轮度量的落库表。
+-- 一行 = 某个任务某一轮 planner 的度量快照：全量 armed/parked/n-a 计数
+-- （不受展示用摘要的截断影响）、version_unknown 占比，以及漏判/误判候选的
+-- 条数。detail 里放候选明细（漏判候选、过授候选、n/a 复核记录），供人工复核。
+-- 详见 knowledge/vuln/DESIGN-v2.md §2.9。
+CREATE TABLE IF NOT EXISTS knowledge_round_metrics (
+    id             BIGSERIAL PRIMARY KEY,
+    task_id        BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    round          INTEGER NOT NULL DEFAULT 0,   -- 轮次由数据库分配：同任务已有最大值 +1
+    granted_count  INTEGER NOT NULL DEFAULT 0,  -- 已授予能力实例数
+    armed_count    INTEGER NOT NULL DEFAULT 0,  -- 可直接测试的利用面数
+    parked_count   INTEGER NOT NULL DEFAULT 0,  -- 前置未满足、待解锁的利用面数
+    na_count       INTEGER NOT NULL DEFAULT 0,  -- 已被版本/排除条件判掉的利用面数
+    version_unknown_count INTEGER NOT NULL DEFAULT 0,
+    version_unknown_ratio DOUBLE PRECISION NOT NULL DEFAULT 0,
+    missed_signal_count INTEGER NOT NULL DEFAULT 0, -- 漏判候选（signals.yaml 缺口）
+    orphan_grant_count  INTEGER NOT NULL DEFAULT 0, -- 过授候选（拿到了但没人要）
+    revoked_grant_count INTEGER NOT NULL DEFAULT 0, -- 台账里被收回的授权数（误判信号）
+    detail         JSONB NOT NULL DEFAULT '{}',   -- 候选明细，供导出与人工复核
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_krm_task ON knowledge_round_metrics(task_id, round);
+CREATE INDEX IF NOT EXISTS idx_krm_created ON knowledge_round_metrics(created_at DESC);

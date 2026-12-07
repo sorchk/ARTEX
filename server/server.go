@@ -891,6 +891,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/task-archives/delete/batch", s.deleteTaskArchivesBatch)
 	mux.HandleFunc("GET /api/tasks/{id}/coverage", s.taskCoverage)
 	mux.HandleFunc("GET /api/tasks/{id}/coverage-graph", s.taskCoverageGraph)
+	// 漏洞知识包的度量:每轮 armed/parked/n-a 计数、漏判候选与过授候选。
+	mux.HandleFunc("GET /api/tasks/{id}/knowledge/metrics", s.taskKnowledgeMetrics)
+	mux.HandleFunc("GET /api/knowledge/comparison", s.knowledgeToggleComparison)
 	// Asset relationships are read directly from the asset store. This action
 	// only runs the topology explanation and produces the asset/network reports.
 	mux.HandleFunc("POST /api/tasks/{id}/topology-mapping", s.taskAssetMapping)
@@ -1825,6 +1828,7 @@ type createTaskReq struct {
 	SeedFirstIntent      *bool            `json:"seed_first_intent,omitempty"` // 创建时直接下发一条种子意图(内容=描述+目标),让 worker 免等首轮 planner 直接开跑;省略/null=默认关闭,走标准先规划再执行。显式传 true 才开(CTF 常一 work 解决时可省掉开跑前的 planner 轮)。
 	ShareGlobalAssets    bool             `json:"share_global_assets"`
 	CoverageEnabled      *bool            `json:"coverage_enabled,omitempty"` // 资产覆盖度功能;省略/null=默认开(true)。false=关闭覆盖度计算/展示/自动累积范围+隐藏 add_task_scope/list_untested_assets。company 关联不受影响。
+	VulnKnowledgeEnabled *bool            `json:"vuln_knowledge_enabled,omitempty"` // 漏洞知识包增强;省略/null=默认关(false),行为与接入前一致。true=启用 knowledge/vuln 的利用面推理与能力台账。
 	Remark               string           `json:"remark,omitempty"`           // 任务备注(最多2000字);空=无
 	WorkerCount          int              `json:"worker_count,omitempty"`     // 本任务 Worker 数;0/省略=用全局默认;上限50
 	// InterceptRules 任务级资产拦截/允许规则(创建时录入,存 task_intercept_rules,不进全局表)。
@@ -1966,6 +1970,7 @@ func (s *Server) createTaskFromRequest(req createTaskReq) (*Task, *taskCreateErr
 		NoResultSeconds: req.NoResultSeconds, NoResultMinFindings: req.NoResultMinFindings, NoResultMinSeverity: req.NoResultMinSeverity,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
 		CoverageEnabled:   req.CoverageEnabled,
+		VulnKnowledgeEnabled: req.VulnKnowledgeEnabled,
 		ShareGlobalAssets: req.ShareGlobalAssets,
 		Remark:            remark,
 		WorkerCount:       req.WorkerCount,

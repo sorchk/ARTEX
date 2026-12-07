@@ -355,6 +355,10 @@ entries:
     cves: [CVE-2025-70982]
     severity_hint: high
 
+    # 本条只验证「未授权写入」：普通账号能把用户数据写进库。
+    # 「导入的账号是不是管理员」属于提权结论，由 bladex_import_user_role_escalation
+    # 单独验证——那条以本条授予的 db.query_write@asset 为前置，构成显式链条，
+    # 而不是把没验证过的 admin 权限塞进本条的 grants。
     requires:
       all_of:
         - cap: net.http_service
@@ -382,22 +386,23 @@ entries:
         action: "POST /api/blade-user/import-user，multipart 上传该文件，携带普通用户 Token"
         expect: "返回成功（200）而不是未授权或无权限"
       - id: s3
-        title: 验证数据落库
+        title: 验证数据写入落库
         action: "GET /api/blade-user/list 或 /api/blade-user/user-list 查找刚导入的测试账号"
-        expect: "新账号出现在用户列表中"
+        expect: "新账号出现在用户列表中，且字段与导入文件一致"
       - id: s4
-        title: 确认角色影响
-        action: "用新账号登录，检查其角色是否为管理员"
-        expect: "登录成功且角色符合预期（据此决定是否升级为提权结论）"
+        title: 对照管理员调用
+        action: "用管理员账号调用同一接口导入另一条测试记录，比较两次响应"
+        expect: "两次响应无可区分的权限差异（证明接口未对调用者做权限校验）"
 
     success_criteria:
-      - "普通账号调用导入接口成功，且导入的账号确实落库"
+      - "普通账号调用导入接口成功，且导入的账号确实写入落库（可在用户列表中查到）"
       - "接口本身未对调用者做权限校验（与管理账号调用结果无可区分的拒绝）"
 
+    # 曾经同时授 auth.session_admin@asset，但角色结论要到「导入的账号登录后
+    # 实测权限」才算数，本条的 probe 做不到——属于过度授予（CHECKS.md 检查 19）。
+    # 提权那条拆到 bladex_import_user_role_escalation。
     grants:
       - cap: db.query_write
-        scope: asset
-      - cap: auth.session_admin
         scope: asset
 
     evidence_template: |
@@ -405,6 +410,82 @@ entries:
       调用者角色: <普通账号与其角色>
       导入内容: <仅测试账号，字段说明>
       落库验证: <用户列表中出现该账号的证据>
+      版本: <version_or_unknown>
+      CVE 归因: <按 vulns/bladex.jsonl 的区间命中哪个编号写哪个>
+
+    references:
+      - https://nvd.nist.gov/vuln/detail/CVE-2025-70982
+      - https://github.com/chillzhuang/SpringBlade/issues/34
+
+  # ------------------------------------------------------------------
+  - entry: bladex_import_user_role_escalation
+    name: 用户导入接口可写入管理员角色（导入即提权）
+    surface: auth_bypass
+    # 与 bladex_import_user_noauthz 共用同一 CVE：同一个未鉴权入口，
+    # 区别在于本条要证明的是「导入的账号拿到管理员权限」。
+    # vulns/bladex.jsonl 里 playbook_entry 指向主 entry（noauthz），本条作为补充。
+    cves: [CVE-2025-70982]
+    severity_hint: critical
+
+    # 前置比 noauthz 多一条 db.query_write@asset：先确认导入通道可写，
+    # 再去验证角色是否被提权——避免把「导入失败」误当成「提权失败」。
+    requires:
+      all_of:
+        - cap: net.http_service
+          scope: asset
+        - cap: auth.session_user
+          scope: asset
+        - cap: db.query_write
+          scope: asset
+      any_of: []
+      none_of: []
+      version:
+        product: bladex
+        ranges: [">=4.5.0 <4.6.0"]
+    unknown_version_policy: probe
+
+    detect:
+      - "导入模板含角色字段，且该字段值直接决定新账号的角色"
+      - "版本落在 4.5.x"
+
+    probe:
+      - id: s1
+        title: 准备带管理员角色的导入文件
+        action: "构造只含一条测试用户记录的 CSV/XLS，角色字段填管理员角色标识（如 administrator），不要包含真实用户数据"
+        expect: "文件就绪，角色字段值为管理员角色标识"
+      - id: s2
+        title: 用低权限账号导入
+        action: "POST /api/blade-user/import-user，multipart 上传该文件，携带普通用户 Token"
+        expect: "返回成功（200）而不是未授权或无权限"
+      - id: s3
+        title: 用新账号登录
+        action: "用刚导入的测试账号走正常登录流程，取得 Blade-Auth Bearer Token"
+        expect: "登录成功并拿到有效 Token"
+      - id: s4
+        title: 实测管理员权限
+        action: "带该 Token 请求管理域接口：/api/blade-system/menu/list、/api/blade-system/role/list、/api/blade-user/list"
+        expect: "至少一个管理域接口返回 200 且带管理数据（而不是未授权信封）"
+      - id: s5
+        title: 负面对照
+        action: "用导入前的普通账号请求同一个管理域接口"
+        expect: "返回未授权（证明起作用的是导入的角色，而不是接口本身无鉴权）"
+
+    success_criteria:
+      - "导入的测试账号可登录，并取得有效 Token"
+      - "该账号能访问管理域接口并拿到管理数据"
+      - "导入前的普通账号访问同一接口被拒（构成对照）"
+
+    grants:
+      - cap: auth.session_admin
+        scope: asset
+
+    evidence_template: |
+      接口: /api/blade-user/import-user
+      调用者角色: <普通账号与其角色>
+      导入角色字段: <填入的管理员角色标识>
+      新账号登录: <登录响应与 Token 是否取得>
+      管理接口实测: <path + 响应摘要>
+      对照: <导入前普通账号访问同一接口的结果>
       版本: <version_or_unknown>
       CVE 归因: <按 vulns/bladex.jsonl 的区间命中哪个编号写哪个>
 
@@ -479,9 +560,13 @@ entries:
     cves: [CVE-2026-56100]
     severity_hint: critical
 
-    # 5.x 的改造把 blade-service-api 下的 Feign 客户端接口以 @RestController
+    # 4.x 的改造把 blade-service-api 下的 Feign 客户端接口以 @RestController
     # 形式暴露，网关认证过滤器只解析 JWT、不校验角色与调用方身份。
     # 公告端点路径未逐条列出，因此这里按候选端点逐个探测。
+    #
+    # 版本口径：vulns/bladex.jsonl 里 CVE-2026-56100 的 summary 写明 5.0.0 已修复，
+    # 因此本条 surface 区间上界取 <5.0.0，与 CVE 区间的上界一致。
+    # （早期注释写「5.x 的改造」是笔误：5.x 是修复方，不是引入方。）
     requires:
       all_of:
         - cap: net.http_service
@@ -544,13 +629,16 @@ entries:
     # Blade-Auth 是 HS512 的 JWT，签名密钥来自配置项 blade.token.sign-key；
     # 2.7.3 ~ 4.x 的发行 jar 里该密钥是硬编码的，拿到就能签任意角色 Token。
     # 注意：JWT 里的 sign-key 值不要写进知识包，按「已知可从发行包取得」处理。
+    #
+    # 前置曾经是 auth.jwt_sign_key@asset —— 那是循环前置：要拿到签名密钥才排这条候选，
+    # 而签名密钥正是本条 s1 要去取的东西（自证循环，CHECKS.md 检查 15 的语义形态）。
+    # 改成「能独立获得」的能力：目标可达 + 手里已有源码或配置（密钥就从这里面读出来）。
     requires:
       all_of:
         - cap: net.http_service
           scope: asset
-        - cap: auth.jwt_sign_key
-          scope: asset
-      any_of: []
+      any_of:
+        - [{cap: info.source_code, scope: asset}, {cap: info.config_file, scope: asset}]
       none_of: []
       version:
         product: bladex
@@ -563,13 +651,13 @@ entries:
 
     probe:
       - id: s1
-        title: 取得签名密钥
-        action: "从已获取的发行 jar / 配置 / 报错信息里定位 blade.token.sign-key 的取值（来源写清楚，不要凭空假设）"
-        expect: "拿到可用的签名密钥，或明确无法取得"
+        title: 从已拿到的源码/配置里定位签名密钥
+        action: "在已获取的发行 jar、源码或配置文件里定位 blade.token.sign-key 的取值（来源写清楚，不要凭空假设）；若本轮手上没有源码或配置，先去取（下载 jar / 读配置文件 / 触发报错泄露路径）"
+        expect: "拿到可用的签名密钥并记录来源位置，或明确无法取得"
       - id: s2
         title: 伪造管理员 Token
         action: "用该密钥签一个 HS512 Token，claim 含 role_name=administrator、tenant_id=000000、token_type=access_token、client=blade，exp 设为未来"
-        expect: "签出的 Token 结构与真实 Token 一致"
+        expect: "签出的 Token 结构与真实 Token 一致（header alg=HS512，claim 字段齐全）"
       - id: s3
         title: 验证提权
         action: "带伪造 Token 请求 /api/blade-system/menu/list、/api/blade-user/list"
@@ -860,9 +948,9 @@ entries:
         action: "把实体改为 file:///etc/passwd 或应用配置中的路径，观察是否被回显或影响解析"
         expect: "读到本地文件内容或出现文件相关的解析行为"
       - id: s3
-        title: 影响确认
-        action: "判断该 XXE 是否只读文件，还是能进一步落地文件/触发外部实体处理（如 XSLT、模板执行）"
-        expect: "影响面结论明确；若能落地或执行，按 rce 记"
+        title: 读取范围确认
+        action: "换成另一个已知内容的文件（如 /etc/hostname 或应用内的静态资源）再读一次，核对回显内容与该路径实际内容是否一致"
+        expect: "回显内容与目标上该路径的实际内容一致（排除把报错文本当成文件内容）"
       - id: s4
         title: 负面对照
         action: "提交不含 DOCTYPE 的正常报表定义"
@@ -872,10 +960,12 @@ entries:
       - "我方收到目标因外部实体解析发起的请求，或回显出本地文件内容"
       - "不含 DOCTYPE 的对照组无外带"
 
+    # 本条只验证到「外部实体解析 → 外带 / 读本地文件」。
+    # 曾经授过 exec.cmd@host，但 probe 与 success_criteria 从未验证命令执行，
+    # 属于过度授予（CHECKS.md 检查 19），已删除。
+    # 若后续要授 exec.cmd，必须先补一条 expect 可观测的命令执行验证步骤。
     grants:
       - cap: file.read
-        scope: host
-      - cap: exec.cmd
         scope: host
 
     evidence_template: |
@@ -897,8 +987,9 @@ entries:
     cves: [CVE-2026-36763]
     severity_hint: medium
 
-    # XSS 不直接扩展能力面；这里给出的 grant 是「拿到管理员浏览器上下文」后的
-    # 产物（公告由管理员查看），前提是有人会打开这条公告。
+    # XSS 本身不扩展服务端能力面：存储型 XSS 要变成 auth.session_admin，
+    # 需要管理员真的打开这条公告并让脚本取到其会话——那是「是否有人上钩」，
+    # 不是本条 probe 能验证的东西。grants 因此为空（与 bladex_iframe_url_xss 一致）。
     requires:
       all_of:
         - cap: net.http_service
@@ -933,9 +1024,9 @@ entries:
     success_criteria:
       - "提交的脚本内容在存储侧未被转义，回读原样可见"
 
-    grants:
-      - cap: auth.session_admin
-        scope: asset
+    # 曾经授 auth.session_admin@asset，但 probe 与 success_criteria 只证明
+    # 「存储侧未转义」，证明不了管理员权限——属于过度授予（CHECKS.md 检查 19），已删除。
+    grants: []
 
     evidence_template: |
       接口: /api/blade-desk/notice/submit
@@ -1142,13 +1233,17 @@ entries:
         action: "检查返回记录里的 username/password/url 字段是否为明文"
         expect: "拿到明文库账号口令或 JDBC 连接串"
       - id: s3
+        title: 确认泄露的是生效配置
+        action: "把响应里的 driverClass/url/username 与应用实际生效的数据源配置对照（读 application.yml 或 blade_datasource 表的对应行），确认返回的就是运行时在用的配置文件内容"
+        expect: "响应内容与目标生效的配置文件内容一致（证明读到的不是脱敏或占位值）"
+      - id: s4
         title: 交叉验证
         action: "用拿到的连接串尝试连库（或只做握手探测）"
         expect: "确认这些凭据真实可用"
 
     success_criteria:
       - "普通权限会话读到了数据源连接串与口令字段"
-      - "字段内容为明文而非掩码"
+      - "字段内容为明文而非掩码，且与目标生效的配置文件内容一致"
 
     grants:
       - cap: info.config_file

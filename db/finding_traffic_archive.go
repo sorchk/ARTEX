@@ -83,6 +83,13 @@ func normalizeArchivedFindingVersions(raw json.RawMessage) (json.RawMessage, err
 		if row["remark"] == nil {
 			row["remark"] = ""
 		}
+		// success_criteria 是漏洞知识包阶段 5 新增的列（NOT NULL DEFAULT ''）。
+		// 归档恢复用 json_populate_recordset 插入，它对归档里缺失的列显式写 NULL、
+		// 绕过 SQL DEFAULT，所以该列出现之前导出的旧归档恢复时会撞 NOT NULL 约束。
+		// 与 remark 一样在这里补成空串。
+		if row["success_criteria"] == nil {
+			row["success_criteria"] = ""
+		}
 	}
 	return json.Marshal(rows)
 }

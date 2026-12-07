@@ -504,6 +504,34 @@ FROM findings WHERE id=$1 FOR UPDATE`, id).
 	if _, err := tx.ExecContext(ctx, `UPDATE findings SET status=$2 WHERE id=$1`, id, status); err != nil {
 		return from, true, false, false, err
 	}
+	// 状态流转到「漏洞不算真的成立」时，收回这个漏洞带来的能力授权
+	// （见 shouldRevokeGrants 的集合与理由）。放在同一个事务里：状态与台账
+	// 必须一起生效，否则会出现"状态已是误报、台账还留着能力"的窗口。
+	//
+	// **撤销失败不阻断状态流转**：能力台账是增强能力，漏洞状态才是产品本身。
+	// 台账收回失败（表缺失、瞬时故障）不该让"把误报标成误报"这个动作失败——
+	// 那会让操作员既改不了状态、也拿不回授权，只剩一个坏掉的中间状态。
+	// 撤销行数为 0 也是正常情况（这个漏洞本来就没授权过任何能力）。
+	//
+	// 但"捕获错误就继续"在 PostgreSQL 里是做不到的：事务内任一语句报错会让整个
+	// 事务进入 aborted 状态，此后所有语句（含 COMMIT）一律失败——于是"不阻断"
+	// 反而会让状态更新**也**提交不了。所以这里用保存点把撤销这条语句的错误隔离
+	// 掉（与 RecordNotificationEventTx 同一手法）：失败时回滚到保存点，事务恢复
+	// 可用，状态照常提交，只丢掉这一次收回并留下一行日志。
+	if shouldRevokeGrants(status) {
+		if _, spErr := tx.ExecContext(ctx, `SAVEPOINT grants_revoke`); spErr != nil {
+			// 连保存点都建不起来：跳过收回（不碰事务状态），状态更新照常走。
+			log.Printf("[grants] 建立保存点失败 finding=%d（跳过收回能力授权）: %v", id, spErr)
+		} else if _, revokeErr := revokeGrantsForFindingTx(tx, id); revokeErr != nil {
+			log.Printf("[grants] 收回漏洞能力授权失败 finding=%d status=%s（漏洞状态已更新，不受影响）: %v", id, status, revokeErr)
+			if _, rbErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT grants_revoke`); rbErr != nil {
+				log.Printf("[grants] 回滚保存点失败 finding=%d: %v", id, rbErr)
+			}
+		} else {
+			// 释放保存点，避免长事务里积攒无用的保存点。
+			_, _ = tx.ExecContext(ctx, `RELEASE SAVEPOINT grants_revoke`)
+		}
+	}
 	var assets []int64
 	_ = json.Unmarshal(assetIDs, &assets)
 	notified = RecordNotificationEventTx(ctx, tx, notify.EventFindingStatusChanged, id, notify.Snapshot{

@@ -16,6 +16,15 @@ export const taskMessages = {
   ],
   "taskWorkers.saved": ["Worker 并发已更新", "Worker concurrency updated"],
   "taskWorkers.saveFailed": ["Worker 并发更新失败：{{message}}", "Could not update Worker concurrency: {{message}}"],
+  "taskVulnKnowledge.label": ["漏洞知识包", "Vuln knowledge pack"],
+  "taskVulnKnowledge.on": ["已启用", "enabled"],
+  "taskVulnKnowledge.off": ["未启用", "disabled"],
+  "taskVulnKnowledge.enabled": ["漏洞知识包已启用", "Vuln knowledge pack enabled"],
+  "taskVulnKnowledge.disabled": ["漏洞知识包已关闭", "Vuln knowledge pack disabled"],
+  "taskVulnKnowledge.saveFailed": [
+    "漏洞知识包开关更新失败：{{message}}",
+    "Could not update the vuln knowledge pack switch: {{message}}",
+  ],
   "taskFiles.tab": ["文件", "Files"],
   "taskFiles.tree": ["目录树", "Directory tree"],
   "taskFiles.recent": ["最近文件", "Recent files"],
@@ -466,6 +475,11 @@ export const taskMessages = {
   "taskUI.coverageHelp": [
     "默认开启：计算并展示测试覆盖度、态势图显示测试进度、自动累积测试范围。关闭后不再计算/展示覆盖度， 态势图仅展示资产不显示进度，agent 也不再获得范围类工具。关闭不影响「关联企业资产范围」。",
     "On by default. Calculate coverage, show test progress on the asset graph and accumulate test scope. When disabled, the graph shows assets without progress, coverage is not calculated and Agents do not receive scope tools. Linked company scopes are unaffected.",
+  ],
+  "taskUI.vulnKnowledge": ["漏洞知识包", "Vuln knowledge pack"],
+  "taskUI.vulnKnowledgeHelp": [
+    "默认关闭。开启后 agent 会加载漏洞知识包（产品能力词表、判定信号、利用面 playbook），按版本与已观测事实判定哪些利用面可打。知识包未安装时本开关无效，行为与现在完全一致。",
+    "Off by default. When enabled, Agents load the vuln knowledge pack (capability vocabulary, detection signals, exploit playbooks) and decide which exploit surfaces apply based on version and observed facts. If the pack is not installed this switch has no effect and behaviour is unchanged.",
   ],
   "taskUI.creating": ["创建中", "Creating"],
   "taskUI.create": ["创建", "Create"],

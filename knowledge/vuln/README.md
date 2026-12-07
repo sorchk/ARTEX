@@ -13,18 +13,25 @@ knowledge/vuln/
 ├── capabilities.yaml       # 能力词表：能力的定义（名词）
 ├── signals.yaml            # 判定规则：从事实文本识别能力与产品指纹（谓词）
 ├── vulns/
-│   └── sample.jsonl        # 已知漏洞离线快照：产品+版本 → CVE
+│   ├── sample.jsonl        # 已知漏洞离线快照：产品+版本 → CVE（h2 / log4j2 / struts2 / tomcat）
+│   └── bladex.jsonl        # 同上（bladex / springblade）
 ├── playbooks/
 │   ├── h2.yaml             # 一个产品一个文件，内含多个利用面(entry)
-│   └── log4j.yaml
+│   ├── log4j.yaml
+│   └── bladex.yaml
 ├── examples/
 │   └── walkthrough.md      # 端到端演算：一个 H2 任务怎么走完的
-└── validate.py             # 内部一致性校验器
+├── CHECKS.md               # 校验项契约：判定口径的唯一定义
+└── validate.py             # 内部一致性校验器（21 项）
 ```
+
+当前规模（`python3 knowledge/vuln/validate.py` 的输出为准）：**能力 53 条 / playbook 3 个 / 利用面 24 个**（h2 3 条、log4j2 3 条、bladex 18 条）。
 
 配套阅读顺序：先看 `README.md`（规范），再看 `examples/walkthrough.md`（演算）。
 
 **这套机制的整体设计与工程改动清单见同目录的 `DESIGN.md`** —— 本文件只讲「怎么写数据」，`DESIGN.md` 讲「为什么这么设计、代码怎么接」。
+
+**修订说明见 `DESIGN-v2.md`**（问题清单 + 修订方案 + 验收标准），**校验口径见 `CHECKS.md`**（校验器、signals/playbooks 数据、SKILL 三者共用同一份定义）。与本文冲突处以后两者为准。
 
 ---
 
@@ -146,7 +153,7 @@ caps:             # 能力判定
     note: 为什么要这么写
 ```
 
-### 六条判定原则
+### 八条判定原则
 
 **1. 只认 observed 事实。**
 `confidence=inferred` 的事实既不授予能力，也不产生反向否定。理由：inferred 是模型的推测，用它去激活漏洞会把幻觉变成攻击流量。这与 `agent/promptcatalog.go:69` 的纪律一致。
@@ -164,6 +171,8 @@ caps:             # 能力判定
 ```
 
 **写 exclude 的规矩**：只写明确的否定词，不要写「失败」这种宽泛词。否则「SQL 执行成功但后续某步失败」会被整个排除掉。
+
+`exclude` 是**必填**字段（校验项 16）：只写 `match` 不写 `exclude` 的规则，遇到否定结论会误授能力。
 
 **4. scope_ref 由事实的资产锚点决定，规则里不写死。**
 
@@ -191,6 +200,23 @@ caps:             # 能力判定
 - 写完拿 3～5 句真实措辞的样本句跑一遍 `re.search`，确认能命中、且否定句被 `exclude` 挡住。
 
 `signals.yaml` 里的 `sig_input_jdbc_url` 就是踩过这个坑的实例（折行版让「JDBC 连接串可控」永远匹配不上）。
+
+**8. 否定守卫按分句判定。**
+Go RE2 没有环视，所以「控制台**不**可访问」里的 `可访问` 照样会命中 `match`。运行时的否定守卫按下面的规则兜住它：
+
+- 把 `summary+detail+evidence` 按**分句**切开（中英文句号、分号、换行）；
+- 只在**命中 `match` 的那个分句**里查否定前缀，窗口 12 字符；
+- `exclude` 同样限定在同一分句，避免「执行成功但后续某步失败」被整体否决。
+
+否定词表（固定，不随规则变）：
+
+```
+未 不 无法 未能 没有 失败 超时 拒绝 不可 无响应 filtered refused denied timeout
+```
+
+**为什么必须按分句**：整条事实拼接后判定的话，任一处出现否定词就会否决整次授予 —— 而 `record_fact` 的提示词明确鼓励把「端口关闭 / 参数不可注入」这类否定结论写成 `observed` 事实，否定句是常态输入，不是异常。
+
+校验项 17 是这条原则的**静态近似**：它只检查「`match` 含触发词（可访问 / 收到 / 成功 / 下载到 / 读到 / 拿到）时 `exclude` 是否覆盖了对应否定词」（映射表见 `CHECKS.md` §4）。静态只能提示，运行时才真正拦截。
 
 ### techs 的 grants
 
@@ -228,7 +254,18 @@ caps:             # 能力判定
 | `surface` | 利用面类型，与 playbook 的 `surface` 同枚举 |
 | `summary` | 一句话描述，给人看 |
 | `refs` | 外部参考链接 |
-| `playbook_entry` | 对应的 playbook entry id；**为 null 表示尚未编写利用面** |
+| `playbook_entry` | 对应的 playbook entry id。**支持字符串或字符串数组**（一个 CVE 对应多条利用面时用数组）；`null` / `""` / `[]` 都表示尚未编写利用面 |
+
+### `playbook_entry` 的两种写法
+
+```jsonl
+{"cve":"CVE-2018-10054", ..., "playbook_entry":"sql_alias_exec"}
+{"cve":"CVE-2025-70982", ..., "playbook_entry":["bladex_import_user_noauthz","bladex_import_user_role_escalation"]}
+```
+
+- 数组形式用于「一个 CVE 对应多条利用面」——例如一条 entry 拆成「未授权写入」+「导入即提权」。
+- 校验器按集合语义去重，任一 id 在对应产品 playbook 里不存在即 error（校验项 13）。
+- 数组元素必须都是字符串；整体不是字符串/数组/ null 时报 error，不静默丢弃。
 
 ### 区间必须按 CVE 逐条维护
 
@@ -239,6 +276,21 @@ caps:             # 能力判定
 - `sql_file_access` 挂着 CVE-2021-42392，那是 `JdbcUtils.getConnection` 的 JNDI 问题，也不是文件读写。
 
 结论：**区间跟着 CVE 号走，不跟着利用面走**。利用面只引用编号。要改区间就改这一条 jsonl，改一处。
+
+### 区间的开闭语义必须严格
+
+`<X` 是**开**上界（不含 X），`<=X` 是**闭**上界（含 X），`>X` 开下界，`>=X` 闭下界，`=X` 闭单点。校验器的重叠判定严格区分开闭，否则边界版本会被算错：
+
+| 区间 A | 区间 B | 是否重叠 | 原因 |
+|---|---|---|---|
+| `<2.0.206` | `>=2.0.206` | **否** | 开上界不含 `2.0.206`，闭下界含它，两者无公共点 |
+| `<=2.0.206` | `>=2.0.206` | 是 | 边界版本同时属于两者 |
+| `<=2.0.205` | `>=2.0.206` | **否** | 旧实现的闭区间近似会误判为重叠 |
+| `=1.4.197` | `>1.4.197` | **否** | 单点等于开下界，不含 |
+
+同一 product 混用 `<X` 与 `<=X` 会被校验项 20b 告警——边界版本在不在区间内应该由格式决定，而不是靠约定。
+
+带非数字后缀的区间（`>=1.4.197.Final` / `<2.0-beta9`）不参与重叠判定，单独告警（20b）：三段比较器处理不了它们，勉强比较会给出假结论。
 
 ### `playbook_entry: null` 是刻意留的
 
@@ -284,7 +336,8 @@ entries:
     probe:                       # 探测步骤，写给 worker
       - {id: s1, title: ..., action: ..., expect: ...}
     success_criteria: [...]      # 全真才算触发成功 → 才允许 report_finding
-    grants: [...]                # 测成后授予的能力
+    grants: [...]                # 测成后授予的能力（每条必须有 probe 支撑，见下）
+    probe_group: [entry_a, entry_b]  # 可选：重叠去重分组（同组只排最高优先级的一条）
     evidence_template: |         # report_finding 的证据骨架
     references: [...]
 ```
@@ -292,6 +345,13 @@ entries:
 ### 关键点
 
 **`entry` 是 surface_id 的来源。** 调度器用 `product/entry` 作为利用面的唯一标识，已测过的不会重复排队。ARTEX 的 intent 软删除后 id 不复用（`db/exploration.go:389`），所以用 payload 里的字符串标识比用 intent id 可靠。
+
+**`grants` 的每条能力必须有 probe 支撑（校验项 19）。** 规则：授予的每个能力 id，必须能在该 entry 的 `probe[].title/action/expect`、`success_criteria[]`、`detect[]` 文本里找到对应验证词（关键词表见 `CHECKS.md` §6）。`grants` 是解锁后续候选的枢纽，授了没验证过的能力会污染整条链的置信度。
+
+**`probe_group` 是重叠去重机制（校验项 21）。** 语义重叠的 entry（例如三条都在列表接口上做 SQL 注入、五条都是「改 ID 越权」）放进同一组：同组只排最高优先级的一条，测败后轮换到下一条。支持两种写法：
+
+- 列表形式 `probe_group: [entry_a, entry_b]` —— 每个被引用 entry id 必须存在于同一 playbook 文件；
+- 命名形式 `probe_group: group_name` —— 若文件顶层有 `probe_groups:` 映射，组名必须是其中一个键；没有映射则视为合法（组名仅用于调度层分组）。
 
 ### 两条版本线，务必分清
 
@@ -304,9 +364,18 @@ entries:
 
 两者会**分叉**：2.1.210 之后 H2 的 INIT=RUNSCRIPT 特性照样在（surface 成立），但 CVE-2022-23221 不再适用（CVE 不成立）。这时候该报的是「产品特性被误用」，不能硬套编号。
 
-**版本区间用 semver 风格字符串。** 分支内空格分隔是 AND；列表元素之间是 OR。仓库里没有 semver 库，引擎侧手写一个三段比较器即可（`major.minor.patch` 三段，忽略 prerelease 后缀）。
+**版本区间用 semver 风格字符串。** 分支内空格分隔是 AND；列表元素之间是 OR。仓库里没有 semver 库，引擎侧手写一个三段比较器即可（`major.minor.patch` 三段，忽略 prerelease 后缀）。**开闭必须严格区分**（`<X` 不含 X，`<=X` 含 X），详见 §3「区间的开闭语义必须严格」。
 
-**`unknown_version_policy` 决定版本未知时怎么办。** 默认 `probe`：仍然探测，但候选打上 `version_unknown` 标记，报告里必须写明版本未确认。选 `skip` 则版本未知直接不排队。
+**同一 entry 的 ranges 内部不得重叠（校验项 20a）。** 例外：一条无上界的宽区间（`>=1.0.0`）包住另一条窄区间（`>=2.0.0 <3.0.0`）是 OR 语义下的「兜底 + 特例」写法，冗余但合法，只 warn；两条**都有明确上界**且彼此相交才是自相矛盾，报 error。
+
+**`unknown_version_policy` 决定版本未知时怎么办。**
+
+| 策略 | 版本 UNKNOWN 或完全无证据时 | 适用场景 |
+|---|---|---|
+| `probe`（默认） | **视为满足**，候选打 `version_unknown` 标记继续排队；意图里写明「版本未知，成功标准需自证」；同时仍把「探版本」交给 planner（每资产每轮至多 1 条） | 版本难拿但利用面值得一试的产品（如 BladeX：前端静态资源不带版本号） |
+| `skip` | parked，并把「探版本」作为缺口交给 planner | 版本拿不到就不该试的利用面 |
+
+选 `probe` 的理由：版本区间写错最多浪费一次探测（`success_criteria` 仍然把关，不会产生假漏洞报告），而让整个产品包因为拿不到版本长期停在 parked，等于增强没装。完整的求值语义见 §5。
 
 **`probe` 每步有 `action` 和 `expect`。** `expect` 必须**可观测**——「我方监听器收到来自目标的 GET /p.sql」是可观测的，「目标执行了命令」不是（它假设了成功）。
 
@@ -355,7 +424,21 @@ clause 语法：
    - `scope: network` / `origin` → 同 scope 即可，scope_ref 不参与比较。
 4. `implies` 传递闭包：授予集合对 implies 关系展开。
 5. `all_of` / `any_of` / `none_of` 按上述语义合取。
-6. `version` 条件独立判定：目标版本落在 `ranges` 任一分支内 → TRUE；已知版本且不在区间 → FALSE（终态排除）；版本未知 → UNKNOWN（挂起，并把「探版本」作为缺口交给 planner）。
+6. `version` 条件独立判定（**按 `unknown_version_policy` 分支**，见下表）：
+   - 版本确证且落在 `ranges` 任一分支内 → TRUE；
+   - 版本确证且不在任何分支内 → FALSE（`n/a`，**但不是终态**：记录当时的版本证据 fact id，出现新的版本证据就复活重算）；
+   - 版本 UNKNOWN（两段版本 / 带非数字后缀 / 多条证据冲突 / 只有单条低置信证据）或**完全没有版本证据**：
+     - `unknown_version_policy: probe` → **视为满足**，候选打上 `version_unknown` 标记，意图里必须写明「版本未知，成功标准需自证」；
+     - `unknown_version_policy: skip` → parked，并把「探版本」作为缺口交给 planner（**每资产每轮至多 1 条**，按资产合并去重）。
+
+### 版本条件的三值语义（按策略分支）
+
+| 版本证据状态 | `probe` 策略 | `skip` 策略 |
+|---|---|---|
+| 确证且落在区间内 | 满足 | 满足 |
+| 确证且落在区间外 | `n/a`：记录证据 fact id，出现新的版本证据时复活 | 同左 |
+| UNKNOWN（两段版本 / 非数字后缀 / 多条冲突 / 单条低置信） | 满足 + `version_unknown` 标记 | parked，注入「探版本」gap |
+| 完全没有版本证据 | 满足 + `version_unknown` 标记 | parked，注入「探版本」gap |
 
 ### 判定是建议，不是门禁
 
@@ -370,28 +453,49 @@ clause 语法：
 | 条件类型 | TRUE（满足） | FALSE（不满足） | UNKNOWN（信息不足） |
 |---|---|---|---|
 | **cap 条件**（能力前置） | 该能力被授予 → 继续 | **暂态**：挂起 parked，等其它能力凑齐后重算 | 缺前置 → 挂起 parked |
-| **version 条件**（版本落在受影响区间） | 版本落入区间 → 该编号适用 | **终态**：永久排除 `n/a`——版本不会变，挂着也是死条目 | 版本未探明 → 挂起 parked，并把「探版本」作为缺口交给 planner |
+| **version 条件**（版本落在受影响区间） | 版本落入区间 → 该编号适用 | `n/a`：不排队，但**记录证据来源**，出现新的版本证据时复活重算 | 按 `unknown_version_policy`：`probe` → 满足并打 `version_unknown` 标记；`skip` → parked 并注入「探版本」gap |
 
 关键差别在于 FALSE 的性质：
 
 - cap 的 FALSE 是**暂时的**。`db.query_read` 今天没拿到，明天可能就有了——所以挂起，等条件变化后自动重新求值（这正是「凑齐攻击面再激活」）。
-- version 的 FALSE 是**永久的**。目标跑的是 2.1.220，而 CVE-2022-23221 只到 2.1.210，那么这条 CVE 对这个目标**永远**不成立。再挂一万轮也不会变，所以直接排除，别占用候选队列。
+- version 的 FALSE **不排队但不是永久墓碑**。目标跑的是 2.1.220 而 CVE-2022-23221 只到 2.1.210，那这条 CVE 对这个目标**当前**不成立，所以不占候选队列；但它要记住「当时是依据哪条版本证据判的」，因为**版本提取会出错**：
 
-于是版本条件天然回答了「这个漏洞是不是真的适用于这台机器」。它不是一个能力（能力描述「具备什么」，版本条件描述「是什么版本」），而是与能力并列的一种**判定输入**。把它统一进 requires 表达式语言的好处是：调度器只需一套三值判定逻辑，cap 与 version 都返回 TRUE/FALSE/UNKNOWN，UNKNOWN 一律进 parked 队列并带上「缺什么」的说明。
+  - 两段版本被补 0（`1.4` → `1.4.0` < `1.4.197`）；
+  - `version_patterns` 抓到别的组件的版本号；
+  - prerelease 后缀被剥离（`1.4.197.Final`）。
+
+  一次误提取若直接永久排除，就是「假阴不可发现」的最坏形态——没人会知道漏了什么。所以 `n/a` 必须留证据引用并允许复活：只要出现新的版本证据（不同原文或不同 `source_fact_id`）就重算。
+
+于是版本条件天然回答了「这个漏洞是不是真的适用于这台机器」。它不是一个能力（能力描述「具备什么」，版本条件描述「是什么版本」），而是与能力并列的一种**判定输入**。把它统一进 requires 表达式语言的好处是：调度器只需一套三值判定逻辑，cap 与 version 都返回 TRUE/FALSE/UNKNOWN。
 
 ### version 条件的 UNKNOWN 该做什么
 
-版本未知时**不要**默认放行也不要默认排除。正确做法是把「探版本」变成一个缺口交给 planner：
+版本未知时的处理**取决于 `unknown_version_policy`**（这正是这个字段存在的意义 —— `probe` 是「宁可多探一次」，`skip` 是「拿不到版本就不排」）：
+
+**`probe`（默认）**：不阻塞排队。候选带 `version_unknown` 标记进入测试，由 `success_criteria` 独立把关。这样「版本区间写错」最多浪费一次探测，不会产生假漏洞报告，也不会让整个产品包因为拿不到版本而长期停在 parked。
+
+```
+候选 H2#sql_alias_exec
+  version 条件: UNKNOWN（未拿到 H2 版本）
+  → 仍然 armed，打 version_unknown 标记
+  → 意图里写明「版本未知，成功标准需自证」
+  → 同时仍把「探版本」作为缺口交给 planner（限流：每资产每轮至多 1 条）
+  → worker 拿到版本 → fact 写入 → 重新求值 → 标记摘掉，TRUE 或 n/a 落定
+```
+
+**`skip`**：版本未知直接不排队，把「探版本」作为缺口交给 planner：
 
 ```
 候选 H2#sql_alias_exec
   version 条件: UNKNOWN（未拿到 H2 版本）
   缺: 探明 H2 版本
   → planner situational 收到「缺探版本」，生成一个「指纹 H2 版本」的意图
-  → worker 拿到版本 → fact 写入 → 重新求值 → TRUE 或 FALSE 落定
+  → worker 拿到版本 → fact 写入 → 重新求值 → TRUE 或 n/a 落定
 ```
 
-这条路径同时解决了「版本区间写错」的危害：区间写错时，UNKNOWN→TRUE 的那一步会把候选送进测试，但 `success_criteria` 与 `report_finding` 仍然是独立关卡（见 §4），区间写错最多浪费一次探测，不会产生假漏洞报告。
+**探版本 gap 限流**：按资产合并去重，每资产每轮至多 1 条 —— 否则同一产品的 18 个 entry 会各产出一条「探版本」，把 planner 的探索预算占满。
+
+两条路径都靠 `success_criteria` 与 `report_finding` 兜底（见 §4）：版本区间写错最多浪费一次探测，不会产生假漏洞报告。
 
 ### 求值结果是纯函数，但判定输入可以换
 
@@ -509,7 +613,11 @@ env ARTEX_KNOWLEDGE_DIR  >  config.json 的 knowledge_dir  >  BaseDir()/knowledg
 python3 knowledge/vuln/validate.py --dir knowledge/vuln
 ```
 
-检查项：
+**判定口径的唯一定义在 `CHECKS.md`** —— 校验器实现它、signals/playbooks 数据按它写、SKILL 按它教 AI 写，三者必须一致。口径变更先改 `CHECKS.md`，再改实现与数据。
+
+`--strict` 把 warn 升级为 error。退出码：0 = 全通过；1 = 有错误（strict 时有警告也算）；2 = 用法/环境问题。
+
+### 既有 13 项（编号与语义不变）
 
 1. capabilities.yaml 自身的引用完整性（implies 指向存在的 id）
 2. implies 无环
@@ -523,13 +631,35 @@ python3 knowledge/vuln/validate.py --dir knowledge/vuln
 10. **signals.yaml**：引用的 cap 存在、scope 合法、match/exclude 正则可编译
 11. **signals.yaml**：techs 的 grants 同样校验
 12. **vulns/*.jsonl**：每行合法 JSON、必填字段齐、affected_versions 可解析、CVE 不重复登记
-13. **交叉引用**：vulns 里的 `playbook_entry` 若非空，必须在对应产品的 playbook 里存在
-14. **交叉引用**：playbook entry 引用的每个 CVE 必须在 vulns 里登记，且 product 一致
-15. **交叉引用**：该 CVE 的 `affected_versions` 与 entry 的 `requires.version.ranges` 必须**有交集**——没交集说明区间写错，或这个 CVE 根本不属于这个利用面
+13. **交叉引用**：vulns 里的 `playbook_entry`（字符串或字符串数组）若非空，必须在对应产品的 playbook 里存在；playbook entry 引用的每个 CVE 必须在 vulns 里登记，且 product 一致；该 CVE 的 `affected_versions` 与 entry 的 `requires.version.ranges` 必须**有交集**——没交集说明区间写错，或这个 CVE 根本不属于这个利用面
 
-第 15 项是这套校验里最有价值的一条：它把「CVE 挂错利用面」这种人工维护错误变成机器可发现的错误。早期样例里 `sql_alias_exec` 挂着 CVE-2022-45868（H2 Console 口令问题）就是这么被抓出来的。
+第 13 项里的「区间交集」是这套校验里最有价值的一条：它把「CVE 挂错利用面」这种人工维护错误变成机器可发现的错误。早期样例里 `sql_alias_exec` 挂着 CVE-2022-45868（H2 Console 口令问题）就是这么被抓出来的。
 
-校验器**查不出正则的语义问题**（折行引入的字面空格、措辞覆盖不足、误命中否定句）。这类问题只能靠样本句自测，规矩见 §2 判定原则第 7 条。
+### 新增 8 项（14–21）
+
+| 编号 | 检查 | 级别 | 数据来源 |
+|---|---|---|---|
+| 14 | 每条能力至少有一个授予来源（signals 规则或任一 entry.grants） | error | capabilities × (signals ∪ playbooks) |
+| 15 | entry 的 requires 前置悬空（无任何来源）或**直接**循环（唯一来源是自身 grants） | error | playbooks × signals × playbooks |
+| 16 | signals 每条 `caps[]` 规则必须有非空 `exclude` | error | signals |
+| 17 | 否定守卫覆盖：`match` 含触发词时 `exclude` 必须覆盖对应否定词 | warn | signals |
+| 18 | `techs[].version_patterns` 只能产出两段版本 | warn | signals |
+| 19 | `entry.grants` 每条能力需在 probe / success_criteria / detect 文本里有支撑词 | error | playbooks |
+| 20 | 区间问题：20a 同 entry 内区间重叠 error；20b 同 product 在 vulns 混用 `<X` 与 `<=X` warn；20c 同 product 多 entry 区间重叠 warn；非数字后缀 warn | error / warn | playbooks × vulns |
+| 21 | `probe_group` 引用必须存在 | error | playbooks |
+
+**14 抓的是「死词表」**：能力词表里躺着一批永远不会被授予的能力，它们让 `requires` 永远判不满足，也让词表看起来比实际能力面大。
+
+**15 的能力边界（重要）**：只能抓**直接循环** —— 某能力的唯一授予来源是某个 entry 的 grants，而该 entry 的 requires 又引用这个能力。像 `bladex_jwt_signkey_forge` 要求 `auth.jwt_sign_key` 这种**语义循环**（该能力其实有 signal 来源，按规则不算循环，但业务上仍是死锁）机器检不出来，只能靠 SKILL 的禁止清单约束。校验器在循环计数为 0 时会打印这条提示，避免「零错误」被误读成「没有循环前置」。详见 `CHECKS.md` §2。
+
+**19 是「过度授予」的主闸门**：`grants` 授了 probe 根本没验证过的能力，会让下游把没拿到的东西当成拿到了。关键词表见 `CHECKS.md` §6（逐字定义，不要自行增删）。
+
+**20 的开闭区间语义**：`<X` 是**开**上界（不含 X），`<=X` 是**闭**上界（含 X），`>X` 开下界，`>=X` 闭下界，`=X` 闭单点。重叠判定必须区分开闭 —— 否则边界版本（如正好 `2.0.206`）会被算进交集。带非数字后缀的区间（`>=1.4.197.Final`）不参与重叠判定，单独告警。
+
+### 校验器查不出的东西
+
+- **正则的语义问题**：折行引入的字面空格、措辞覆盖不足、误命中否定句。这类问题只能靠样本句自测，规矩见 §2 判定原则第 7 条。
+- **语义循环前置**：见上面第 15 项的能力边界。
 
 新增产品后跑一次，避免「引用了不存在的 cap」这种到运行时才发现的错误。
 
@@ -540,7 +670,7 @@ python3 knowledge/vuln/validate.py --dir knowledge/vuln
 1. **认产品** → 在 `signals.yaml` 的 `techs` 里加指纹规则（name_patterns / version_patterns）。
 2. **认能力** → 在 `signals.yaml` 的 `caps` 里加判定规则；如果词表里没有对应能力，先在 `capabilities.yaml` 加。
 3. **写利用面** → 在 `playbooks/` 下建 `<产品>.yaml`，每个利用面一个 entry。
-4. **登记漏洞** → 在 `vulns/` 的 jsonl 里追加该产品的 CVE 记录，`playbook_entry` 指向 entry id；还没写利用面的先填 `null`。
+4. **登记漏洞** → 在 `vulns/` 的 jsonl 里追加该产品的 CVE 记录，`playbook_entry` 指向 entry id；还没写利用面的先填 `null`；一个 CVE 对应多条利用面时写成字符串数组。
 5. **校验** → `python3 knowledge/vuln/validate.py --dir knowledge/vuln`。
 
-五步都是纯数据操作，不碰代码。
+五步都是纯数据操作，不碰代码。**让 AI 写知识包时用 `skills/vuln-knowledge-authoring/SKILL.md`** —— 它把上面这些规矩写成硬约束（含机器查不出的语义坑），避免「校验能过但落不了能力」。

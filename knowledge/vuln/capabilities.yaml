@@ -33,6 +33,13 @@
 #   scopes          该能力可能在哪些作用域上被授予（子集，其余作用域视为非法授予）
 #   implies         持有本能力即自动持有的其它能力 id（同作用域）
 #   granted_by      判定"拿到了这个能力"的证据形态（写给 worker 看）
+#                   格式：「证据形态描述｜判定规则：sig_xxx」
+#                   「｜」之后是 signals.yaml 里授予本能力的规则 id，多条用「、」分隔。
+#                   没有 signals 规则、只由某 playbook entry 的 grants 授予的能力，
+#                   写「｜判定规则：无 signals 规则，由 <entry> 的 grants 授予」。
+#                   这样词表与判定层可以双向追溯：改 signals 时能立刻看出哪条能力
+#                   的授予口径变了；写 playbook 时也能核对前置是否真的有授予来源
+#                   （对应 CHECKS.md 检查 14/15）。
 #   grants          常见来源提示（写给 planner 看，用于找"怎么拿到它"）
 #   negative        true 表示这是"缺失/受限"型能力，用 none_of 判定
 # =====================================================================
@@ -47,7 +54,7 @@ capabilities:
     category: net
     scopes: [asset, network]
     implies: []
-    granted_by: "对该端口的 connect/nc/nmap 结果为 open"
+    granted_by: "对该端口的 connect/nc/nmap 结果为 open｜判定规则：sig_net_tcp_open"
     grants: "端口探测结论"
 
   - id: net.http_service
@@ -55,7 +62,7 @@ capabilities:
     category: net
     scopes: [asset]
     implies: []
-    granted_by: "对该 URL 发起请求拿到 HTTP 状态码与响应体"
+    granted_by: "对该 URL 发起请求拿到 HTTP 状态码与响应体｜判定规则：sig_net_http_service"
     grants: "任意 HTTP 探测"
 
   - id: net.outbound_http
@@ -63,7 +70,7 @@ capabilities:
     category: net
     scopes: [asset, host]
     implies: []
-    granted_by: "目标对外部 URL 的请求到达了我方监听器（SSRF/回连验证）"
+    granted_by: "目标对外部 URL 的请求到达了我方监听器（SSRF/回连验证）｜判定规则：sig_net_outbound_http"
     grants: "SSRF 类漏洞、SSRF 作前置的利用链"
 
   - id: net.dns_resolve
@@ -71,7 +78,7 @@ capabilities:
     category: net
     scopes: [asset, host]
     implies: []
-    granted_by: "目标侧解析了我方域名并回传结果"
+    granted_by: "目标侧解析了我方域名并回传结果｜判定规则：sig_net_dns_resolve"
     grants: "DNS 利用链"
 
   - id: net.dns_control
@@ -79,7 +86,7 @@ capabilities:
     category: net
     scopes: [origin]
     implies: []
-    granted_by: "我方 DNS 服务对查询返回了自定义记录"
+    granted_by: "我方 DNS 服务对查询返回了自定义记录｜判定规则：sig_net_dns_control"
     grants: "域名劫持类利用"
 
   - id: net.reverse_connect
@@ -87,7 +94,7 @@ capabilities:
     category: net
     scopes: [asset, host]
     implies: []
-    granted_by: "目标主动连接我方监听端口并建立会话"
+    granted_by: "目标主动连接我方监听端口并建立会话｜判定规则：sig_net_reverse_connect"
     grants: "反弹 shell、JNDI/RMI 外带"
 
   - id: net.internal_reach
@@ -95,7 +102,7 @@ capabilities:
     category: net
     scopes: [asset]
     implies: []
-    granted_by: "从该资产探到内网地址/端口有响应"
+    granted_by: "从该资产探到内网地址/端口有响应｜判定规则：无 signals 规则，由 bladex_ureport_ssrf 的 grants 授予"
     grants: "横向移动类 playbook"
 
   - id: net.no_egress
@@ -104,7 +111,7 @@ capabilities:
     scopes: [asset, host]
     negative: true
     implies: []
-    granted_by: "目标对外部地址的请求明确失败（连接超时/被拒）且已排除我方故障"
+    granted_by: "目标对外部地址的请求明确失败（连接超时/被拒）且已排除我方故障｜判定规则：sig_net_no_egress"
     grants: "反向阻断出网的前置利用"
 
   - id: svc.jdbc_exposed
@@ -112,7 +119,7 @@ capabilities:
     category: net
     scopes: [asset]
     implies: [net.tcp_open]
-    granted_by: "数据库原生端口（5432/3306/9092/1521 等）可连接"
+    granted_by: "数据库原生端口（5432/3306/9092/1521 等）可连接｜判定规则：sig_svc_jdbc_exposed"
     grants: "直连数据库类 playbook"
 
   - id: svc.admin_console
@@ -120,7 +127,7 @@ capabilities:
     category: net
     scopes: [asset]
     implies: [net.http_service]
-    granted_by: "管理后台/控制台路径可访问（h2-console、druid、jolokia 等）"
+    granted_by: "管理后台/控制台路径可访问（h2-console、druid、jolokia 等）｜判定规则：sig_svc_admin_console"
     grants: "控制台未授权访问类 playbook"
 
   - id: svc.debug_port
@@ -128,7 +135,7 @@ capabilities:
     category: net
     scopes: [asset]
     implies: [net.tcp_open]
-    granted_by: "JDWP/Node inspect/JMX 等调试端口可连接"
+    granted_by: "JDWP/Node inspect/JMX 等调试端口可连接｜判定规则：sig_svc_debug_port"
     grants: "远程调试类 playbook"
 
   # ---------- 认证与凭据 ----------
@@ -137,7 +144,7 @@ capabilities:
     category: auth
     scopes: [asset]
     implies: []
-    granted_by: "登录成功后的有效 Cookie/Token 可访问用户级功能"
+    granted_by: "登录成功后的有效 Cookie/Token 可访问用户级功能｜判定规则：sig_auth_session_user"
     grants: "越权/水平访问类 playbook"
 
   - id: auth.session_admin
@@ -145,7 +152,7 @@ capabilities:
     category: auth
     scopes: [asset]
     implies: [auth.session_user]
-    granted_by: "管理后台功能可访问且响应显示管理员身份"
+    granted_by: "管理后台功能可访问且响应显示管理员身份｜判定规则：sig_auth_session_admin"
     grants: "管理功能类 playbook"
 
   - id: auth.api_key
@@ -153,7 +160,7 @@ capabilities:
     category: auth
     scopes: [asset]
     implies: []
-    granted_by: "携带该 Key 的请求返回成功业务数据"
+    granted_by: "携带该 Key 的请求返回成功业务数据｜判定规则：sig_auth_api_key"
     grants: "接口越权类 playbook"
 
   - id: auth.password_known
@@ -161,7 +168,7 @@ capabilities:
     category: auth
     scopes: [asset]
     implies: []
-    granted_by: "用该凭据成功登录"
+    granted_by: "用该凭据成功登录｜判定规则：sig_auth_password_known"
     grants: "弱口令/凭据复用类 playbook"
 
   - id: auth.jwt_sign_key
@@ -169,7 +176,7 @@ capabilities:
     category: auth
     scopes: [asset]
     implies: []
-    granted_by: "用该密钥签发的 Token 被服务端接受"
+    granted_by: "用该密钥签发的 Token 被服务端接受｜判定规则：sig_auth_jwt_sign_key"
     grants: "Token 伪造类 playbook"
 
   # ---------- 信息获取 ----------
@@ -178,7 +185,7 @@ capabilities:
     category: info
     scopes: [asset]
     implies: []
-    granted_by: "banner/响应头/静态资源/报错中读到具体版本号字符串"
+    granted_by: "banner/响应头/静态资源/报错中读到具体版本号字符串｜判定规则：sig_info_version"
     grants: "版本区间判定"
 
   - id: info.banner
@@ -186,7 +193,7 @@ capabilities:
     category: info
     scopes: [asset]
     implies: []
-    granted_by: "协议握手或 HTTP 响应头里读到标识信息"
+    granted_by: "协议握手或 HTTP 响应头里读到标识信息｜判定规则：sig_info_banner"
     grants: "组件识别"
 
   - id: info.source_code
@@ -194,7 +201,7 @@ capabilities:
     category: info
     scopes: [asset]
     implies: []
-    granted_by: "下载到 .java/.js/.map 等源码文件"
+    granted_by: "下载到 .java/.js/.map 等源码文件｜判定规则：sig_info_source_code"
     grants: "代码审计类 playbook"
 
   - id: info.config_file
@@ -202,7 +209,7 @@ capabilities:
     category: info
     scopes: [asset, host]
     implies: [file.read]
-    granted_by: "读到含连接串/密钥的配置文件内容"
+    granted_by: "读到含连接串/密钥的配置文件内容｜判定规则：sig_info_config_file"
     grants: "凭据提取类 playbook"
 
   - id: info.env
@@ -210,7 +217,7 @@ capabilities:
     category: info
     scopes: [asset, host]
     implies: []
-    granted_by: "接口/报错/执行结果里出现环境变量内容"
+    granted_by: "接口/报错/执行结果里出现环境变量内容｜判定规则：sig_info_env"
     grants: "凭据提取类 playbook"
 
   - id: info.db_schema
@@ -218,7 +225,7 @@ capabilities:
     category: info
     scopes: [asset]
     implies: []
-    granted_by: "information_schema / SHOW TABLES 返回了表名与列"
+    granted_by: "information_schema / SHOW TABLES 返回了表名与列｜判定规则：sig_info_db_schema"
     grants: "数据导出类 playbook"
 
   - id: info.error_trace
@@ -226,7 +233,7 @@ capabilities:
     category: info
     scopes: [asset]
     implies: []
-    granted_by: "响应体包含异常类名/文件路径/行号"
+    granted_by: "响应体包含异常类名/文件路径/行号｜判定规则：sig_info_error_trace"
     grants: "技术栈识别、路径泄露"
 
   # ---------- 可控输入点（注入面） ----------
@@ -235,7 +242,7 @@ capabilities:
     category: input
     scopes: [asset]
     implies: []
-    granted_by: "参数值原样出现在下游处理中"
+    granted_by: "参数值原样出现在下游处理中｜判定规则：sig_input_query_param"
     grants: "注入类 playbook"
 
   - id: input.path_param
@@ -243,7 +250,7 @@ capabilities:
     category: input
     scopes: [asset]
     implies: []
-    granted_by: "路径段原样进入文件/查找逻辑"
+    granted_by: "路径段原样进入文件/查找逻辑｜判定规则：sig_input_path_param"
     grants: "路径穿越、文件包含"
 
   - id: input.header
@@ -251,7 +258,7 @@ capabilities:
     category: input
     scopes: [asset]
     implies: []
-    granted_by: "自定义头被服务端读取并影响行为"
+    granted_by: "自定义头被服务端读取并影响行为｜判定规则：sig_input_header"
     grants: "日志注入、请求走私、Host 头类利用"
 
   - id: input.cookie
@@ -259,7 +266,7 @@ capabilities:
     category: input
     scopes: [asset]
     implies: []
-    granted_by: "Cookie 值进入服务端逻辑"
+    granted_by: "Cookie 值进入服务端逻辑｜判定规则：sig_input_cookie"
     grants: "反序列化、会话类利用"
 
   - id: input.json_body
@@ -267,7 +274,7 @@ capabilities:
     category: input
     scopes: [asset]
     implies: []
-    granted_by: "JSON 字段被解析并进入危险处理"
+    granted_by: "JSON 字段被解析并进入危险处理｜判定规则：sig_input_json_body"
     grants: "反序列化、表达式注入"
 
   - id: input.xml_body
@@ -275,7 +282,7 @@ capabilities:
     category: input
     scopes: [asset]
     implies: []
-    granted_by: "XML 被解析（XXE/实体展开可观测）"
+    granted_by: "XML 被解析（XXE/实体展开可观测）｜判定规则：sig_input_xml_body"
     grants: "XXE、XML 注入"
 
   - id: input.file_upload
@@ -283,7 +290,7 @@ capabilities:
     category: input
     scopes: [asset]
     implies: []
-    granted_by: "上传的文件被服务端接收并落盘"
+    granted_by: "上传的文件被服务端接收并落盘｜判定规则：sig_input_file_upload"
     grants: "文件上传类 playbook"
 
   - id: input.jdbc_url
@@ -291,7 +298,7 @@ capabilities:
     category: input
     scopes: [asset]
     implies: []
-    granted_by: "连接串中的自定义属性（INIT/allowLoadLocalInfile 等）被服务端接受"
+    granted_by: "连接串中的自定义属性（INIT/allowLoadLocalInfile 等）被服务端接受｜判定规则：sig_input_jdbc_url"
     grants: "JDBC 客户端攻击面"
 
   - id: input.expression
@@ -299,7 +306,7 @@ capabilities:
     category: input
     scopes: [asset]
     implies: []
-    granted_by: "输入被当作表达式/脚本求值（可观测到求值副作用）"
+    granted_by: "输入被当作表达式/脚本求值（可观测到求值副作用）｜判定规则：sig_input_expression"
     grants: "OGNL/EL/SpEL/模板注入"
 
   - id: input.template
@@ -307,7 +314,7 @@ capabilities:
     category: input
     scopes: [asset]
     implies: []
-    granted_by: "输入被拼入模板并渲染"
+    granted_by: "输入被拼入模板并渲染｜判定规则：sig_input_template"
     grants: "模板注入、文件读取"
 
   - id: input.log_message
@@ -315,7 +322,7 @@ capabilities:
     category: input
     scopes: [asset]
     implies: []
-    granted_by: "输入被写入日志文件/日志系统"
+    granted_by: "输入被写入日志文件/日志系统｜判定规则：sig_input_log_message"
     grants: "Log4Shell 类利用"
 
   # ---------- 数据库能力 ----------
@@ -324,7 +331,7 @@ capabilities:
     category: db
     scopes: [asset]
     implies: []
-    granted_by: "SELECT 类语句返回结果集"
+    granted_by: "SELECT 类语句返回结果集｜判定规则：sig_db_query_read"
     grants: "数据读取类 playbook"
 
   - id: db.query_write
@@ -332,7 +339,7 @@ capabilities:
     category: db
     scopes: [asset]
     implies: [db.query_read]
-    granted_by: "INSERT/UPDATE/DELETE 生效且可验证"
+    granted_by: "INSERT/UPDATE/DELETE 生效且可验证｜判定规则：sig_db_query_write"
     grants: "数据篡改、写入 webshell"
 
   - id: db.ddl
@@ -340,7 +347,7 @@ capabilities:
     category: db
     scopes: [asset]
     implies: []
-    granted_by: "CREATE/ALTER 等 DDL 成功执行"
+    granted_by: "CREATE/ALTER 等 DDL 成功执行｜判定规则：sig_db_ddl"
     grants: "建表、建函数、建触发器类利用"
 
   - id: db.create_function
@@ -348,7 +355,7 @@ capabilities:
     category: db
     scopes: [asset]
     implies: [db.ddl]
-    granted_by: "CREATE ALIAS/CREATE FUNCTION 成功"
+    granted_by: "CREATE ALIAS/CREATE FUNCTION 成功｜判定规则：sig_db_create_function"
     grants: "数据库侧代码执行"
 
   - id: db.exec_cmd
@@ -356,7 +363,7 @@ capabilities:
     category: db
     scopes: [asset, host]
     implies: []
-    granted_by: "经数据库通道执行命令并取回输出"
+    granted_by: "经数据库通道执行命令并取回输出｜判定规则：sig_db_exec_cmd"
     grants: "数据库侧 RCE"
 
   - id: db.file_read
@@ -364,7 +371,7 @@ capabilities:
     category: db
     scopes: [asset, host]
     implies: []
-    granted_by: "经数据库文件函数读到磁盘文件内容"
+    granted_by: "经数据库文件函数读到磁盘文件内容｜判定规则：sig_db_file_read"
     grants: "凭据文件窃取"
 
   - id: db.file_write
@@ -372,7 +379,7 @@ capabilities:
     category: db
     scopes: [asset, host]
     implies: []
-    granted_by: "经数据库文件函数在磁盘落文件"
+    granted_by: "经数据库文件函数在磁盘落文件｜判定规则：sig_db_file_write"
     grants: "落地载荷"
 
   - id: db.list_tables
@@ -380,7 +387,7 @@ capabilities:
     category: db
     scopes: [asset]
     implies: [db.query_read]
-    granted_by: "枚举接口返回表名列表"
+    granted_by: "枚举接口返回表名列表｜判定规则：sig_db_list_tables"
     grants: "拖库类 playbook"
 
   # ---------- 文件与主机 ----------
@@ -389,7 +396,7 @@ capabilities:
     category: file
     scopes: [asset, host]
     implies: []
-    granted_by: "读到了宿主机上非公开路径的文件内容"
+    granted_by: "读到了宿主机上非公开路径的文件内容｜判定规则：sig_file_read"
     grants: "凭据文件窃取、源码获取"
 
   - id: file.write
@@ -397,7 +404,7 @@ capabilities:
     category: file
     scopes: [asset, host]
     implies: []
-    granted_by: "文件在宿主机目标路径落盘并可回读"
+    granted_by: "文件在宿主机目标路径落盘并可回读｜判定规则：sig_file_write"
     grants: "落地 webshell、覆盖配置"
 
   - id: file.upload
@@ -405,7 +412,7 @@ capabilities:
     category: file
     scopes: [asset, host]
     implies: []
-    granted_by: "上传文件被服务端保存"
+    granted_by: "上传文件被服务端保存｜判定规则：sig_file_upload"
     grants: "上传即执行链"
 
   - id: file.list_dir
@@ -413,7 +420,7 @@ capabilities:
     category: file
     scopes: [asset, host]
     implies: []
-    granted_by: "拿到目录项列表"
+    granted_by: "拿到目录项列表｜判定规则：sig_file_list_dir"
     grants: "路径枚举"
 
   - id: file.exec
@@ -421,7 +428,7 @@ capabilities:
     category: file
     scopes: [asset, host]
     implies: []
-    granted_by: "主机上执行了我方写入的脚本/二进制并有回显"
+    granted_by: "主机上执行了我方写入的脚本/二进制并有回显｜判定规则：sig_file_exec"
     grants: "文件上传即执行"
 
   # ---------- 代码执行 ----------
@@ -430,7 +437,7 @@ capabilities:
     category: exec
     scopes: [asset, host]
     implies: []
-    granted_by: "命令输出回到会话中（uid/whoami/hostname 可见）"
+    granted_by: "命令输出回到会话中（uid/whoami/hostname 可见）｜判定规则：sig_exec_cmd"
     grants: "一切后置利用"
 
   - id: exec.jvm_reflection
@@ -438,7 +445,7 @@ capabilities:
     category: exec
     scopes: [asset]
     implies: []
-    granted_by: "反射调用返回预期类型/结果"
+    granted_by: "反射调用返回预期类型/结果｜判定规则：sig_exec_jvm_reflection"
     grants: "JVM 侧 gadget 利用"
 
   - id: exec.jvm_deser
@@ -446,7 +453,7 @@ capabilities:
     category: exec
     scopes: [asset]
     implies: []
-    granted_by: "序列化数据被服务端反序列化（可观测副作用）"
+    granted_by: "序列化数据被服务端反序列化（可观测副作用）｜判定规则：sig_exec_jvm_deser"
     grants: "反序列化 gadget 链"
 
   - id: exec.script_eval
@@ -454,7 +461,7 @@ capabilities:
     category: exec
     scopes: [asset, host]
     implies: []
-    granted_by: "脚本被解释执行并回显结果"
+    granted_by: "脚本被解释执行并回显结果｜判定规则：sig_exec_script_eval"
     grants: "脚本类 RCE"
 
   # ---------- 加密 ----------
@@ -463,7 +470,7 @@ capabilities:
     category: crypto
     scopes: [asset]
     implies: []
-    granted_by: "读到私钥/对称密钥/盐值等可用于解密或签名的材料"
+    granted_by: "读到私钥/对称密钥/盐值等可用于解密或签名的材料｜判定规则：sig_crypto_key_material"
     grants: "解密类 playbook"
 
   - id: crypto.hash_crackable
@@ -471,5 +478,5 @@ capabilities:
     category: crypto
     scopes: [asset]
     implies: []
-    granted_by: "取得哈希值且算法弱（MD5/SHA1/无盐）"
+    granted_by: "取得哈希值且算法弱（MD5/SHA1/无盐）｜判定规则：sig_crypto_hash_crackable"
     grants: "凭据破解"

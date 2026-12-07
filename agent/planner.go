@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
 	"sync"
@@ -369,6 +370,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	}
 	tsx.SetTaskID(taskID)
 	tsx.SetCoverageEnabled(as == nil || as.CoverageEnabled(taskID))
+	tsx.SetKnowledgeEnabled(as != nil && as.VulnKnowledgeEnabled(taskID))
 	tsx.killWork = p.killWork   // enable kill_work tool (nil = unavailable)
 	tsx.steerWork = p.steerWork // enable steer_work tool (nil = unavailable)
 	if origin, _ := ts.OriginFactID(); origin > 0 {
@@ -383,10 +385,50 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), WorkDir: taskDir})
 	tools, def, cleanup := AugmentTools(ctx, "planner", base)
 	defer cleanup()
+	// 漏洞知识包 → 可执行利用面意图（阶段 5 块 1）。
+	//
+	// 必须在 graphOverview 之前建：planner 只有看得见这些意图，才不会重复
+	// 造同类方向（它的硬底线提示词要求"当前没有任何 open/running 意图就必须
+	// 产出新意图"，看不见就等于不存在）。
+	//
+	// 旁路：开关关闭或知识包不可用时，这里什么都不做，situational 一个字节
+	// 都不变。建意图失败只记一行日志，绝不让整轮规划失败。
+	surfaceNote := ""
+	if cands, ok := knowledgeArmedCandidates(taskID, as, ts); ok && len(cands) > 0 {
+		pack, packOK := loadKnowledgePack()
+		if packOK {
+			if n, err := buildArmedIntents(taskID, as, ts, pack, cands); err != nil {
+				log.Printf("[knowledge] 利用面意图排程失败 task=%d: %v", taskID, err)
+			} else if n > 0 {
+				surfaceNote = fmt.Sprintf("【知识包排程】本轮自动排入 %d 条可执行利用面意图（按知识包判定的前置能力已满足），这些意图已在探索图里，不要重复创建同类意图。", n)
+			}
+		}
+	}
+	// 漏洞知识包 → 度量（阶段 6）：每轮采一次 armed/parked/n-a 计数与
+	// 漏判/误判候选，落一行库。
+	//
+	// 旁路：开关关闭或知识包不可用时，这里什么都不做 —— 不落库、不打日志、
+	// 不改 situational 一个字节。开关必须在这里显式判一次：evaluateKnowledge
+	// 自己不判开关（它只判知识包在不在），直接调它会在关闭状态下白读一轮
+	// 事实/资产/台账/版本，还可能打出「读取失败」的日志行。
+	//
+	// 度量失败只记一行日志，绝不让整轮规划失败。
+	//
+	// 位置：与上面的利用面意图排程同一轮内，取的是同一份 evaluateKnowledge
+	// 结果（5s 缓存命中时连一次额外评估都没有）。
+	if as != nil && as.VulnKnowledgeEnabled(taskID) {
+		if kstate, kok := evaluateKnowledge(taskID, as, ts); kok {
+			recordRoundMetrics(taskID, as, ts, kstate)
+		}
+	}
 	// 关键态势（刚完成的意图 + 预取的完整图）改放【本轮 user 输入】(见下方 input)，system
 	// 只留静态规划正文。move-out 让 system 每轮稳定、更利于缓存；代价是若单轮变长，态势可能
 	// 被 compaction 压缩（planner 单轮通常短，风险低）。situational 会拼进下方 input。
 	situational := renderTriggers(ts, triggers) + renderGraphOverview(tsx.graphOverviewData())
+	// 漏洞知识包增强(旁路):任务开关关闭或知识包不可用时,这里是空串,situational 一个字节都不变。
+	situational += knowledgeSituational(taskID, as, ts)
+	// 知识包排程提示（同样受开关保护：关掉时 surfaceNote 为空串）。
+	situational += surfaceNote
 	// 任务级 deadline / 终局模式(经 ctx 注入,见 taskclock.go)。终局那一轮把任务超时
 	// planner 收尾词作为【本轮操作指令】拼进本轮 user 输入(随 situational),让它只做最后
 	// 目标判定、不产新意图。

@@ -41,19 +41,27 @@ entries:
     cves: [CVE-2021-44228, CVE-2021-45046]
     severity_hint: critical
 
-    # 核心前置只有两条：能把内容写进日志、能出网。
+    # 核心前置：能把内容写进日志（必需）+ 至少一条可用的外带通道（任一即可）。
+    # 出网能力从 all_of 降级为 any_of：目标只开放反向连接或只放行特定协议时，
+    # 远程类加载依然成立，不该因此把整条利用面挂起。
+    # none_of 表达降级路径：一旦确认出网被封（net.no_egress），本条判 n/a，
+    # 改由同 probe_group 的 log4j_jndi_local（本地 JNDI 落地）接手。
     requires:
       all_of:
         - cap: input.log_message
           scope: asset
-        - cap: net.outbound_http
-          scope: asset
-      any_of: []
-      none_of: []
+      any_of:
+        - [{cap: net.outbound_http, scope: asset}]
+        - [{cap: net.reverse_connect, scope: asset}]
+      none_of:
+        - {cap: net.no_egress, scope: asset}
       version:
         product: log4j2
         ranges: [">=2.0.0"]
     unknown_version_policy: probe
+    # 与 log4j_jndi_local 覆盖同一 CVE 区间、达成同一结果（命令执行），
+    # 调度层同组只排优先级最高的一条，测败后轮换（DESIGN-v2 §2.6）。
+    probe_group: [log4j_jndi_rce, log4j_jndi_local]
 
     detect:
       - "响应/资源中含 log4j-core 痕迹（org.apache.logging.log4j）"
@@ -161,6 +169,7 @@ entries:
 
     # 需要已有本地文件落地能力（file.write/file.upload），
     # 才能把恶意资源放到目标本地再引用——出网被封时的唯一路径。
+    # 本条不设 none_of：它对出网状态不敏感，出网可用时同样成立。
     requires:
       all_of:
         - cap: input.log_message
@@ -173,6 +182,8 @@ entries:
         product: log4j2
         ranges: [">=2.0.0"]
     unknown_version_policy: probe
+    # 与 log4j_jndi_rce 同组：那条因 net.no_egress 判 n/a 时，本条接手。
+    probe_group: [log4j_jndi_rce, log4j_jndi_local]
 
     detect:
       - "log4j-core 版本受影响且目标出网受限"
@@ -186,9 +197,18 @@ entries:
         title: 触发加载
         action: "把本地引用形式的 ${jndi:...} 写入日志"
         expect: "目标加载该资源（可观测到 LDAP 连接或类加载行为）"
+      - id: s3
+        title: 验证命令执行
+        action: "让被加载的类在目标上执行 id 命令，并把输出通过已落地的本地通道写回（如写入 web 目录后用 HTTP 读回，或写入我们可读的文件再读取）"
+        expect: "回读到 id 命令的输出原文（形如 uid=... gid=...）"
+      - id: s4
+        title: 负面对照
+        action: "把引用换成一个不存在的本地资源路径重跑 s2"
+        expect: "无加载行为（证明 s2 的加载来自我们投递的资源）"
 
     success_criteria:
       - "目标加载了本地投递的资源并产生可观测副作用"
+      - "命令输出原文（id / whoami 的内容）回读到会话中"
 
     grants:
       - cap: exec.cmd
@@ -198,6 +218,7 @@ entries:
       本地引用: ${jndi:ldap://127.0.0.1:1389/obj}
       落地路径: <目标上的路径>
       加载证据: <LDAP 会话/类加载日志>
+      命令输出: <id 输出原文>
 
     references:
       - https://logging.apache.org/log4j/2.x/security.html

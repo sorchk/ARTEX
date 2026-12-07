@@ -40,6 +40,34 @@
 #
 # 6. 正则方言：Go RE2（无反向引用、无环视）。写之前用
 #    `python3 knowledge/vuln/validate.py` 预检语法与引用完整性。
+#
+# 7. exclude 必填（校验项 16）。每条 caps 规则都必须写非空 exclude。
+#    没有 exclude 的规则遇到「未收到」「未能下载到」「控制台不可访问」这类
+#    否定结论会误授能力 —— 而 record_fact 的提示词恰恰鼓励 worker 把否定
+#    结论也写成 observed 事实（agent/tools.go:1385），否定句是常态输入。
+#    写 exclude 的三条纪律：
+#      a) 只写**明确的否定词**（未/不/无法/没能/未发现/不可），不要写
+#         「失败」这种宽泛词 —— 「执行成功但后续某步失败」会被整个排除掉。
+#      b) match 里出现「可访问/收到/成功/下载到/读到/拿到」时，exclude 必须
+#         覆盖对应否定词（映射表见 CHECKS.md §4，校验项 17）。
+#      c) exclude 必须与正向词**同一分句内可相邻**。否定守卫按分句判定
+#         （命中词所在分句、命中词前 12 字符窗口），跨分句的 exclude
+#         挡不住也误伤不到，属于无效声明。
+#      d) exclude 的每个分支都**不得与 match 的正向分支共享子串**。
+#         踩过的坑：match 含「无需登录」，exclude 写了「需登录」→ 正向句被
+#         自己的 exclude 否决；match 含「FILE_READ\s*读到」，exclude 写了
+#         「FILE_READ\s*(未|不|无法)?\s*(读到|失败)」→ 同样自伤。
+#         改完后必须拿正向句自测，确认 exclude 不误伤。
+#
+# 8. match / exclude 必须写成单行。YAML 的折叠标量（>- / >）会把换行折成
+#    一个空格，而那个空格会变成正则里的**字面空格**，导致本该命中的事实
+#    全部落空。校验器只查语法，查不出这类语义坑。
+#    写完拿 3～5 句真实措辞的样本句跑一遍 re.search，确认正向命中、
+#    否定句被 exclude 挡住。
+#
+# 9. match 里的 `.*` 会被否定守卫的「分句」边界截断，所以无界 `.*` 不能
+#    用来跨越分句串联两段语义（本文件已把三处无界 `.*` 换成有界形式，
+#    有界区间用 `[^，。；\n]{0,N}` 排除分句分隔符）。
 # =====================================================================
 
 version: 1
@@ -54,6 +82,17 @@ version: 1
 #       name_patterns    任一条命中即认为该产品存在
 #       version_patterns 任一条命中即尝试提取版本（捕获组 1 为版本号）
 #       version_from     可选：name 命中但版本没命中时的兜底来源
+#
+#   version_patterns 的三段硬要求（校验项 18）：
+#     捕获组必须写成 (\d+\.\d+\.\d+)，**三段全部必需**，不要写成
+#     (\d+\.\d+(?:\.\d+)?) 这种「第三段可选」。原因：两段版本被引擎补 0
+#     （1.4 → 1.4.0）后与 >=1.4.197 比较会得出「不在区间内」的假阴性，
+#     而版本条件判否是终态排除 —— 一次误提取就会让利用面永久消失。
+#     这是 v1 附录 B 记录过的真实错误（2.15.0 被排除）。
+#     改成三段必需之后，「H2 1.4」这种两段写法**不再产出版本**，而是保持
+#     版本未知 → 候选挂起并把「探版本」交给 planner，方向是安全的。
+#     代价：真实只发布两段版本的产品会一直拿不到版本，靠
+#     unknown_version_policy=probe 兜住。
 # ---------------------------------------------------------------------
 techs:
 
@@ -64,9 +103,9 @@ techs:
       - '(?i)/h2-console'
       - '(?i)\bh2database\b'
     version_patterns:
-      - '(?i)\bh2\s*v?(\d+\.\d+(?:\.\d+)?)\b'
-      - '(?i)H2VERSION\(\)\s*[^0-9]{0,12}(\d+\.\d+(?:\.\d+)?)'
-      - '(?i)\bh2-(\d+\.\d+(?:\.\d+)?)\.jar\b'
+      - '(?i)\bh2\s*v?(\d+\.\d+\.\d+)\b'
+      - '(?i)H2VERSION\(\)\s*[^0-9]{0,12}(\d+\.\d+\.\d+)'
+      - '(?i)\bh2-(\d+\.\d+\.\d+)\.jar\b'
     grants:
       - {cap: info.banner, scope: asset}
       - {cap: info.version, scope: asset}
@@ -77,8 +116,8 @@ techs:
       - '(?i)org\.apache\.logging\.log4j'
       - '(?i)log4j-core'
     version_patterns:
-      - '(?i)\blog4j2?(?:-?core)?[-_ ]?v?(\d+\.\d+(?:\.\d+)?)\b'
-      - '(?i)log4j-core-(\d+\.\d+(?:\.\d+)?)\.jar\b'
+      - '(?i)\blog4j2?(?:-?core)?[-_ ]?v?(\d+\.\d+\.\d+)\b'
+      - '(?i)log4j-core-(\d+\.\d+\.\d+)\.jar\b'
     grants:
       - {cap: info.banner, scope: asset}
       - {cap: info.version, scope: asset}
@@ -89,8 +128,8 @@ techs:
       - '(?i)org\.apache\.struts'
       - '(?i)struts2-core'
     version_patterns:
-      - '(?i)struts2-core-(\d+\.\d+(?:\.\d+)?)\.jar\b'
-      - '(?i)\bstruts2?\s*v?(\d+\.\d+(?:\.\d+)?)\b'
+      - '(?i)struts2-core-(\d+\.\d+\.\d+)\.jar\b'
+      - '(?i)\bstruts2?\s*v?(\d+\.\d+\.\d+)\b'
     grants:
       - {cap: info.banner, scope: asset}
       - {cap: info.version, scope: asset}
@@ -100,8 +139,8 @@ techs:
       - '(?i)\btomcat\b'
       - '(?i)apache tomcat'
     version_patterns:
-      - '(?i)tomcat[/ ]v?(\d+\.\d+(?:\.\d+)?)'
-      - '(?i)Apache-Coyote/(\d+\.\d+(?:\.\d+)?)'
+      - '(?i)tomcat[/ ]v?(\d+\.\d+\.\d+)'
+      - '(?i)Apache-Coyote/(\d+\.\d+\.\d+)'
     grants:
       - {cap: info.banner, scope: asset}
       - {cap: info.version, scope: asset}
@@ -118,9 +157,9 @@ techs:
       - '(?i)blade-auth:\s*bearer'
       - '(?i)org\.springblade'
     version_patterns:
-      - '(?i)\bbladex[\s_-]*v?(\d+\.\d+(?:\.\d+)?)\b'
-      - '(?i)\bspringblade[\s_-]*v?(\d+\.\d+(?:\.\d+)?)\b'
-      - '(?i)blade-(\d+\.\d+(?:\.\d+)?)\.jar\b'
+      - '(?i)\bbladex[\s_-]*v?(\d+\.\d+\.\d+)\b'
+      - '(?i)\bspringblade[\s_-]*v?(\d+\.\d+\.\d+)\b'
+      - '(?i)blade-(\d+\.\d+\.\d+)\.jar\b'
     grants:
       - {cap: info.banner, scope: asset}
       - {cap: info.version, scope: asset}
@@ -133,7 +172,7 @@ techs:
 #       cap             授予的能力 id（必须在 capabilities.yaml 里）
 #       scope           授予作用域（必须在该能力的 scopes 里）
 #       match           判定正则（至少命中一条 fields 才算命中）
-#       exclude         反向排除正则（命中则不授予）
+#       exclude         反向排除正则（命中则不授予；必填，见原则 7）
 #       fields          在哪些字段里匹配，默认 [summary, detail, evidence]
 #       evidence_required  为 true 时该事实必须带非空 evidence 才授予
 #       note            给人看的说明，写清这条规则为什么这么写
@@ -144,24 +183,43 @@ caps:
   - id: sig_net_tcp_open
     cap: net.tcp_open
     scope: asset
-    match: '(?i)(端口\s*[0-9]+\s*(开放|open|可连接|连通)|TCP\s*(连接|握手)\s*(成功|成功建立)|connect\s*to\s*[^ ]*\s*(success|ok))'
+    # 补了「数字在前」与 nmap 两种真实措辞：原 match 要求「端口」在数字之前
+    # （端口\s*[0-9]+），所以「9092 端口开放可连接」——examples/walkthrough.md
+    # 声称会命中的那句——实际匹配不上。exclude 保持不变（同一分句内可相邻）。
+    match: '(?i)(端口\s*[0-9]+\s*(开放|open|可连接|连通)|[0-9]{1,5}\s*端口\s*(开放|open|可连接|连通)|[0-9]{1,5}/tcp\s+(open|filtered)|TCP\s*(连接|握手)\s*(成功|成功建立)|connect\s*to\s*[^ ]*\s*(success|ok))'
     exclude: '(?i)(关闭|拒绝|filtered|timeout|超时|不可达|未开放)'
     evidence_required: true
-    note: 端口探测结论。必须带 evidence（nmap/connect 的原始输出），否则可能是模型臆测。
+    note: >-
+      端口探测结论。必须带 evidence（nmap/connect 的原始输出），否则可能是模型臆测。
+      注意 exclude 含 `filtered`，而 match 新增了 `[0-9]{1,5}/tcp\s+(open|filtered)`
+      分支 —— 后者会被前者整体排除，所以该分支实际只会命中 `open`，属刻意保留
+      （nmap 报 filtered 时不授予 tcp_open 是正确的：filtered 不等于可连接）。
 
   - id: sig_net_http_service
     cap: net.http_service
     scope: asset
     match: '(?i)(HTTP\s*[0-9]{3}\s*(响应|返回|状态码)|返回\s*HTTP\s*[0-9]{3}|响应码\s*[:：]\s*[0-9]{3})'
+    exclude: '(?i)(未(收到|返回|获得|响应)|无\s*HTTP\s*响应|没有\s*(响应|返回)|无响应|连接\s*(被)?(拒绝|重置)|请求\s*(失败|超时))'
     evidence_required: true
-    note: 目标有 HTTP 响应。是很多利用面的前提，但单独价值不大。
+    note: >-
+      目标有 HTTP 响应。是很多利用面的前提，但单独价值不大。
+      exclude 挡「未返回 HTTP 200 / 无响应 / 连接被拒」这类否定结论 ——
+      它们是 record_fact 明确要求写下来的否定结果（agent/tools.go:1385）。
 
   - id: sig_net_outbound_http
     cap: net.outbound_http
     scope: asset
-    match: '(?i)(我方\s*(监听器|服务|服务器)\s*收到.*(GET|POST|HTTP)|目标\s*(主动|反向)\s*(发起|回连|连接)\s*(了)?\s*(我方|外部))'
+    # P0 靶点。原 match 用无界 `.*` 把「我方收到」与「GET/POST/HTTP」串起来，
+    # 而「我方监听器未收到 GET 请求」同样满足 —— 误授出网能力会直接让
+    # log4j_jndi_rce 假 armed。改成有界 `[^，。；\n]{0,40}`，并把否定形式
+    # 落到 exclude。
+    match: '(?i)(我方\s*(监听器|服务|服务器)\s*收到[^，。；\n]{0,40}(GET|POST|HTTP)|目标\s*(主动|反向)\s*(发起|回连|连接)\s*(了)?\s*(我方|外部))'
+    exclude: '(?i)(未\s*收到|没\s*收到|没有\s*收到|无\s*(外带|回连|请求)|未\s*(发起|回连|连接)|未观测到|未发现\s*(回连|外带)|理论上|推测|可能\s*(出网|回连))'
     evidence_required: true
-    note: 出网能力。必须是我方观测到回连，不能是「理论上能出网」。
+    note: >-
+      出网能力。必须是我方观测到回连，不能是「理论上能出网」。
+      exclude 除了「未收到/没收到」，还挡「理论上」「推测」「可能」这类
+      推测措辞 —— 它们是 inferred 事实的典型写法，不该授予出网能力。
 
   - id: sig_net_no_egress
     cap: net.no_egress
@@ -175,58 +233,128 @@ caps:
     cap: net.reverse_connect
     scope: asset
     match: '(?i)(反向\s*(连接|shell)\s*(成功|已建立)|反弹\s*shell\s*(成功|已获得)|目标\s*主动\s*连[接到回]?\s*我方)'
+    exclude: '(?i)(反向\s*(连接|shell)\s*(失败|未建立|被拒)|反弹\s*shell\s*(失败|未成功|未获得)|未\s*(获得|建立|拿到)\s*(反弹|反向)|连接\s*被\s*(拒绝|重置)|监听\s*(端口)?\s*未\s*收到)'
     evidence_required: true
+    note: 反向连接必须是我方监听器实际收到会话，exclude 挡「未建立 / 被拒 / 未收到」。
 
+  - id: sig_net_dns_resolve
+    cap: net.dns_resolve
+    scope: asset
+    match: '(?i)(我方\s*DNS\s*(服务|服务器)?\s*收到[^，。；\n]{0,30}(解析|查询)|目标\s*(侧)?\s*(解析|查询)\s*(了)?\s*我方\s*(域名|子域)|DNS\s*(解析|查询)\s*(请求)?\s*(到达|记录到)\s*我方|(dnslog|ceye|interact\.sh)\s*(收到|记录到)\s*(解析|查询))'
+    exclude: '(?i)(未\s*(收到|记录到|观测到)\s*(DNS)?\s*(解析|查询)|没\s*(收到|记录到)\s*(解析|查询)|无\s*DNS\s*(解析|查询|记录)|DNS\s*(解析|查询)?\s*(失败|超时|被拒绝|无\s*记录)|无法\s*确认\s*(是否)?\s*解析|理论上|推测)'
+    evidence_required: true
+    note: >-
+      目标可解析外部域名。判定依据是「我方 DNS 收到来自目标的解析查询」，
+      不是「DNS 服务可用」。exclude 挡「未收到 / 解析失败 / 无法确认 /
+      理论上」—— 与 sig_net_outbound_http 同一套纪律。
+
+  - id: sig_net_dns_control
+    cap: net.dns_control
+    scope: origin
+    # scope=origin 是我方视角：这条能力描述「我方 DNS 能返回自定义记录」，
+    # 不绑定任何资产，因此事实里通常不提资产 id。
+    match: '(?i)(我方\s*DNS\s*(服务|服务器)?\s*(已)?\s*(配置|部署|就绪|可用)|我方\s*(自建|可控)\s*DNS\s*(服务|服务器)|我方\s*DNS\s*(对|针对)\s*[^，。；\n]{0,20}(返回|解析)\s*(了)?\s*(自定义|指定|我方)\s*(记录|A\s*记录|CNAME)|可控\s*DNS\s*(解析|记录)\s*(服务)?\s*(已)?\s*(就绪|可用|配置))'
+    exclude: '(?i)(我方\s*DNS\s*(服务|服务器)?\s*(未|不)\s*(配置|部署|可用|就绪)|无\s*(可控|自建)\s*DNS|未\s*(配置|部署)\s*DNS|DNS\s*(服务|服务器)?\s*(不可用|未就绪|故障)|仅\s*(使用)?\s*公共\s*DNS)'
+    evidence_required: true
+    note: >-
+      我方可控 DNS（origin 域，不绑定资产）。这是 JNDI/DNS 外带类利用面的
+      我方侧前置。判定依据是「我方 DNS 服务已就绪且能返回自定义记录」，
+      不是「目标能解析域名」（那是 net.dns_resolve）。
+      exclude 挡「我方 DNS 未配置 / 不可用 / 仅用公共 DNS」。
+
+  # ---------- 服务形态 ----------
   - id: sig_svc_jdbc_exposed
     cap: svc.jdbc_exposed
     scope: asset
-    match: '(?i)(JDBC\s*(端口|服务|端点)\s*(暴露|开放|可连接)|[0-9]{4,5}\s*端口.*JDBC)'
+    # 原 match 的 `[0-9]{4,5}\s*端口.*JDBC` 是无界 `.*`，会跨分句串到
+    # 「9092 端口开放，但未识别出 JDBC 服务」这类否定表述上；改成有界形式。
+    match: '(?i)(JDBC\s*(端口|服务|端点)\s*(暴露|开放|可连接)|[0-9]{4,5}\s*端口[^，。；\n]{0,20}JDBC)'
+    exclude: '(?i)(未\s*(暴露|开放|识别)|不\s*(可连接|开放)|端口\s*(关闭|被过滤|filtered)|连接\s*(被)?(拒绝|超时|失败)|非\s*JDBC)'
     evidence_required: true
+    note: >-
+      JDBC 服务暴露。walkthrough 记录过这条规则第 1 轮漏判（「9092 端口开放」
+      不含「JDBC 端口」字样）—— 漏判方向安全。exclude 挡「未暴露 / 未识别出
+      JDBC / 端口关闭」。
 
   - id: sig_svc_admin_console
     cap: svc.admin_console
     scope: asset
+    # P0 靶点。原 match 里「可访问」会被「控制台不可访问」「后台不可访问」
+    # 命中。改法：正向词保留，exclude 显式覆盖「不可访问 / 无法访问 /
+    # 返回 401」等否定形式。
+    # 纪律：match 含「无需登录」，所以 exclude **不能**写「需登录」这类子串
+    # —— 「无需登录」里就含「需登录」，会把正向命中整个否决（自测踩过）。
     match: '(?i)(控制台|console|管理后台)\s*(路径)?\s*(可访问|未授权|无需登录|无需鉴权)'
+    exclude: '(?i)(不\s*可访问|无法\s*访问|未能\s*访问|不可达|未\s*开放|不存在|访问\s*(被)?(拒绝|失败)|需要\s*(登录|鉴权)|返回\s*(401|403))'
     evidence_required: true
+    note: >-
+      管理控制台暴露。注意 match 里的「未授权 / 无需登录」本身就是「没鉴权」的
+      正向表述，所以 exclude **不能**写「需登录」「需鉴权」这类子串。
+      exclude 覆盖的是「不可访问 / 无法访问 / 需要登录且失败 / 返回 401」这类
+      相反结论。
+
+  - id: sig_svc_debug_port
+    cap: svc.debug_port
+    scope: asset
+    match: '(?i)((JDWP|Node\s*inspect|JMX|远程调试)\s*(端口|服务)?\s*[0-9]{0,5}\s*(暴露|开放|可连接|未\s*鉴权)|调试\s*端口\s*[0-9]{0,5}\s*(暴露|开放|可连接)|(5005|8787|9229|1099)\s*端口\s*(开放|暴露|可连接))'
+    exclude: '(?i)(调试\s*端口\s*(关闭|未\s*开放|被过滤|不可达)|(JDWP|JMX|Node\s*inspect)\s*(端口|服务)?\s*(关闭|未\s*开放|被拒绝|不可达)|端口\s*(关闭|被过滤|filtered|不可达)|需\s*鉴权|连接\s*(被)?(拒绝|超时))'
+    evidence_required: true
+    note: >-
+      调试端口暴露（JDWP / Node inspect / JMX）。判定依据是「调试端口可连接」，
+      不是「主机上跑了 JVM」。exclude 挡「端口关闭 / 被过滤 / 需鉴权」。
 
   # ---------- 认证 ----------
   - id: sig_auth_session_admin
     cap: auth.session_admin
     scope: asset
     match: '(?i)(以?\s*管理员?\s*(身份|权限)\s*(登录|进入|访问成功|访问后台)|admin\s*(会话|cookie|token)\s*(可用|有效)|后台功能\s*可访问)'
+    exclude: '(?i)(未\s*(登录|进入|获得|取得)|不\s*可访问|无法\s*访问|后台\s*(不可访问|无法访问|访问失败)|管理员\s*(身份|权限)\s*未|无权|权限\s*不足|返回\s*(401|403)|登录\s*(失败|被拒))'
     evidence_required: true
+    note: >-
+      管理员会话。exclude 挡「未以管理员身份登录 / 无权 / 权限不足 / 后台不可访问」。
+      注意与 sig_auth_session_user 的关系：auth.session_admin implies
+      auth.session_user，两条规则并存不冲突。
 
   - id: sig_auth_session_user
     cap: auth.session_user
     scope: asset
     match: '(?i)(登录\s*(成功|通过)|登录后\s*(返回|拿到)\s*(有效)?\s*(token|jwt|会话)|(用|以)\s*\S+\s*(账号|用户)\s*(登录|认证)\s*(成功|通过))'
-    exclude: '(?i)(登录\s*(失败|被拒)|认证\s*失败|口令错误)'
+    exclude: '(?i)(登录\s*(失败|被拒)|认证\s*失败|口令错误|未\s*(登录|获得|拿到)\s*(有效)?\s*(token|jwt|会话)|token\s*(无效|失效|过期)|会话\s*(无效|失效|过期))'
     evidence_required: true
     note: >-
       普通用户会话。管理员会话由 sig_auth_session_admin 判定，
       而 auth.session_admin implies auth.session_user，两条规则并存不冲突。
+      exclude 除原有的「登录失败/被拒」，补上「未拿到 token / token 无效」——
+      「登录成功但未拿到有效 token」不该授予会话能力。
 
   - id: sig_auth_jwt_sign_key
     cap: auth.jwt_sign_key
     scope: asset
     match: '(?i)(JWT\s*(签名)?密钥\s*(已)?(拿到|获取|获取到|泄露|暴露|读出)|sign-key\s*(已)?(拿到|获取|泄露)|用\s*该\s*密钥\s*签发\s*\S*\s*(Token|令牌)\s*(被)?(接受|有效))'
-    exclude: '(?i)(密钥\s*(未知|未获取|未拿到))'
+    exclude: '(?i)(密钥\s*(未知|未获取|未拿到|未泄露|未暴露|未读出)|未\s*(拿到|获取|读出)\s*(签名)?密钥|签发\s*的\s*\S*\s*(Token|令牌)\s*(被)?(拒绝|无效)|无法\s*(取得|获取)\s*(签名)?密钥)'
     evidence_required: true
     note: >-
       拿到签名密钥才能伪造 Blade-Auth（HS512 JWT）。密钥值本身属于敏感信息，
-      只在事实里描述来源，不要写进知识包。
+      只在事实里描述来源，不要写进知识包。exclude 补上「未拿到密钥」与
+      「签出的 Token 被拒绝」两类否定结论。
 
   - id: sig_auth_api_key
     cap: auth.api_key
     scope: asset
     match: '(?i)(API\s*[Kk]ey\s*(有效|可用|已获取|拿到))'
+    exclude: '(?i)(API\s*[Kk]ey\s*(无效|失效|不可用|未获取|未拿到|过期)|未\s*(获取|拿到)\s*API\s*[Kk]ey|Key\s*(无效|失效|被拒绝)|返回\s*(401|403))'
     evidence_required: true
+    note: 有效 API Key。exclude 挡「Key 无效 / 未拿到 / 被拒绝」。
 
   - id: sig_auth_password_known
     cap: auth.password_known
     scope: asset
     match: '(?i)(用\s*(该|此)?\s*口令\s*(登录|认证)\s*(成功|通过)|弱口令\s*(命中|成功))'
+    exclude: '(?i)(口令\s*(错误|无效|不正确)|登录\s*(失败|被拒)|认证\s*失败|弱口令\s*(未命中|不成立|未成功)|未能\s*(登录|认证))'
     evidence_required: true
+    note: >-
+      可用口令。exclude 挡「口令错误 / 登录失败 / 弱口令未命中」。
+      「弱口令未命中」是 record_fact 明确要求的否定结论写法，必须挡住。
 
   # ---------- 信息 ----------
   - id: sig_info_version
@@ -237,35 +365,76 @@ caps:
     evidence_required: true
     note: 版本号必须来自实际观测（banner/响应头/报错），不是猜的。
 
+  - id: sig_info_banner
+    cap: info.banner
+    scope: asset
+    # info.banner 的主要来源是 techs[].grants（认出产品即授予），但校验项 14
+    # 只统计 caps[] 与 entry.grants，不统计 techs.grants —— 因此补一条显式规则，
+    # 让「Server 头 / banner 被读到」这类事实也能独立授予，且有 exclude 保护。
+    match: '(?i)((Server|X-Powered-By|Via)\s*[:：]\s*[^\s，。；\n]{2,}|响应头\s*(里|中)?\s*(含|有|返回)\s*[^\s，。；\n]{0,10}(Server|banner)|读[到出]\s*(服务)?\s*banner|banner\s*(显示|为|回显)\s*[:：]?)'
+    exclude: '(?i)(未\s*(读到|获取|拿到|识别)\s*(服务)?\s*banner|没有\s*(响应头|banner|Server\s*头)|无\s*(Server|banner)\s*头|banner\s*(被)?(隐藏|屏蔽|剥离|为空)|响应头\s*(被)?(剥离|隐藏))'
+    evidence_required: true
+    note: >-
+      拿到服务 banner。与 techs[].grants 重复授予同一能力是允许的（并集不冲突），
+      这条规则的价值在于：产品指纹没认出来时，「读到 Server: nginx/1.25」这类
+      事实仍能独立授予 info.banner。exclude 挡「banner 被隐藏/剥离/未读到」。
+
   - id: sig_info_error_trace
     cap: info.error_trace
     scope: asset
     match: '(?i)(异常堆栈|stack\s*trace|\bat\s+[\w.$]+\([\w.]+\.java:\d+\))'
+    exclude: '(?i)(未\s*(获取|拿到|发现)\s*(异常)?堆栈|无\s*(异常)?堆栈|没有\s*(异常)?堆栈|未\s*返回\s*堆栈|堆栈\s*(被)?(隐藏|屏蔽|截断|不可见))'
     evidence_required: true
+    note: 拿到异常堆栈。exclude 挡「未获取堆栈 / 堆栈被屏蔽」这类否定结论。
 
   - id: sig_info_source_code
     cap: info.source_code
     scope: asset
+    # P0 靶点。原 match 的「下载到」「拿到」会被「未能下载到」「没有拿到源码」
+    # 命中 —— 源码能力是代码审计类利用面的前置，误授会白跑一轮。
+    # 正向词保留，否定形式全部落到 exclude。
     match: '(?i)(下载到\s*[\w./-]+\.(java|js|map|php)|拿到\s*源码|source\s*map)'
+    exclude: '(?i)(未\s*能?\s*下载|没\s*能?\s*下载|无法\s*下载|下载\s*(失败|被拒绝|403|404)|未\s*(拿到|获取|获得)\s*源码|没有\s*(拿到|获取)\s*源码|源码\s*(未|不)\s*(可得|可见|可读)|无\s*source\s*map|不存在\s*source\s*map)'
     evidence_required: true
+    note: >-
+      拿到源码或源码映射。exclude 覆盖「未能下载到 / 下载失败 / 未拿到源码 /
+      无 source map」。注意「下载到 x.jar」不算源码 —— 那是二进制，不授予本能力。
 
   - id: sig_info_config_file
     cap: info.config_file
     scope: asset
     # 注意：正则必须写成单行。YAML 的折叠标量会把换行折成一个空格，
     # 那个空格会变成正则里的字面空格，导致匹配多要求一个空格（历史上的坑）。
-    match: '(?i)((读|取|获取|下载)(到)?\s*(配置文件?)?\s*[\w./-]*(application\.(yml|yaml|properties)|web\.xml|\.env)|配置(内容|文件)?\s*(里|中)?\s*(含|有|包含)\s*\S{0,6}\s*(连接串|密码|密钥|口令)|(数据源|datasource)\s*(列表|配置|记录|接口)\s*(返回|中|里)\s*\S{0,10}\s*(明文)?\s*(账号|口令|密码|username|password)|(读到|拿到|导出|查询到)\s*(blade_datasource|数据源)\s*(表|记录|配置)?\s*(中|里)?\s*(的)?\s*(账号|口令|密码))'
+    match: '(?i)((读|取|获取|下载)(到)?\s*(配置文件?)?\s*[\w./-]*(application\.(yml|yaml|properties)|web\.xml|\.env)|配置(内容|文件)?\s*(里|中)?\s*(含|有|包含)\s*\S{0,6}\s*(连接串|密码|密钥|口令)|(数据源|datasource)\s*(列表|配置|记录|接口)\s*(返回|中|里)?[^，。；\n]{0,12}(明文)?\s*(账号|口令|密码|username|password)|(读到|拿到|导出|查询到)\s*(blade_datasource|数据源)\s*(表|记录|配置)?\s*(中|里)?\s*(的)?\s*(账号|口令|密码))'
+    # 本能力 implies file.read，误授会连带解锁文件读取链条，因此 exclude 要密。
+    # 纪律：exclude 的每个分支都不得与 match 的正向分支共享子串。
+    exclude: '(?i)(未\s*(读到|拿到|获取|下载|导出)|没\s*(读到|拿到|获取|导出)|无法\s*(读取|获取|下载|导出)|读取\s*(失败|被拒绝|无权限)|无\s*权限|权限\s*不足|返回\s*(401|403)|字段\s*(被)?(掩码|脱敏|\*+)|凭据\s*(不可见|被隐藏))'
     evidence_required: true
     note: >-
       「读到配置」的两种来源都算：磁盘上的配置文件，以及管理接口返回的明文凭据
       （数据源管理类接口常把库账号口令原样吐回）。后者的判定依据是响应体里
       出现了具体凭据值，而不是接口路径本身。
+      exclude 挡「未读到 / 读取失败 / 无权限 / 字段被掩码脱敏」——
+      掩码字段（****）不是明文凭据，不授予本能力。
 
   - id: sig_info_db_schema
     cap: info.db_schema
     scope: asset
     match: '(?i)(information_schema|SHOW\s+TABLES|表\s*结构\s*(已)?获取|枚举出\s*[0-9]+\s*张表)'
+    exclude: '(?i)(未\s*(获取|拿到|枚举出)\s*(表|库表|表结构)|没\s*(获取|拿到)\s*表结构|无法\s*(获取|枚举)\s*(表|库表)|表\s*结构\s*(未知|不可见)|无\s*权限|权限\s*不足)'
     evidence_required: true
+    note: 拿到库表结构。exclude 挡「未获取表结构 / 无法枚举 / 权限不足」。
+
+  - id: sig_info_env
+    cap: info.env
+    scope: asset
+    match: '(?i)(读[到出]\s*(目标|主机|服务)?\s*环境变量|环境变量\s*(内容|值)?\s*(出现|泄露|暴露|可见|回显)|(接口|报错|响应|执行结果)\s*(里|中)?\s*(出现|回显|包含)\s*[^，。；\n]{0,12}环境变量|env\s*[:：]\s*[A-Z_][A-Z0-9_]*\s*=|printenv|os\.environ)'
+    exclude: '(?i)(未\s*(读到|获取|拿到|泄露|暴露)\s*环境变量|没有\s*(环境变量|读到)|无法\s*(读取|获取)\s*环境变量|环境变量\s*(未|不)\s*(可见|可得|泄露|暴露)|无\s*环境变量\s*(信息|泄露))'
+    evidence_required: true
+    note: >-
+      读到环境变量。判定依据是响应/报错/执行结果里**出现了环境变量内容**
+      （如 DB_PASSWORD=xxx、os.environ 回显），不是「配置文件里可能有」。
+      exclude 挡「未读到 / 无法读取 / 未泄露」。
 
   # ---------- 输入面 ----------
   - id: sig_input_jdbc_url
@@ -286,20 +455,115 @@ caps:
     cap: input.log_message
     scope: asset
     match: '(?i)(可控\s*内容\s*(写入|进入)\s*日志|日志\s*记录了\s*(我方|本次)\s*(注入|载荷)|User-?Agent\s*被\s*记录|写入\s*日志文件)'
+    exclude: '(?i)(未\s*(写入|进入|记录)\s*(到)?\s*日志|没\s*(写入|记录)\s*(到)?\s*日志|日志\s*(未|不)\s*记录|User-?Agent\s*(未|不)\s*被?\s*记录|无法\s*确认\s*(是否)?\s*(写入|记录))'
     evidence_required: true
+    note: >-
+      可控日志内容。Log4Shell 类利用面的前置。exclude 挡「未写入日志 /
+      UA 未被记录 / 无法确认」—— 这类否定结论在 log4j 探测里非常常见。
 
   - id: sig_input_query_param
     cap: input.query_param
     scope: asset
     match: '(?i)(参数\s*[\w.-]+\s*(注入成功|可控|被\s*原样)|查询参数\s*可控|URL\s*参数\s*原样)'
-    exclude: '(?i)(参数\s*(已转义|被过滤|参数\s*化))'
+    exclude: '(?i)(参数\s*(已转义|被过滤|参数\s*化|不可控|未生效)|注入\s*(失败|不成立|未成功)|未\s*发现\s*(可控)?\s*参数)'
     evidence_required: true
+
+  - id: sig_input_path_param
+    cap: input.path_param
+    scope: asset
+    match: '(?i)(路径\s*(段|参数)\s*[\w./-]*\s*(可控|被\s*原样|未\s*过滤|可\s*穿越)|(file|path|dir|filename)\s*参数\s*(可控|被\s*原样|未\s*校验)|路径\s*(拼接|穿越)\s*(成功|可复现)|可控\s*路径\s*(参数|段))'
+    exclude: '(?i)(路径\s*(参数|段)?\s*(已转义|被过滤|已\s*白名单|不可控)|未\s*发现\s*路径\s*(穿越|可控)|路径\s*(穿越|拼接)\s*(失败|不成立|被拦截)|参数\s*(已\s*)?(规范化|校验))'
+    evidence_required: true
+    note: >-
+      可控路径参数（路径穿越 / 文件包含的前置）。判定依据是「路径段原样进入
+      文件查找逻辑」，不是「接口里有个 file 参数」。exclude 挡「已白名单 /
+      已规范化 / 穿越被拦截」。
+
+  - id: sig_input_header
+    cap: input.header
+    scope: asset
+    match: '(?i)((自定义|请求|可控)\s*头\s*[\w-]*\s*(可控|被\s*(读取|解析|原样|记录)|影响\s*行为)|(X-Forwarded-For|Host|Referer|User-Agent|Cookie|X-Api-Version)\s*头?\s*(可控|被\s*(读取|原样|记录|透传)|未\s*校验)|请求头\s*(被)?\s*(原样|透传|反射|拼接)\s*(到|进|给))'
+    exclude: '(?i)(头\s*(已\s*)?(被)?(过滤|校验|剥离|丢弃|忽略|白名单)|未\s*发现\s*可控\s*头|请求头\s*(未|不)\s*(被)?\s*(读取|解析|透传)|无\s*影响)'
+    evidence_required: true
+    note: >-
+      可控 HTTP 头（请求走私 / Host 头 / 日志注入的前置）。判定依据是
+      「头被服务端读取并影响行为」，不是「请求里带了这个头」。
+      exclude 挡「头被过滤 / 被剥离 / 未被读取」。
+
+  - id: sig_input_cookie
+    cap: input.cookie
+    scope: asset
+    match: '(?i)(Cookie\s*(值|内容|字段)?\s*(可控|被\s*(服务端|目标)?\s*(读取|解析|原样|反序列化|透传)|进入\s*(服务端)?\s*逻辑|未\s*校验)|可控\s*Cookie\s*(值|字段)?|(会话|remember|token)\s*Cookie\s*(可控|可\s*伪造|未\s*签名|未\s*校验))'
+    exclude: '(?i)(Cookie\s*(已\s*)?(签名|校验|过滤|HttpOnly|加密)|未\s*发现\s*可控\s*Cookie|Cookie\s*(未|不)\s*被?\s*(读取|解析|反序列化)|无\s*Cookie\s*(校验|影响))'
+    evidence_required: true
+    note: >-
+      可控 Cookie（反序列化 / 会话类利用的前置）。判定依据是「Cookie 值进入
+      服务端逻辑并可被我方控制」，不是「响应里下发了 Cookie」。
+      exclude 挡「Cookie 已签名 / 已过滤 / 未被读取」。
+      注意 exclude 里的「未被读取」与 match 里的「被读取」同构但否定方向相反，
+      不会互相误伤（match 要求「被读取」，exclude 要求「未被读取」）。
+
+  - id: sig_input_json_body
+    cap: input.json_body
+    scope: asset
+    match: '(?i)(JSON\s*(请求体|body|字段|参数)\s*(可控|被\s*(解析|原样|反序列化|透传)|进入\s*危险\s*处理|未\s*校验)|可控\s*JSON\s*(请求体|字段|body)|(请求体|body)\s*中的?\s*JSON\s*(字段)?\s*(可控|被\s*原样))'
+    exclude: '(?i)(JSON\s*(请求体|body|字段)?\s*(已\s*)?(校验|过滤|转义|Schema\s*校验)|未\s*发现\s*可控\s*JSON|JSON\s*(未|不)\s*被?\s*(解析|反序列化)|无法\s*解析\s*JSON)'
+    evidence_required: true
+    note: >-
+      可控 JSON 请求体（反序列化 / 表达式注入的前置）。判定依据是「JSON 字段
+      被解析并进入危险处理」，不是「接口收 JSON」。exclude 挡「已 Schema 校验 /
+      已转义 / 无法解析」。
+
+  - id: sig_input_xml_body
+    cap: input.xml_body
+    scope: asset
+    match: '(?i)(XML\s*(请求体|body|文档|内容)\s*(可控|被\s*(解析|原样|透传)|可\s*注入|进入\s*解析器)|可控\s*XML\s*(请求体|内容|body)|(请求体|body)\s*中的?\s*XML\s*(可控|被\s*原样)|实体\s*(被)?\s*(解析|展开|声明)\s*(成功|可观测))'
+    exclude: '(?i)(XML\s*(请求体|body|内容)?\s*(已\s*)?(校验|过滤|禁用\s*(实体|DTD)|不\s*解析)|未\s*发现\s*可控\s*XML|XML\s*(未|不)\s*被?\s*解析|外部\s*实体\s*(被)?\s*(禁用|禁止|拦截))'
+    evidence_required: true
+    note: >-
+      可控 XML 请求体（XXE 的前置）。判定依据是「XML 被解析且实体处理可观测」，
+      不是「接口收 XML」。exclude 挡「已禁用外部实体 / 已过滤 / 不解析」。
+
+  - id: sig_input_file_upload
+    cap: input.file_upload
+    scope: asset
+    match: '(?i)(上传\s*(的)?\s*文件\s*(被)?\s*(服务端|目标)?\s*(接收|保存|落盘|接受|存储)|文件\s*上传\s*(成功|可用|接口\s*可用)|可控\s*(文件)?\s*上传|multipart\s*(上传|请求)\s*(成功|被\s*接受))'
+    exclude: '(?i)(上传\s*(失败|被拒绝|被拦截)|未\s*(成功)?\s*上传|文件\s*(未|不)\s*被?\s*(保存|落盘|接收)|无法\s*上传|仅\s*校验|上传\s*后\s*(被)?\s*(删除|丢弃))'
+    evidence_required: true
+    note: >-
+      可控文件上传。判定依据是「上传的文件被服务端接收并落盘」，不是
+      「存在上传接口」—— 只看到上传接口不算。exclude 挡「上传失败 / 被拦截 /
+      上传后被删除」。
+
+  - id: sig_input_expression
+    cap: input.expression
+    scope: asset
+    match: '(?i)((输入|参数|字段)\s*(被)?\s*(当作|作为)?\s*(表达式|脚本|OGNL|EL|SpEL)\s*(求值|解析|执行)|表达式\s*(注入|求值)\s*(成功|可观测|有\s*回显)|(OGNL|EL|SpEL)\s*表达式\s*(被)?\s*(解析|求值)|可控\s*(表达式|OGNL|EL|SpEL))'
+    exclude: '(?i)(表达式\s*(注入)?\s*(失败|不成立|未成功|被拦截|未生效)|未\s*发现\s*表达式\s*(注入|求值)|表达式\s*(未|不)\s*被?\s*(解析|求值|执行)|已\s*(转义|过滤|沙箱))'
+    evidence_required: true
+    note: >-
+      可控表达式求值（OGNL/EL/SpEL 注入的前置）。判定依据是「输入被当作
+      表达式求值且有可观测副作用」，不是「参数里能放 ${}」。
+      exclude 挡「注入失败 / 被拦截 / 已沙箱」。
+
+  - id: sig_input_template
+    cap: input.template
+    scope: asset
+    match: '(?i)((输入|参数|内容)\s*(被)?\s*(拼入|进入|用于)\s*模板\s*(并)?\s*(渲染|编译|解析)|模板\s*(渲染|引擎)\s*(接受|解析)\s*我方\s*(输入|内容|载荷)|模板\s*注入\s*(成功|可观测|有\s*回显)|可控\s*模板\s*(内容|片段|变量))'
+    exclude: '(?i)(模板\s*(注入)?\s*(失败|不成立|未成功|被拦截|未生效)|未\s*发现\s*模板\s*(注入|渲染)|模板\s*(未|不)\s*被?\s*(渲染|编译|解析)|已\s*(转义|过滤|沙箱))'
+    evidence_required: true
+    note: >-
+      可控模板渲染（SSTI 的前置）。判定依据是「输入被拼入模板并渲染」，
+      不是「页面用了模板引擎」。exclude 挡「注入失败 / 被拦截 / 已沙箱」。
 
   # ---------- 数据库 ----------
   - id: sig_db_query_read
     cap: db.query_read
     scope: asset
-    match: '(?i)(SELECT\s+1\s*(成功|返回|正常)|SQL\s*(执行|语句)\s*(成功|通过)|语句被数据库接受|查询返回\s*结果集|已获取\s*SQL\s*执行权限)'
+    # 「查询结果返回了库表名」这类措辞是 worker 最自然的写法，原式只认
+    # 「查询返回 结果集」，落空太多。放开成「查询(结果)?(返回|有结果|成功)」。
+    # 否定词会插在中间（查询未返回 / 查询没有返回），正则本身就匹配不上。
+    match: '(?i)(SELECT\s+1\s*(成功|返回|正常)|SQL\s*(执行|语句)\s*(成功|通过)|语句被数据库接受|查询\s*(结果\s*)?(返回|返回了|有结果|成功|正常)|已获取\s*SQL\s*执行权限)'
     exclude: '(?i)(SQL\s*注入\s*(不存在|不成立|不可用|未发现)|未发现\s*注入点|权限\s*不足)'
     evidence_required: true
     note: >-
@@ -309,38 +573,73 @@ caps:
   - id: sig_db_query_write
     cap: db.query_write
     scope: asset
-    match: '(?i)((INSERT|UPDATE|DELETE)\s*(执行|语句)\s*(成功|生效)|写入\s*成功并\s*(可)?(读回|验证))'
+    # 原 match 把「执行|语句」写成必填且紧邻，导致「INSERT 语句执行成功」这种
+    # 最自然的措辞落空。改成可选且允许间隔。
+    match: '(?i)((INSERT|UPDATE|DELETE)\s*(语句|执行)?[^，。；\n]{0,8}(执行|语句)?\s*(成功|生效)|写入\s*成功并\s*(可)?(读回|验证))'
+    exclude: '(?i)((INSERT|UPDATE|DELETE)\s*(执行|语句)?[^，。；\n]{0,8}(失败|被拒绝|被拦截|未生效)|写入\s*(失败|被拒绝|无权限)|未\s*(成功)?\s*写入|无法\s*写入|只读|权限\s*不足)'
     evidence_required: true
+    note: >-
+      可执行写操作。exclude 挡「写入失败 / 被拒绝 / 只读 / 权限不足」——
+      只读账号是常见情况，不能因为「试了 INSERT」就授予写权限。
+      注意 exclude 的分支要与 match 同构（同样允许间隔），否则
+      「INSERT 语句执行失败」这种措辞会漏过排除。
 
   - id: sig_db_ddl
     cap: db.ddl
     scope: asset
     match: '(?i)(CREATE\s+(TABLE|ALIAS|FUNCTION|TRIGGER)\s*(成功|已创建)|DDL\s*执行成功)'
+    exclude: '(?i)(CREATE\s+(TABLE|ALIAS|FUNCTION|TRIGGER)\s*(失败|被拒绝|被拦截)|DDL\s*(执行)?\s*(失败|被拒绝)|未\s*(成功)?\s*创建|无\s*DDL\s*权限|权限\s*不足)'
     evidence_required: true
+    note: 可执行 DDL。exclude 挡「DDL 失败 / 被拒绝 / 权限不足」。
 
   - id: sig_db_create_function
     cap: db.create_function
     scope: asset
     match: '(?i)CREATE\s+ALIAS\s+(SHELLEXEC\w*|[A-Z_]+)\s+(成功|已创建|创建成功)'
+    exclude: '(?i)(CREATE\s+ALIAS\s+(SHELLEXEC\w*|[A-Z_]+)\s*(失败|被拒绝|被拦截)|CREATE\s+ALIAS\s*(失败|被拒绝|权限不足)|未\s*(成功)?\s*创建\s*(ALIAS|别名|函数)|无法\s*创建\s*(ALIAS|别名|函数))'
     evidence_required: true
+    note: >-
+      可创建自定义函数/别名。exclude 挡「CREATE ALIAS 失败 / 被拒绝 / 权限不足」
+      —— H2 在缺 javac 时 s2 会失败并转向 s3，这条排除项正是为那种情形写的。
 
   - id: sig_db_exec_cmd
     cap: db.exec_cmd
     scope: asset
     match: '(?i)(经?\s*(数据库|SQL)\s*(通道|侧)\s*执行\s*(系统)?命令\s*(成功|并取回))'
+    exclude: '(?i)(经?\s*(数据库|SQL)\s*(通道|侧)?\s*执行\s*(系统)?命令\s*(失败|被拒绝|被拦截)|未\s*(能)?\s*执行\s*(系统)?命令|命令\s*(执行)?\s*被\s*(拒绝|拦截)|无\s*权限|权限\s*不足)'
     evidence_required: true
+    note: 经数据库执行系统命令。exclude 挡「命令被拒绝 / 未执行 / 权限不足」。
 
   - id: sig_db_file_read
     cap: db.file_read
     scope: asset
     match: '(?i)(FILE_READ\s*读到|数据库\s*读取\s*/etc/|CSVREAD\s*读到)'
+    # 纪律：exclude 分支不得与 match 分支共享子串。「FILE_READ\s*读到」不能出现在
+    # exclude 里（自测踩过：正向句被自己的 exclude 否决）。
+    exclude: '(?i)(FILE_READ\s*(失败|被拒绝|不可用|无\s*权限)|FILE_READ\s*(未|不|无法)\s*(成功|执行)|CSVREAD\s*(失败|被拒绝|不可用)|数据库\s*读取\s*(失败|被拒绝)|未能\s*读到|没有\s*读到|文件\s*(不\s*存在|不可读)|无\s*FILE_READ\s*权限|secure_file_priv)'
     evidence_required: true
+    note: >-
+      经数据库读本地文件。exclude 挡「FILE_READ 失败 / 不可用 / 文件不存在 /
+      secure_file_priv 限制」—— 最后一类是 MySQL 的常见拦阻原因。
 
   - id: sig_db_file_write
     cap: db.file_write
     scope: asset
     match: '(?i)(FILE_WRITE\s*(写入|成功)|数据库\s*写\s*/tmp/[\w.]+\s*(成功|并读回))'
+    exclude: '(?i)(FILE_WRITE\s*(失败|被拒绝|不可用|未\s*写入|无\s*权限)|数据库\s*写\s*(失败|被拒绝)|未能\s*写入|没有\s*写入|无\s*FILE_WRITE\s*权限|权限\s*不足|secure_file_priv)'
     evidence_required: true
+    note: 经数据库写本地文件。exclude 挡「FILE_WRITE 失败 / 权限不足 / secure_file_priv」。
+
+  - id: sig_db_list_tables
+    cap: db.list_tables
+    scope: asset
+    match: '(?i)(枚举\s*(出|到)\s*[0-9]+\s*(张|个)\s*(表|库表)|(接口|响应|查询)\s*(返回|给出)\s*(了)?\s*(数据库)?\s*表名\s*(列表|集合)?|表名\s*列表\s*(已)?\s*(获取|拿到)|SHOW\s+TABLES\s*(返回|列出)|(库|数据)?表\s*清单\s*(已)?\s*(获取|拿到))'
+    exclude: '(?i)(未\s*(枚举|获取|拿到)\s*(到)?\s*表|无法\s*枚举\s*(表|库表)|表名\s*(列表)?\s*(未|不)\s*(可见|可得|可枚举)|无\s*权限|权限\s*不足|空\s*(表|结果))'
+    evidence_required: true
+    note: >-
+      可枚举库表。db.list_tables implies db.query_read，因此这条规则通常与
+      sig_db_query_read 一起命中。exclude 挡「未枚举到 / 无权限 / 空结果」——
+      「SHOW TABLES 返回空」不代表拿到了枚举能力。
 
   # ---------- 文件与主机 ----------
   - id: sig_file_read
@@ -361,13 +660,36 @@ caps:
     cap: file.upload
     scope: host
     match: '(?i)(上传\s*(成功|完成)|文件\s*被\s*(服务端|目标)\s*(保存|接收|落盘))'
+    exclude: '(?i)(上传\s*(失败|被拒绝|被拦截|未\s*成功)|文件\s*(未|不)\s*被?\s*(服务端|目标)?\s*(保存|接收|落盘)|未\s*(能)?\s*上传|无法\s*上传|仅\s*校验\s*未\s*落盘|上传\s*后\s*(被)?\s*(删除|丢弃))'
     evidence_required: true
+    note: >-
+      可落地文件到主机。与 sig_input_file_upload 的区别：那条认「上传接口接受
+      我方文件」（asset 域），这条认「文件真的落在主机上」（host 域）。
+      exclude 挡「上传失败 / 未落盘 / 上传后被删除」。
+
+  - id: sig_file_list_dir
+    cap: file.list_dir
+    scope: host
+    match: '(?i)(列\s*出?\s*(了)?\s*(目录|文件夹)\s*(内容|项|列表|结构)?|(目录|文件夹)\s*(内容|项|列表|结构)\s*(已)?\s*(获取|拿到|列出|可见)|(ls|dir)\s*(返回|列出)\s*[^，。；\n]{0,20}(目录|文件)|读到\s*(目录|文件夹)\s*(列表|内容|结构))'
+    exclude: '(?i)(未\s*(能)?\s*(列出|获取|读到)\s*(目录|文件夹)|无法\s*(列出|读取)\s*(目录|文件夹)|目录\s*(不\s*存在|不可读|为空)|无\s*权限|权限\s*不足|(目录|文件夹)\s*(未|不)\s*(可见|可得|可列))'
+    evidence_required: true
+    note: >-
+      可列目录。判定依据是「拿到目录项列表」，不是「路径存在」。
+      exclude 挡「目录不存在 / 为空 / 无权限」—— 空目录不代表有枚举能力。
 
   - id: sig_file_exec
     cap: file.exec
     scope: host
-    match: '(?i)(执行\s*(我方|上传的|写入的)\s*(脚本|文件)\s*(成功|并有回显))'
+    # 「我方上传的」这类多个修饰词连用的情况要求修饰组可重复（+），
+    # 否则「执行我方上传的脚本成功」匹配不上（自测踩过）。
+    match: '(?i)(执行\s*(我方|上传的|写入的)+\s*(脚本|文件)[^，。；\n]{0,8}(成功|并有回显)|(我方|上传的|写入的)+\s*(脚本|文件)\s*(被)?\s*(执行|运行)[^，。；\n]{0,8}(成功|有\s*回显))'
+    exclude: '(?i)(执行\s*(我方|上传的|写入的)+\s*(脚本|文件)[^，。；\n]{0,8}(失败|被拒绝|被拦截|无\s*回显)|(我方|上传的|写入的)+\s*(脚本|文件)\s*(未|不)\s*被?\s*(执行|运行)|未\s*(能)?\s*执行|无\s*执行\s*权限|权限\s*不足|文件\s*不\s*存在)'
     evidence_required: true
+    note: >-
+      可执行主机上的文件（上传即执行链的落点）。exclude 挡「执行失败 /
+      无回显 / 无执行权限」—— 「写进去了但没执行」不该授予本能力。
+      exclude 分支与 match 同构（同样允许间隔），保证「执行我方上传的脚本失败」
+      能被挡住。
 
   # ---------- 代码执行 ----------
   - id: sig_exec_cmd
@@ -382,10 +704,54 @@ caps:
     cap: exec.script_eval
     scope: host
     match: '(?i)(脚本\s*(被)?\s*(解释)?执行\s*(成功|并回显)|表达式\s*求值\s*(成功|返回))'
+    exclude: '(?i)(脚本\s*(未|不)\s*被?\s*(解释)?执行|脚本\s*执行\s*(失败|被拒绝|被拦截)|表达式\s*求值\s*(失败|被拒绝|被拦截|未\s*生效)|未\s*(能)?\s*执行\s*脚本|无\s*回显|被\s*沙箱\s*(拦截|拒绝))'
     evidence_required: true
+    note: >-
+      可执行脚本。exclude 挡「脚本未执行 / 执行失败 / 被沙箱拦截 / 无回显」——
+      「提交了脚本但被沙箱拒绝」是常见情形，不能授予执行能力。
 
   - id: sig_exec_jvm_reflection
     cap: exec.jvm_reflection
     scope: asset
-    match: '(?i)(反射\s*调用\s*(成功|返回)|CREATE\s+ALIAS\s+\w+\s+FOR\s+.*成功)'
+    # 原 match 的 `CREATE\s+ALIAS\s+\w+\s+FOR\s+.*成功` 是无界 `.*`，会跨分句
+    # 串到「CREATE ALIAS ... FOR ...，但调用未成功」上；改成有界形式。
+    match: '(?i)(反射\s*调用\s*(成功|返回)|CREATE\s+ALIAS\s+\w+\s+FOR\s+[^，。；\n]{0,60}(成功|已创建))'
+    exclude: '(?i)(反射\s*调用\s*(失败|被拒绝|被拦截|抛\s*异常)|未\s*(能)?\s*(反射)?\s*调用|CREATE\s+ALIAS\s+\w*\s*FOR\s*[^，。；\n]{0,60}(失败|被拒绝|权限不足)|无\s*反射\s*权限|被\s*(SecurityManager|安全策略)\s*(拦截|拒绝))'
     evidence_required: true
+    note: >-
+      JVM 反射调用。exclude 挡「反射调用失败 / 被 SecurityManager 拦截 /
+      CREATE ALIAS FOR 失败」—— H2 的 s3 反射路径常因类不存在而失败。
+
+  - id: sig_exec_jvm_deser
+    cap: exec.jvm_deser
+    scope: asset
+    match: '(?i)((序列化|java\s*序列化|ObjectInputStream|XMLDecoder)\s*(数据|字节|载荷|流|对象)?\s*(被)?\s*(服务端|目标)?\s*(反序列化|解析|读取)?[^，。；\n]{0,10}(成功|可观测|有\s*副作用|触发)|反序列化\s*(成功|已\s*触发|产生\s*(可观测)?\s*副作用|有\s*回显)|(可控|我方)\s*(序列化|反序列化)\s*(载荷|数据|字节|入口))'
+    exclude: '(?i)(反序列化\s*(失败|被拒绝|被拦截|未\s*生效)|未\s*(发现|找到)\s*(反序列化|序列化)\s*(入口|点)|序列化\s*(数据|字节|载荷)?\s*(未|不)\s*被?\s*(解析|反序列化|读取)|无\s*反序列化\s*入口|被\s*(白名单|黑名单|ObjectInputFilter)\s*(拦截|拒绝))'
+    evidence_required: true
+    note: >-
+      可控 Java 反序列化。判定依据是「序列化数据被服务端反序列化且有可观测
+      副作用」，不是「接口收二进制」。exclude 挡「反序列化失败 / 无入口 /
+      被 ObjectInputFilter 拦截」—— 最后一类是 JDK 9+ 的常见拦阻原因。
+
+  # ---------- 加密 ----------
+  - id: sig_crypto_key_material
+    cap: crypto.key_material
+    scope: asset
+    match: '(?i)(读[到出]\s*(了)?\s*(私钥|对称密钥|签名密钥|主密钥|盐值|salt|AES\s*key|RSA\s*key)|(私钥|对称密钥|签名密钥|盐值|salt)\s*(已)?\s*(拿到|获取|泄露|暴露|读出|可见)|(BEGIN\s+(RSA\s+)?PRIVATE\s+KEY|-----BEGIN\s+[A-Z\s]*PRIVATE\s+KEY)|密钥\s*材料\s*(已)?\s*(获取|拿到))'
+    exclude: '(?i)(未\s*(读到|获取|拿到|泄露|暴露)\s*(私钥|对称密钥|签名密钥|密钥|盐值|salt)|没有\s*(私钥|密钥\s*材料)|无法\s*(读取|获取)\s*(私钥|密钥)|密钥\s*(未|不)\s*(可见|可得|可读|泄露|暴露)|仅\s*(公钥|证书))'
+    evidence_required: true
+    note: >-
+      拿到密钥材料。判定依据是「读到可用于解密或签名的材料」，只拿到公钥或
+      证书不算（公钥不能解密、不能伪造签名）。exclude 明确挡「仅公钥/证书」
+      与「未读到密钥」。
+
+  - id: sig_crypto_hash_crackable
+    cap: crypto.hash_crackable
+    scope: asset
+    match: '(?i)(拿[到出]\s*(了)?\s*(用户)?\s*(口令|密码)?\s*哈希|哈希\s*(值)?\s*(已)?\s*(拿到|获取|导出|泄露)|(MD5|SHA1|SHA-1)\s*(哈希|散列|值)?\s*(无\s*盐|未\s*加盐|已\s*获取|拿到)|无\s*盐\s*(哈希|MD5|SHA1)|(口令|密码)\s*哈希\s*(无\s*盐|弱|可\s*离线\s*破解))'
+    exclude: '(?i)(未\s*(拿到|获取|导出)\s*哈希|没有\s*(拿到|获取)\s*哈希|哈希\s*(已\s*)?(加盐|salted|bcrypt|scrypt|Argon2|不可\s*破解)|无法\s*(获取|导出)\s*哈希|哈希\s*(未|不)\s*(可见|可得|可导))'
+    evidence_required: true
+    note: >-
+      拿到可离线破解的哈希。判定依据是「哈希值且算法弱/无盐」，bcrypt/scrypt/
+      Argon2 这类慢哈希**不授予**本能力（它们就是为抗离线破解设计的）。
+      exclude 明确挡「已加盐 / bcrypt / scrypt / Argon2 / 未拿到」。

@@ -359,6 +359,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx.SetTaskID(taskID)
 	coverageEnabled := as == nil || as.CoverageEnabled(taskID)
 	tsx.SetCoverageEnabled(coverageEnabled)
+	tsx.SetKnowledgeEnabled(as != nil && as.VulnKnowledgeEnabled(taskID))
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
 	}
@@ -443,6 +444,12 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 				}
 			}
 		}
+	}
+	// 漏洞知识包增强(旁路):任务开关关闭或知识包不可用时,这里是空串,系统提示一个字节都不变。
+	// 注入的是【可断言的能力清单】——worker 看到自己真正拿到了某个能力时,可以在
+	// record_fact 里用 assertions 明确声明,而不是让正则去猜。
+	if hints := knowledgeCapabilityHints(taskID, as, ts); hints != "" {
+		sysBody += "\n\n" + hints
 	}
 	sysBody += "\n\n开始执行上面这条意图：只做它、只产生事实、assets、finding、做完即停。"
 	system, boundary := deferredSystem(sysBody, def)

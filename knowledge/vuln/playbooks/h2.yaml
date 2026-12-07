@@ -53,6 +53,9 @@ entries:
         product: h2
         ranges: [">=1.4.197"]
     unknown_version_policy: probe
+    # 与 sql_alias_exec 达成同一结果（exec.cmd@host）、覆盖同一版本区间，
+    # 调度层同组只排优先级最高的一条，测败后轮换（DESIGN-v2 §2.6）。
+    probe_group: [jdbc_url_init_runscript, sql_alias_exec]
 
     detect:
       - "HTTP 响应头 Server: H2 或 X-h2"
@@ -123,6 +126,8 @@ entries:
         product: h2
         ranges: [">=1.4.197"]
     unknown_version_policy: probe
+    # 与 jdbc_url_init_runscript 同组（同为 exec.cmd@host 的达成路径）。
+    probe_group: [jdbc_url_init_runscript, sql_alias_exec]
 
     detect:
       - "存在 SQL 执行入口（应用自身的查询功能、报错注入点、H2 Console）"

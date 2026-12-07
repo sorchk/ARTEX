@@ -1,0 +1,660 @@
+// Package surface loads the ARTEX vuln knowledge pack and turns observed
+// facts into a capability set and a set of armed/parked exploit surfaces.
+//
+// The pack is pure data (knowledge/vuln/*.yaml + vulns/*.jsonl). Nothing in
+// this package talks to the database or to an LLM: it is a deterministic
+// function of (pack, facts, assets, ledger). That keeps the "knowledge pack
+// off" path a no-op — the caller simply never calls in here.
+//
+// Loading is cheap but not free, so callers should reuse a loaded pack. The
+// loader is safe for concurrent use once loaded (all regexes are compiled
+// eagerly).
+package surface
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Scope values. A capability never exists globally: it is always bound to a
+// scope and, for asset/host/network, to a scope reference.
+const (
+	ScopeAsset   = "asset"
+	ScopeHost    = "host"
+	ScopeNetwork = "network"
+	ScopeOrigin  = "origin"
+)
+
+// UnknownVersionPolicy decides what happens when the product version is not
+// known with confidence.
+const (
+	// PolicyProbe treats an unknown version as "possibly in range" so the
+	// surface stays testable; the verdict is flagged version_unknown.
+	PolicyProbe = "probe"
+	// PolicySkip parks the surface until the version is known.
+	PolicySkip = "skip"
+)
+
+// Capability is one entry of the capability vocabulary.
+type Capability struct {
+	ID         string   `yaml:"id"`
+	Name       string   `yaml:"name"`
+	Category   string   `yaml:"category"`
+	Scopes     []string `yaml:"scopes"`
+	Implies    []string `yaml:"implies"`
+	GrantedBy  string   `yaml:"granted_by"`
+	Grants     string   `yaml:"grants"`
+	Negative   bool     `yaml:"negative"`
+	Deprecated bool     `yaml:"deprecated"`
+}
+
+// Grant is a (capability, scope) pair. It appears in tech rules, entry
+// requirements and entry grants.
+type Grant struct {
+	Cap   string `yaml:"cap"`
+	Scope string `yaml:"scope"`
+	// Reason explains where the grant came from. It is not read from YAML —
+	// it is filled by the engine when it derives a grant.
+	Reason string `yaml:"-"`
+}
+
+// Tech is a product fingerprint rule.
+type Tech struct {
+	Product         string   `yaml:"product"`
+	NamePatterns    []string `yaml:"name_patterns"`
+	VersionPatterns []string `yaml:"version_patterns"`
+	Grants          []Grant  `yaml:"grants"`
+
+	nameRe    []*regexp.Regexp
+	versionRe []*regexp.Regexp
+}
+
+// Signal is one fact-text → capability rule.
+type Signal struct {
+	ID               string   `yaml:"id"`
+	Cap              string   `yaml:"cap"`
+	Scope            string   `yaml:"scope"`
+	Match            string   `yaml:"match"`
+	Exclude          string   `yaml:"exclude"`
+	Fields           []string `yaml:"fields"`
+	EvidenceRequired bool     `yaml:"evidence_required"`
+	Note             string   `yaml:"note"`
+
+	matchRe   *regexp.Regexp
+	excludeRe *regexp.Regexp
+}
+
+// Clause is one capability requirement with its scope.
+type Clause struct {
+	Cap   string `yaml:"cap"`
+	Scope string `yaml:"scope"`
+}
+
+// VersionCond is the version requirement of a surface.
+type VersionCond struct {
+	Product string   `yaml:"product"`
+	Ranges  []string `yaml:"ranges"`
+}
+
+// Requires is the precondition set of a surface.
+type Requires struct {
+	AllOf   []Clause     `yaml:"all_of"`
+	AnyOf   [][]Clause   `yaml:"any_of"`
+	NoneOf  []Clause     `yaml:"none_of"`
+	Version *VersionCond `yaml:"version"`
+}
+
+// ProbeStep is one step of a surface's probe plan.
+type ProbeStep struct {
+	ID     string `yaml:"id"`
+	Title  string `yaml:"title"`
+	Action string `yaml:"action"`
+	Expect string `yaml:"expect"`
+}
+
+// Entry is one exploit surface (a playbook entry).
+type Entry struct {
+	Entry                string      `yaml:"entry"`
+	Name                 string      `yaml:"name"`
+	Surface              string      `yaml:"surface"`
+	CVEs                 []string    `yaml:"cves"`
+	SeverityHint         string      `yaml:"severity_hint"`
+	Requires             Requires    `yaml:"requires"`
+	UnknownVersionPolicy string      `yaml:"unknown_version_policy"`
+	ProbeGroup           []string    `yaml:"probe_group"`
+	Detect               []string    `yaml:"detect"`
+	Probe                []ProbeStep `yaml:"probe"`
+	SuccessCriteria      []string    `yaml:"success_criteria"`
+	Grants               []Grant     `yaml:"grants"`
+	EvidenceTemplate     string      `yaml:"evidence_template"`
+	References           []string    `yaml:"references"`
+
+	// Product is filled from the playbook file header.
+	Product string `yaml:"-"`
+	// SourceFile is the playbook file the entry came from.
+	SourceFile string `yaml:"-"`
+}
+
+// Playbook is one playbook file.
+type Playbook struct {
+	Product        string   `yaml:"product"`
+	ProductAliases []string `yaml:"product_aliases"`
+	Entries        []Entry  `yaml:"entries"`
+}
+
+// Vuln is one CVE snapshot record.
+type Vuln struct {
+	CVE              string   `json:"cve"`
+	Product          string   `json:"product"`
+	Aliases          []string `json:"aliases"`
+	AffectedVersions []string `json:"affected_versions"`
+	Severity         string   `json:"severity"`
+	Surface          string   `json:"surface"`
+	Summary          string   `json:"summary"`
+	Refs             []string `json:"refs"`
+	PlaybookEntry    string   `json:"playbook_entry"`
+}
+
+// VulnFile is the on-disk shape of one jsonl line. The playbook entry may be
+// a single id or a list of ids: one CVE can be exploited through more than
+// one surface (for example "unauthorized import" and "import that escalates
+// privileges" are two different probes of the same CVE).
+type VulnFile struct {
+	CVE              string    `json:"cve"`
+	Product          string    `json:"product"`
+	Aliases          []string  `json:"aliases"`
+	AffectedVersions []string  `json:"affected_versions"`
+	Severity         string    `json:"severity"`
+	Surface          string    `json:"surface"`
+	Summary          string    `json:"summary"`
+	Refs             []string  `json:"refs"`
+	PlaybookEntry    entryList `json:"playbook_entry"`
+}
+
+// entryList accepts either a string or a list of strings.
+type entryList []string
+
+// UnmarshalJSON accepts "x" or ["x","y"].
+func (e *entryList) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*e = nil
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var list []string
+		if err := json.Unmarshal(data, &list); err != nil {
+			return err
+		}
+		*e = list
+		return nil
+	}
+	var one string
+	if err := json.Unmarshal(data, &one); err != nil {
+		return err
+	}
+	*e = []string{one}
+	return nil
+}
+
+// Entries returns the playbook entries a CVE is reachable through.
+func (v VulnFile) Entries() []string {
+	return v.PlaybookEntry
+}
+
+// Pack is a loaded knowledge pack.
+type Pack struct {
+	Dir          string
+	Capabilities map[string]Capability
+	Techs        []Tech
+	Signals      []Signal
+	Entries      []Entry
+	Vulns        []Vuln
+
+	// capabilityOrder keeps a stable iteration order for capability ids.
+	capabilityOrder []string
+}
+
+// Capability returns the capability with the given id.
+func (p *Pack) Capability(id string) (Capability, bool) {
+	c, ok := p.Capabilities[id]
+	return c, ok
+}
+
+// EntryByID finds a surface by its entry id.
+func (p *Pack) EntryByID(id string) (Entry, bool) {
+	for _, e := range p.Entries {
+		if e.Entry == id {
+			return e, true
+		}
+	}
+	return Entry{}, false
+}
+
+// SurfaceID is the stable identifier of an entry inside the pack. It is the
+// product plus the entry id ("h2/jdbc_url_init_runscript") so two products
+// may reuse the same entry id without colliding in the capability ledger.
+func (p *Pack) SurfaceID(e Entry) string {
+	if e.Product == "" {
+		return e.Entry
+	}
+	return e.Product + "/" + e.Entry
+}
+
+// EntryBySurfaceID finds a surface by the identifier produced by SurfaceID.
+func (p *Pack) EntryBySurfaceID(surfaceID string) (Entry, bool) {
+	for _, e := range p.Entries {
+		if p.SurfaceID(e) == surfaceID {
+			return e, true
+		}
+	}
+	return Entry{}, false
+}
+
+// FindEntryByName finds a surface by its human-readable name. The match is
+// exact: two entries of different products may share a name, and the
+// caller that needs a disambiguation should look the surface up by id
+// (EntryByID) or by surface id (EntryBySurfaceID) instead.
+//
+// The first match in pack order wins, so the result is deterministic.
+func (p *Pack) FindEntryByName(name string) (Entry, bool) {
+	for _, e := range p.Entries {
+		if e.Name == name {
+			return e, true
+		}
+	}
+	return Entry{}, false
+}
+
+// EntriesForProduct returns every entry of one product, in pack order.
+//
+// It is how the caller narrows the pack down before picking entries: a
+// fingerprint of "h2" turns into the three h2 surfaces, and the caller does
+// not have to know which product a surface id belongs to.
+func (p *Pack) EntriesForProduct(product string) []Entry {
+	var out []Entry
+	for _, e := range p.Entries {
+		if e.Product == product {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// GrantsFor resolves the capabilities an entry grants, scoped to one asset.
+//
+// A grant is declared as (cap, scope) without a scope reference; the
+// reference comes from the scope the entry was evaluated against: an asset
+// scope resolves to the asset id, a host scope to the host id, an origin
+// scope to 0. A host grant on an asset with no resolvable host is dropped —
+// the capability cannot be granted against nothing.
+func (p *Pack) GrantsFor(e Entry, scope AssetScope) []CapabilityKey {
+	out := make([]CapabilityKey, 0, len(e.Grants))
+	for _, g := range e.Grants {
+		switch g.Scope {
+		case ScopeAsset:
+			out = append(out, CapabilityKey{Cap: g.Cap, Scope: ScopeAsset, ScopeRef: scope.AssetID})
+		case ScopeNetwork:
+			out = append(out, CapabilityKey{Cap: g.Cap, Scope: ScopeNetwork, ScopeRef: scope.AssetID})
+		case ScopeHost:
+			if scope.HostID == 0 {
+				continue
+			}
+			out = append(out, CapabilityKey{Cap: g.Cap, Scope: ScopeHost, ScopeRef: scope.HostID})
+		case ScopeOrigin:
+			out = append(out, CapabilityKey{Cap: g.Cap, Scope: ScopeOrigin, ScopeRef: 0})
+		default:
+			continue
+		}
+	}
+	return out
+}
+
+// VersionRange is a parsed version interval. An empty range means
+// "unconstrained".
+//
+// The bounds are kept verbatim and their inclusivity is tracked separately.
+// Decrementing an exclusive bound ("<2.0.206" → hi = 2.0.205) looks
+// equivalent but is not: it silently changes which versions the interval
+// admits at the boundary, which is exactly where a version-based
+// vulnerability decision is made.
+type VersionRange struct {
+	Lo    [3]int
+	Hi    [3]int
+	HasLo bool
+	HasHi bool
+	// loInclusive/hiInclusive distinguish ">=2.0.0" from ">2.0.0" and
+	// "<=2.0.0" from "<2.0.0".
+	loInclusive bool
+	hiInclusive bool
+}
+
+// Contains reports whether version v falls inside the range.
+func (r VersionRange) Contains(v [3]int) bool {
+	if r.HasLo {
+		cmp := compareVersion(v, r.Lo)
+		if cmp < 0 || (cmp == 0 && !r.loInclusive) {
+			return false
+		}
+	}
+	if r.HasHi {
+		cmp := compareVersion(v, r.Hi)
+		if cmp > 0 || (cmp == 0 && !r.hiInclusive) {
+			return false
+		}
+	}
+	return true
+}
+
+// hiInclusive distinguishes "<2.0.0" (exclusive) from "<=2.0.0" (inclusive).
+
+var versionRangeRe = regexp.MustCompile(`^\s*(>=|<=|>|<|=)?\s*([0-9][0-9A-Za-z.\-+]*)\s*$`)
+
+// ParseVersionRange parses a single version interval such as ">=1.4.197" or
+// "<2.0.206". A bare version means an exact match.
+func ParseVersionRange(spec string) (VersionRange, bool) {
+	m := versionRangeRe.FindStringSubmatch(spec)
+	if m == nil {
+		return VersionRange{}, false
+	}
+	op, ver := m[1], m[2]
+	tup, ok := parseVersionTuple(ver)
+	if !ok {
+		return VersionRange{}, false
+	}
+	r := VersionRange{Lo: tup, Hi: tup}
+	switch op {
+	case ">=":
+		r.HasLo = true
+		r.loInclusive = true
+	case ">":
+		r.HasLo = true
+		r.loInclusive = false
+	case "<=":
+		r.HasHi = true
+		r.hiInclusive = true
+	case "<":
+		r.HasHi = true
+		r.hiInclusive = false
+	default: // "=" or empty
+		r.HasLo, r.HasHi = true, true
+		r.loInclusive, r.hiInclusive = true, true
+	}
+	return r, true
+}
+
+// ParseVersionRanges parses a list of intervals and returns them plus a flag
+// telling whether every interval parsed.
+func ParseVersionRanges(specs []string) ([]VersionRange, bool) {
+	out := make([]VersionRange, 0, len(specs))
+	all := true
+	for _, s := range specs {
+		r, ok := ParseVersionRange(s)
+		if !ok {
+			all = false
+			continue
+		}
+		out = append(out, r)
+	}
+	return out, all
+}
+
+// InRanges reports whether version v falls inside any of the intervals.
+func InRanges(v [3]int, ranges []VersionRange) bool {
+	if len(ranges) == 0 {
+		return true
+	}
+	for _, r := range ranges {
+		if r.Contains(v) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseVersionTuple(s string) ([3]int, bool) {
+	var out [3]int
+	parts := strings.SplitN(s, ".", 3)
+	if len(parts) == 0 {
+		return out, false
+	}
+	for i, p := range parts {
+		n := 0
+		digits := 0
+		for _, ch := range p {
+			if ch < '0' || ch > '9' {
+				break
+			}
+			n = n*10 + int(ch-'0')
+			digits++
+		}
+		if digits == 0 {
+			return out, false
+		}
+		out[i] = n
+	}
+	return out, true
+}
+
+func compareVersion(a, b [3]int) int {
+	for i := 0; i < 3; i++ {
+		if a[i] != b[i] {
+			if a[i] < b[i] {
+				return -1
+			}
+			return 1
+		}
+	}
+	return 0
+}
+
+// Load reads a knowledge pack from dir. It returns an error when the
+// directory does not exist or the core files are malformed; a caller that
+// gets an error must behave exactly as if no pack were installed.
+func Load(dir string) (*Pack, error) {
+	if dir == "" {
+		return nil, fmt.Errorf("surface: 空的知识包目录")
+	}
+	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+		return nil, fmt.Errorf("surface: 知识包目录不存在: %s", dir)
+	}
+	p := &Pack{Dir: dir, Capabilities: map[string]Capability{}}
+
+	if err := p.loadCapabilities(filepath.Join(dir, "capabilities.yaml")); err != nil {
+		return nil, err
+	}
+	if err := p.loadSignals(filepath.Join(dir, "signals.yaml")); err != nil {
+		return nil, err
+	}
+	if err := p.loadPlaybooks(filepath.Join(dir, "playbooks")); err != nil {
+		return nil, err
+	}
+	if err := p.loadVulns(filepath.Join(dir, "vulns")); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+type capabilityFile struct {
+	Version      int          `yaml:"version"`
+	Capabilities []Capability `yaml:"capabilities"`
+}
+
+func (p *Pack) loadCapabilities(path string) error {
+	var f capabilityFile
+	if err := readYAML(path, &f); err != nil {
+		return err
+	}
+	for _, c := range f.Capabilities {
+		if c.ID == "" {
+			continue
+		}
+		if _, dup := p.Capabilities[c.ID]; dup {
+			return fmt.Errorf("surface: 能力 id 重复: %s", c.ID)
+		}
+		p.Capabilities[c.ID] = c
+		p.capabilityOrder = append(p.capabilityOrder, c.ID)
+	}
+	if len(p.Capabilities) == 0 {
+		return fmt.Errorf("surface: 能力词表为空: %s", path)
+	}
+	return nil
+}
+
+type signalFile struct {
+	Version int      `yaml:"version"`
+	Techs   []Tech   `yaml:"techs"`
+	Caps    []Signal `yaml:"caps"`
+}
+
+func (p *Pack) loadSignals(path string) error {
+	var f signalFile
+	if err := readYAML(path, &f); err != nil {
+		return err
+	}
+	for i := range f.Techs {
+		t := &f.Techs[i]
+		var err error
+		if t.nameRe, err = compileAll(t.NamePatterns, t.Product+".name_patterns"); err != nil {
+			return err
+		}
+		if t.versionRe, err = compileAll(t.VersionPatterns, t.Product+".version_patterns"); err != nil {
+			return err
+		}
+		p.Techs = append(p.Techs, *t)
+	}
+	for i := range f.Caps {
+		s := &f.Caps[i]
+		if s.Match == "" {
+			return fmt.Errorf("surface: 信号规则 %s 缺少 match", s.ID)
+		}
+		re, err := regexp.Compile(s.Match)
+		if err != nil {
+			return fmt.Errorf("surface: 信号规则 %s 的 match 无法编译: %w", s.ID, err)
+		}
+		s.matchRe = re
+		if strings.TrimSpace(s.Exclude) != "" {
+			re, err := regexp.Compile(s.Exclude)
+			if err != nil {
+				return fmt.Errorf("surface: 信号规则 %s 的 exclude 无法编译: %w", s.ID, err)
+			}
+			s.excludeRe = re
+		}
+		p.Signals = append(p.Signals, *s)
+	}
+	return nil
+}
+
+func (p *Pack) loadPlaybooks(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil // no playbooks: pack still usable, just no surfaces
+		}
+		return err
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".yaml") && !strings.HasSuffix(e.Name(), ".yml") {
+			continue
+		}
+		names = append(names, e.Name())
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		path := filepath.Join(dir, name)
+		var pb Playbook
+		if err := readYAML(path, &pb); err != nil {
+			return err
+		}
+		for i := range pb.Entries {
+			e := pb.Entries[i]
+			if e.Entry == "" {
+				return fmt.Errorf("surface: %s 里有 entry 缺少 entry id", path)
+			}
+			if e.Product == "" {
+				e.Product = pb.Product
+			}
+			e.SourceFile = name
+			p.Entries = append(p.Entries, e)
+		}
+	}
+	return nil
+}
+
+func (p *Pack) loadVulns(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+			continue
+		}
+		names = append(names, e.Name())
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		path := filepath.Join(dir, name)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		for i, line := range strings.Split(string(raw), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			var v VulnFile
+			if err := json.Unmarshal([]byte(line), &v); err != nil {
+				return fmt.Errorf("surface: %s:%d 不是合法 JSON: %w", path, i+1, err)
+			}
+			p.Vulns = append(p.Vulns, Vuln{
+				CVE:              v.CVE,
+				Product:          v.Product,
+				Aliases:          v.Aliases,
+				AffectedVersions: v.AffectedVersions,
+				Severity:         v.Severity,
+				Surface:          v.Surface,
+				Summary:          v.Summary,
+				Refs:             v.Refs,
+				PlaybookEntry:    strings.Join(v.Entries(), ","),
+			})
+		}
+	}
+	return nil
+}
+
+func readYAML(path string, out any) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("surface: 读取 %s 失败: %w", path, err)
+	}
+	if err := yaml.Unmarshal(raw, out); err != nil {
+		return fmt.Errorf("surface: 解析 %s 失败: %w", path, err)
+	}
+	return nil
+}
+
+func compileAll(pats []string, where string) ([]*regexp.Regexp, error) {
+	out := make([]*regexp.Regexp, 0, len(pats))
+	for _, pat := range pats {
+		re, err := regexp.Compile(pat)
+		if err != nil {
+			return nil, fmt.Errorf("surface: %s 的正则无法编译 %q: %w", where, pat, err)
+		}
+		out = append(out, re)
+	}
+	return out, nil
+}

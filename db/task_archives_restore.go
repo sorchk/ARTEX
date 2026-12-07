@@ -122,7 +122,7 @@ AND NOT EXISTS (
 	if _, err := tx.Exec(`UPDATE tasks SET
  name='',remark='',category_id=NULL,description='',goal='',paused=true,queued=false,queued_at=NULL,queue_mode='',
  llm_profile_id=NULL,active_llm_profile_id=NULL,llm_chain_revision=llm_chain_revision+1,
- company_id=NULL,parent_ref=NULL,timeout_seconds=0,coverage_enabled=true,share_global_assets=false,worker_count=0,pinned_at=NULL,
+ company_id=NULL,parent_ref=NULL,timeout_seconds=0,coverage_enabled=true,vuln_knowledge_enabled=false,share_global_assets=false,worker_count=0,pinned_at=NULL,
  no_result_seconds=0,no_result_min_findings=1,no_result_min_severity='',no_result_base_seconds=0,no_result_checked_at=NULL,stop_reason='',
  first_run_at=NULL,deadline_at=NULL,archived_at=now(),deleted_at=now()
 WHERE id=$1`, taskID); err != nil {
@@ -274,6 +274,17 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
 	}
+	// The capability ledger and version evidence reference findings / exploration
+	// nodes, so they must be restored after those rows exist.
+	if err := restoreCapGrants(tx, taskID, remappedTables["cap_grants"], assetMap); err != nil {
+		return nil, fmt.Errorf("restore cap_grants: %w", err)
+	}
+	if err := insertArchiveRows(tx, "surface_version_evidence", remappedTables["surface_version_evidence"]); err != nil {
+		return nil, fmt.Errorf("restore surface_version_evidence: %w", err)
+	}
+	if err := restoreKnowledgeRoundMetrics(tx, taskID, remappedTables["knowledge_round_metrics"]); err != nil {
+		return nil, fmt.Errorf("restore knowledge_round_metrics: %w", err)
+	}
 	if err := restoreFindingTrafficTx(tx, snapshot); err != nil {
 		return nil, fmt.Errorf("restore finding traffic: %w", err)
 	}
@@ -328,7 +339,7 @@ func restoreTaskStub(tx *sql.Tx, row map[string]any, taskID, remaining int64) er
  no_result_min_severity=COALESCE(archived.no_result_min_severity,''),
  no_result_base_seconds=COALESCE(archived.no_result_base_seconds,0),
  no_result_checked_at=archived.no_result_checked_at,stop_reason=COALESCE(archived.stop_reason,''),
- coverage_enabled=archived.coverage_enabled,share_global_assets=COALESCE(archived.share_global_assets,false),worker_count=COALESCE(archived.worker_count,0),pinned_at=archived.pinned_at,first_run_at=archived.first_run_at,
+ coverage_enabled=archived.coverage_enabled,vuln_knowledge_enabled=COALESCE(archived.vuln_knowledge_enabled,false),share_global_assets=COALESCE(archived.share_global_assets,false),worker_count=COALESCE(archived.worker_count,0),pinned_at=archived.pinned_at,first_run_at=archived.first_run_at,
  deadline_at=CASE WHEN archived.paused AND $3>0 THEN now()+make_interval(secs=>$3::double precision)
                   ELSE archived.deadline_at END,
  deleted_at=NULL,archived_at=NULL,completed_at=archived.completed_at,
@@ -396,6 +407,8 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 		"task_intelligence": true, "task_constraints": true, "activity": true, "task_asset_links": true, "findings": true,
 		"llm_records": true, "llm_usage": true, "skill_usage": true, "tool_usage": true,
 		"side_question_sessions": true, "side_question_requests": true,
+		"surface_version_evidence": true,
+		"knowledge_round_metrics":  true,
 	}
 	if !allowed[table] {
 		return fmt.Errorf("archive restore table %q is not allowed", table)
@@ -435,6 +448,145 @@ func insertArchiveJSONSequenceRows(tx *sql.Tx, table string, reader io.Reader) (
 		count++
 	}
 	return count, nil
+}
+
+// restoreCapGrants restores the capability ledger rows of an archived task.
+// scope_ref points at assets.id, so asset-scoped rows must follow the asset id
+// remapping produced by restoreArchiveAssets.
+func restoreCapGrants(tx *sql.Tx, taskID int64, raw json.RawMessage, assetMap map[int64]int64) error {
+	rows, err := decodeArchiveRows(raw)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		cap, _ := row["cap"].(string)
+		scope, _ := row["scope"].(string)
+		surfaceID, _ := row["surface_id"].(string)
+		scopeRef, _ := jsonInt64(row["scope_ref"])
+		if scope == "asset" || scope == "host" {
+			if replacement, exists := assetMap[scopeRef]; exists {
+				scopeRef = replacement
+			}
+		}
+		findingID, _ := jsonInt64(row["source_finding_id"])
+		factID, _ := jsonInt64(row["source_fact_id"])
+		state, _ := row["state"].(string)
+		if state != "revoked" {
+			state = "active"
+		}
+		note, _ := row["note"].(string)
+		grantedAt, _ := row["granted_at"].(string)
+		revokedAt, _ := row["revoked_at"].(string)
+		var revokedValue any
+		if state == "revoked" {
+			revokedValue = nilIfEmptyString(revokedAt)
+		}
+		if _, err := tx.Exec(`INSERT INTO cap_grants(task_id, cap, scope, scope_ref, surface_id, source_finding_id, source_fact_id, state, granted_at, revoked_at, note)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,COALESCE($9::timestamptz,now()),$10,$11)
+ON CONFLICT (task_id, cap, scope, scope_ref, surface_id) DO UPDATE
+SET state=EXCLUDED.state, source_finding_id=EXCLUDED.source_finding_id, source_fact_id=EXCLUDED.source_fact_id, note=EXCLUDED.note`,
+			taskID, cap, scope, scopeRef, surfaceID, nullIfZero(findingID), nullIfZero(factID), state, nilIfEmptyString(grantedAt), revokedValue, note); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// restoreKnowledgeRoundMetrics restores the per-round metric rows of an
+// archived task.
+//
+// 度量行不引用资产，所以不需要 assetMap 重映射；但必须把 task_id 换成恢复后的
+// 任务 id（归档里的行带着旧任务 id，直接插入会把度量挂到别的任务上）。轮次
+// round 保留归档里的原值，这样恢复后「第 N 轮」的语义不变。
+//
+// 兼容点：归档用 json_populate_recordset 插入，它对归档里缺失的列显式写 NULL、
+// 绕过 SQL DEFAULT，所以将来给 knowledge_round_metrics 加 NOT NULL 列时，
+// 老归档恢复会撞 NOT NULL 约束。届时在这里像 normalizeArchivedFindingVersions
+// 那样给缺失列补默认值即可（见 knowledgeRoundMetricsDefaults）。
+func restoreKnowledgeRoundMetrics(tx *sql.Tx, taskID int64, raw json.RawMessage) error {
+	rows, err := decodeArchiveRows(raw)
+	if err != nil {
+		return err
+	}
+	// 度量行在热存储里留着（和 cap_grants 一样不在压缩阶段删），恢复时先清掉
+	// 本任务的旧行再灌归档里的行：这样重试恢复不会翻倍，行数始终等于归档行数。
+	if _, err := tx.Exec(`DELETE FROM knowledge_round_metrics WHERE task_id=$1`, taskID); err != nil {
+		return err
+	}
+	for _, row := range rows {
+		for key, value := range knowledgeRoundMetricsDefaults() {
+			if row[key] == nil {
+				row[key] = value
+			}
+		}
+		round, _ := jsonInt64(row["round"])
+		granted, _ := jsonInt64(row["granted_count"])
+		armed, _ := jsonInt64(row["armed_count"])
+		parked, _ := jsonInt64(row["parked_count"])
+		na, _ := jsonInt64(row["na_count"])
+		versionUnknown, _ := jsonInt64(row["version_unknown_count"])
+		missed, _ := jsonInt64(row["missed_signal_count"])
+		orphan, _ := jsonInt64(row["orphan_grant_count"])
+		revoked, _ := jsonInt64(row["revoked_grant_count"])
+		ratio, _ := jsonFloat64(row["version_unknown_ratio"])
+		detail := "{}"
+		if raw, ok := row["detail"]; ok {
+			switch value := raw.(type) {
+			case string:
+				if strings.TrimSpace(value) != "" {
+					detail = value
+				}
+			case map[string]any:
+				if encoded, err := json.Marshal(value); err == nil {
+					detail = string(encoded)
+				}
+			}
+		}
+		if _, err := tx.Exec(`INSERT INTO knowledge_round_metrics(
+    task_id, round, granted_count, armed_count, parked_count, na_count,
+    version_unknown_count, version_unknown_ratio,
+    missed_signal_count, orphan_grant_count, revoked_grant_count, detail, created_at)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,COALESCE($13::timestamptz,now()))`,
+			taskID, round, granted, armed, parked, na,
+			versionUnknown, ratio, missed, orphan, revoked, detail,
+			nilIfEmptyString(stringOf(row["created_at"]))); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// knowledgeRoundMetricsDefaults mirrors the SQL DEFAULTs of
+// knowledge_round_metrics. It is the compatibility hook for columns added
+// later: archives exported before a column existed carry no value for it, and
+// json_populate_recordset would write NULL instead of applying the default.
+func knowledgeRoundMetricsDefaults() map[string]any {
+	return map[string]any{
+		"round":                 0,
+		"granted_count":         0,
+		"armed_count":           0,
+		"parked_count":          0,
+		"na_count":              0,
+		"version_unknown_count": 0,
+		"version_unknown_ratio": 0.0,
+		"missed_signal_count":   0,
+		"orphan_grant_count":    0,
+		"revoked_grant_count":   0,
+		"detail":                "{}",
+	}
+}
+
+// stringOf renders a decoded archive value as a string. Timestamps arrive as
+// json.Number or string depending on the encoder; anything else is empty.
+func stringOf(value any) string {
+	switch value := value.(type) {
+	case string:
+		return value
+	case json.Number:
+		return value.String()
+	default:
+		return ""
+	}
 }
 
 func restoreArchiveAssets(tx *sql.Tx, taskID int64, raw json.RawMessage) (map[int64]int64, []string, error) {

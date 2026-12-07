@@ -722,6 +722,52 @@ func scanNodes(rows *sql.Rows) ([]*Node, error) {
 	return out, rows.Err()
 }
 
+// ListByKindAndStates lists nodes of a kind whose state is in the given set
+// (newest first). Unlike ListByKind it does not cap at a fixed "newest N"
+// window: the caller usually wants *every* node still in flight, and a
+// truncated window silently drops older ones — which for the vulnerability
+// knowledge pack means an older open surface intent gets rebuilt as a
+// duplicate. An empty states list means "any state".
+func (s *ExplorationStore) ListByKindAndStates(kind string, states []string, limit int) ([]*Node, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if len(states) == 0 {
+		// limit <= 0 means "no limit": every node of that kind.
+		if limit <= 0 {
+			rows, err = s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
+WHERE exploration_id=$1 AND kind=$2 ORDER BY id DESC`, s.expID, kind)
+		} else {
+			rows, err = s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
+WHERE exploration_id=$1 AND kind=$2 ORDER BY id DESC LIMIT $3`, s.expID, kind, limit)
+		}
+	} else {
+		// Expand the state list into placeholders: the pgx stdlib driver does not
+		// reliably encode a Go []string as a Postgres text[] parameter here.
+		placeholders := make([]string, len(states))
+		args := make([]any, 0, len(states)+3)
+		args = append(args, s.expID, kind)
+		for i, st := range states {
+			args = append(args, st)
+			placeholders[i] = "$" + strconv.Itoa(len(args))
+		}
+		where := `WHERE exploration_id=$1 AND kind=$2 AND state IN (` + strings.Join(placeholders, ",") + `)`
+		if limit > 0 {
+			args = append(args, limit)
+			where += ` ORDER BY id DESC LIMIT $` + strconv.Itoa(len(args))
+		} else {
+			where += ` ORDER BY id DESC`
+		}
+		rows, err = s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes`+where, args...)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanNodes(rows)
+}
+
 // ListByKind lists nodes of a kind (newest first).
 func (s *ExplorationStore) ListByKind(kind string, limit int) ([]*Node, error) {
 	if limit <= 0 {

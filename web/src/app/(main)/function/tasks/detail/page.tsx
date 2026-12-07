@@ -46,6 +46,7 @@ import {
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
+import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { taskError } from "@/i18n/task-runtime";
@@ -305,6 +306,43 @@ function TaskWorkerControl({ task, onUpdated }: { task: Task; onUpdated: (task: 
         </PopoverContent>
       </Popover>
       {draining && <span className="text-amber-600">{ui("taskWorkers.draining")}</span>}
+    </div>
+  );
+}
+
+// TaskVulnKnowledgeToggle toggles the vuln knowledge pack for this task.
+// Saving is immediate: the switch only flips a per-task flag, so the next
+// planner cycle picks it up without restarting the task.
+function TaskVulnKnowledgeToggle({ task, onUpdated }: { task: Task; onUpdated: (task: Task) => void }) {
+  const { ui } = useUITranslation();
+  const [saving, setSaving] = React.useState(false);
+  const enabled = task.vuln_knowledge_enabled === true;
+
+  const toggle = async (next: boolean) => {
+    setSaving(true);
+    try {
+      const updated = await api.updateTask(task.id, { vuln_knowledge_enabled: next });
+      onUpdated(updated);
+      toast.success(ui(next ? "taskVulnKnowledge.enabled" : "taskVulnKnowledge.disabled"));
+    } catch (error) {
+      toast.error(ui("taskVulnKnowledge.saveFailed", { message: (error as Error).message }));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-muted-foreground text-xs">
+      <Switch
+        id="task-vuln-knowledge"
+        checked={enabled}
+        disabled={saving}
+        onCheckedChange={(next) => void toggle(!!next)}
+      />
+      <Label htmlFor="task-vuln-knowledge" className="text-muted-foreground text-xs">
+        {ui("taskVulnKnowledge.label")}
+      </Label>
+      <span className="text-muted-foreground">{ui(enabled ? "taskVulnKnowledge.on" : "taskVulnKnowledge.off")}</span>
     </div>
   );
 }
@@ -595,6 +633,14 @@ function TaskDetailInner() {
         <p className="truncate text-xs text-muted-foreground">{task.goal}</p>
         <TaskWorkerControl
           key={task.id}
+          task={task}
+          onUpdated={(updated) => {
+            setTask(updated);
+            load();
+          }}
+        />
+        <TaskVulnKnowledgeToggle
+          key={`vuln-knowledge-${task.id}`}
           task={task}
           onUpdated={(updated) => {
             setTask(updated);
