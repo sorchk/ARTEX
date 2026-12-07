@@ -752,7 +752,11 @@ WHERE exploration_id=$1 AND kind=$2 ORDER BY id DESC LIMIT $3`, s.expID, kind, l
 			args = append(args, st)
 			placeholders[i] = "$" + strconv.Itoa(len(args))
 		}
-		where := `WHERE exploration_id=$1 AND kind=$2 AND state IN (` + strings.Join(placeholders, ",") + `)`
+		// NOTE: the leading space matters — the query is built by string
+		// concatenation, and "exploration_nodes"+"WHERE" would parse as a
+		// single identifier ("exploration_nodesWHERE") and fail with a
+		// syntax error.
+		where := ` WHERE exploration_id=$1 AND kind=$2 AND state IN (` + strings.Join(placeholders, ",") + `)`
 		if limit > 0 {
 			args = append(args, limit)
 			where += ` ORDER BY id DESC LIMIT $` + strconv.Itoa(len(args))
