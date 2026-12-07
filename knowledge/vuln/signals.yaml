@@ -1,0 +1,391 @@
+# =====================================================================
+# signals.yaml — 从「事实文本」判定「拿到了什么能力」「是什么产品」
+# =====================================================================
+# 与 capabilities.yaml 的分工：
+#
+#   capabilities.yaml  →  词汇表：定义「有哪些能力」，playbook 引用它的 id
+#   signals.yaml       →  判定规则：定义「怎么从事实文本看出拿到了能力」
+#
+# 为什么不把 signals 合进 capabilities.yaml：
+# 能力词表是「名词」，判定规则是「谓词」。分开之后，
+# 换一批正则（适配不同任务措辞）不需要碰词表；
+# 词表也可以被不同来源复用（例如将来 worker 显式标注 caps，
+# 与这里的正则判定并存、显式优先）。
+#
+# ---------------------------------------------------------------------
+# 判定原则（引擎必须严格遵守，写规则的人也必须遵守）
+# ---------------------------------------------------------------------
+#
+# 1. 只认 observed 事实。confidence=inferred 的事实既不授予能力，
+#    也不产生反向否定。理由：inferred 是模型的推测，用它去激活漏洞
+#    会把幻觉变成攻击流量（与 agent/promptcatalog.go:69 的纪律一致）。
+#
+# 2. 命中判定：正则匹配到事实的某个字段（fields，默认 summary+detail+evidence）。
+#    一条事实命中多条规则 → 授予多条能力（并集，不冲突）。
+#
+# 3. exclude 命中则不授予。exclude 用来挡否定式结论：
+#    「SQL 注入点不存在」绝不能算作拿到了 db.query_read。
+#    写 exclude 时只写明确的否定词，不要写「失败」这类宽泛词，
+#    否则「SQL 执行成功但后续某步失败」会被误排除。
+#
+# 4. scope_ref 由事实的资产锚点决定，规则里不写死：
+#      scope=asset   → 该事实锚定的每个资产 id
+#      scope=host    → 这些资产所属的主机（资产→主机映射缺失则不授予）
+#      scope=network → 该事实锚定的资产（网络域视角）
+#      scope=origin  → 我方（origin 不绑定资产）
+#    同一条事实锚定多个资产时，scope=asset 会对每个锚定资产各授予一次。
+#
+# 5. 宁可漏判，不可误判。漏判 → 候选保持 parked，等下一条事实；
+#    误判 → 直接产生攻击流量。规则的门槛应当偏高。
+#
+# 6. 正则方言：Go RE2（无反向引用、无环视）。写之前用
+#    `python3 knowledge/vuln/validate.py` 预检语法与引用完整性。
+# =====================================================================
+
+version: 1
+
+# ---------------------------------------------------------------------
+# 一、产品指纹规则（techs）
+#     作用：从事实文本认出「这是哪个产品、什么版本」。
+#     认出来之后：
+#       - product → 去 vulns/*.jsonl 离线匹配已知漏洞（召回层，无网络）
+#       - version → 授予 info.version@asset，并用于 affected_versions 判定
+#     规则：
+#       name_patterns    任一条命中即认为该产品存在
+#       version_patterns 任一条命中即尝试提取版本（捕获组 1 为版本号）
+#       version_from     可选：name 命中但版本没命中时的兜底来源
+# ---------------------------------------------------------------------
+techs:
+
+  - product: h2
+    name_patterns:
+      - '(?i)\bh2\b'
+      - '(?i)org\.h2\.'
+      - '(?i)/h2-console'
+      - '(?i)\bh2database\b'
+    version_patterns:
+      - '(?i)\bh2\s*v?(\d+\.\d+(?:\.\d+)?)\b'
+      - '(?i)H2VERSION\(\)\s*[^0-9]{0,12}(\d+\.\d+(?:\.\d+)?)'
+      - '(?i)\bh2-(\d+\.\d+(?:\.\d+)?)\.jar\b'
+    grants:
+      - {cap: info.banner, scope: asset}
+      - {cap: info.version, scope: asset}
+
+  - product: log4j2
+    name_patterns:
+      - '(?i)\blog4j2?\b'
+      - '(?i)org\.apache\.logging\.log4j'
+      - '(?i)log4j-core'
+    version_patterns:
+      - '(?i)\blog4j2?(?:-?core)?[-_ ]?v?(\d+\.\d+(?:\.\d+)?)\b'
+      - '(?i)log4j-core-(\d+\.\d+(?:\.\d+)?)\.jar\b'
+    grants:
+      - {cap: info.banner, scope: asset}
+      - {cap: info.version, scope: asset}
+
+  - product: struts2
+    name_patterns:
+      - '(?i)\bstruts2\b'
+      - '(?i)org\.apache\.struts'
+      - '(?i)struts2-core'
+    version_patterns:
+      - '(?i)struts2-core-(\d+\.\d+(?:\.\d+)?)\.jar\b'
+      - '(?i)\bstruts2?\s*v?(\d+\.\d+(?:\.\d+)?)\b'
+    grants:
+      - {cap: info.banner, scope: asset}
+      - {cap: info.version, scope: asset}
+
+  - product: tomcat
+    name_patterns:
+      - '(?i)\btomcat\b'
+      - '(?i)apache tomcat'
+    version_patterns:
+      - '(?i)tomcat[/ ]v?(\d+\.\d+(?:\.\d+)?)'
+      - '(?i)Apache-Coyote/(\d+\.\d+(?:\.\d+)?)'
+    grants:
+      - {cap: info.banner, scope: asset}
+      - {cap: info.version, scope: asset}
+
+  # BladeX 是 SpringBlade 的商业化重构版，二者路由与控制器结构一致，
+  # 指纹规则放在一起。
+  - product: bladex
+    name_patterns:
+      - '(?i)\bbladex\b'
+      - '(?i)\bspringblade\b'
+      - '(?i)\bblade\s?x\b'
+      - '(?i)/api/blade-[a-z]+/'
+      - '(?i)\bblade-(system|user|log|desk|auth)\b'
+      - '(?i)blade-auth:\s*bearer'
+      - '(?i)org\.springblade'
+    version_patterns:
+      - '(?i)\bbladex[\s_-]*v?(\d+\.\d+(?:\.\d+)?)\b'
+      - '(?i)\bspringblade[\s_-]*v?(\d+\.\d+(?:\.\d+)?)\b'
+      - '(?i)blade-(\d+\.\d+(?:\.\d+)?)\.jar\b'
+    grants:
+      - {cap: info.banner, scope: asset}
+      - {cap: info.version, scope: asset}
+
+# ---------------------------------------------------------------------
+# 二、能力判定规则（caps）
+#     作用：从事实文本判定「手上拿到了什么能力」。
+#     字段：
+#       id               规则 id，仅用于报错定位与审计
+#       cap             授予的能力 id（必须在 capabilities.yaml 里）
+#       scope           授予作用域（必须在该能力的 scopes 里）
+#       match           判定正则（至少命中一条 fields 才算命中）
+#       exclude         反向排除正则（命中则不授予）
+#       fields          在哪些字段里匹配，默认 [summary, detail, evidence]
+#       evidence_required  为 true 时该事实必须带非空 evidence 才授予
+#       note            给人看的说明，写清这条规则为什么这么写
+# ---------------------------------------------------------------------
+caps:
+
+  # ---------- 网络 ----------
+  - id: sig_net_tcp_open
+    cap: net.tcp_open
+    scope: asset
+    match: '(?i)(端口\s*[0-9]+\s*(开放|open|可连接|连通)|TCP\s*(连接|握手)\s*(成功|成功建立)|connect\s*to\s*[^ ]*\s*(success|ok))'
+    exclude: '(?i)(关闭|拒绝|filtered|timeout|超时|不可达|未开放)'
+    evidence_required: true
+    note: 端口探测结论。必须带 evidence（nmap/connect 的原始输出），否则可能是模型臆测。
+
+  - id: sig_net_http_service
+    cap: net.http_service
+    scope: asset
+    match: '(?i)(HTTP\s*[0-9]{3}\s*(响应|返回|状态码)|返回\s*HTTP\s*[0-9]{3}|响应码\s*[:：]\s*[0-9]{3})'
+    evidence_required: true
+    note: 目标有 HTTP 响应。是很多利用面的前提，但单独价值不大。
+
+  - id: sig_net_outbound_http
+    cap: net.outbound_http
+    scope: asset
+    match: '(?i)(我方\s*(监听器|服务|服务器)\s*收到.*(GET|POST|HTTP)|目标\s*(主动|反向)\s*(发起|回连|连接)\s*(了)?\s*(我方|外部))'
+    evidence_required: true
+    note: 出网能力。必须是我方观测到回连，不能是「理论上能出网」。
+
+  - id: sig_net_no_egress
+    cap: net.no_egress
+    scope: asset
+    match: '(?i)(出网\s*(被封|被阻断|不可达|受限)|无法访问外部|外连\s*(超时|失败))'
+    exclude: '(?i)(已排除我方故障|我方故障已排除)'
+    evidence_required: true
+    note: 否定型能力。命中它会让依赖出网的候选转 none_of 满足。
+
+  - id: sig_net_reverse_connect
+    cap: net.reverse_connect
+    scope: asset
+    match: '(?i)(反向\s*(连接|shell)\s*(成功|已建立)|反弹\s*shell\s*(成功|已获得)|目标\s*主动\s*连[接到回]?\s*我方)'
+    evidence_required: true
+
+  - id: sig_svc_jdbc_exposed
+    cap: svc.jdbc_exposed
+    scope: asset
+    match: '(?i)(JDBC\s*(端口|服务|端点)\s*(暴露|开放|可连接)|[0-9]{4,5}\s*端口.*JDBC)'
+    evidence_required: true
+
+  - id: sig_svc_admin_console
+    cap: svc.admin_console
+    scope: asset
+    match: '(?i)(控制台|console|管理后台)\s*(路径)?\s*(可访问|未授权|无需登录|无需鉴权)'
+    evidence_required: true
+
+  # ---------- 认证 ----------
+  - id: sig_auth_session_admin
+    cap: auth.session_admin
+    scope: asset
+    match: '(?i)(以?\s*管理员?\s*(身份|权限)\s*(登录|进入|访问成功|访问后台)|admin\s*(会话|cookie|token)\s*(可用|有效)|后台功能\s*可访问)'
+    evidence_required: true
+
+  - id: sig_auth_session_user
+    cap: auth.session_user
+    scope: asset
+    match: '(?i)(登录\s*(成功|通过)|登录后\s*(返回|拿到)\s*(有效)?\s*(token|jwt|会话)|(用|以)\s*\S+\s*(账号|用户)\s*(登录|认证)\s*(成功|通过))'
+    exclude: '(?i)(登录\s*(失败|被拒)|认证\s*失败|口令错误)'
+    evidence_required: true
+    note: >-
+      普通用户会话。管理员会话由 sig_auth_session_admin 判定，
+      而 auth.session_admin implies auth.session_user，两条规则并存不冲突。
+
+  - id: sig_auth_jwt_sign_key
+    cap: auth.jwt_sign_key
+    scope: asset
+    match: '(?i)(JWT\s*(签名)?密钥\s*(已)?(拿到|获取|获取到|泄露|暴露|读出)|sign-key\s*(已)?(拿到|获取|泄露)|用\s*该\s*密钥\s*签发\s*\S*\s*(Token|令牌)\s*(被)?(接受|有效))'
+    exclude: '(?i)(密钥\s*(未知|未获取|未拿到))'
+    evidence_required: true
+    note: >-
+      拿到签名密钥才能伪造 Blade-Auth（HS512 JWT）。密钥值本身属于敏感信息，
+      只在事实里描述来源，不要写进知识包。
+
+  - id: sig_auth_api_key
+    cap: auth.api_key
+    scope: asset
+    match: '(?i)(API\s*[Kk]ey\s*(有效|可用|已获取|拿到))'
+    evidence_required: true
+
+  - id: sig_auth_password_known
+    cap: auth.password_known
+    scope: asset
+    match: '(?i)(用\s*(该|此)?\s*口令\s*(登录|认证)\s*(成功|通过)|弱口令\s*(命中|成功))'
+    evidence_required: true
+
+  # ---------- 信息 ----------
+  - id: sig_info_version
+    cap: info.version
+    scope: asset
+    match: '(?i)(版本\s*[:：]?\s*[0-9]+\.[0-9]+(\.[0-9]+)?|version\s*[:：]?\s*[0-9]+\.[0-9]+(\.[0-9]+)?)'
+    exclude: '(?i)(版本\s*未知|无法确认版本|版本\s*不明)'
+    evidence_required: true
+    note: 版本号必须来自实际观测（banner/响应头/报错），不是猜的。
+
+  - id: sig_info_error_trace
+    cap: info.error_trace
+    scope: asset
+    match: '(?i)(异常堆栈|stack\s*trace|\bat\s+[\w.$]+\([\w.]+\.java:\d+\))'
+    evidence_required: true
+
+  - id: sig_info_source_code
+    cap: info.source_code
+    scope: asset
+    match: '(?i)(下载到\s*[\w./-]+\.(java|js|map|php)|拿到\s*源码|source\s*map)'
+    evidence_required: true
+
+  - id: sig_info_config_file
+    cap: info.config_file
+    scope: asset
+    # 注意：正则必须写成单行。YAML 的折叠标量会把换行折成一个空格，
+    # 那个空格会变成正则里的字面空格，导致匹配多要求一个空格（历史上的坑）。
+    match: '(?i)((读|取|获取|下载)(到)?\s*(配置文件?)?\s*[\w./-]*(application\.(yml|yaml|properties)|web\.xml|\.env)|配置(内容|文件)?\s*(里|中)?\s*(含|有|包含)\s*\S{0,6}\s*(连接串|密码|密钥|口令)|(数据源|datasource)\s*(列表|配置|记录|接口)\s*(返回|中|里)\s*\S{0,10}\s*(明文)?\s*(账号|口令|密码|username|password)|(读到|拿到|导出|查询到)\s*(blade_datasource|数据源)\s*(表|记录|配置)?\s*(中|里)?\s*(的)?\s*(账号|口令|密码))'
+    evidence_required: true
+    note: >-
+      「读到配置」的两种来源都算：磁盘上的配置文件，以及管理接口返回的明文凭据
+      （数据源管理类接口常把库账号口令原样吐回）。后者的判定依据是响应体里
+      出现了具体凭据值，而不是接口路径本身。
+
+  - id: sig_info_db_schema
+    cap: info.db_schema
+    scope: asset
+    match: '(?i)(information_schema|SHOW\s+TABLES|表\s*结构\s*(已)?获取|枚举出\s*[0-9]+\s*张表)'
+    evidence_required: true
+
+  # ---------- 输入面 ----------
+  - id: sig_input_jdbc_url
+    cap: input.jdbc_url
+    scope: asset
+    # 注意：正则必须写成单行。YAML 的折叠标量会把换行折成一个空格，
+    # 那个空格会变成正则里的字面空格，导致匹配多要求一个空格（历史上的坑）。
+    match: '(?i)(JDBC\s*(连接串|URL)\s*(可控|可注入|由\s*参数|拼接)|jdbc:\w+:[^ ]*\s*(可控|注入成功)|连接串\s*可\s*篡改|连接串\s*(由|可由)\s*\S{0,16}\s*(写入|提供|控制|设置)|(数据源|datasource)\s*(配置|管理|记录|列表)\s*(中|里)?\s*(的)?\s*(url|连接串)\s*(可控|可\s*写入|由\s*参数)|(服务端|目标)\s*(接受|采用|使用|按)\s*(我方|我们|攻击者)?\s*(提供|构造|提交|指定)?\s*(的)?\s*(JDBC\s*)?连接串|连接串\s*(已生效|生效|被接受|被采用)|INIT\s*=.{0,120}?(已)?(执行|生效|触发))'
+    exclude: '(?i)(连接串\s*(固定|写死|来自配置文件|未生效|被拒绝|未执行))'
+    evidence_required: true
+    note: >-
+      关键能力。必须观测到连接串的一部分来自可控输入，而不是「代码里看起来是拼的」。
+      覆盖两类典型事实：一是「连接串字段由请求体写入并被用于建连」，
+      二是「服务端确实用我方给的连接串建了连」（回连/INIT 被执行）——
+      后者是判定该能力成立的硬证据，只写「参数可控」不算。
+
+  - id: sig_input_log_message
+    cap: input.log_message
+    scope: asset
+    match: '(?i)(可控\s*内容\s*(写入|进入)\s*日志|日志\s*记录了\s*(我方|本次)\s*(注入|载荷)|User-?Agent\s*被\s*记录|写入\s*日志文件)'
+    evidence_required: true
+
+  - id: sig_input_query_param
+    cap: input.query_param
+    scope: asset
+    match: '(?i)(参数\s*[\w.-]+\s*(注入成功|可控|被\s*原样)|查询参数\s*可控|URL\s*参数\s*原样)'
+    exclude: '(?i)(参数\s*(已转义|被过滤|参数\s*化))'
+    evidence_required: true
+
+  # ---------- 数据库 ----------
+  - id: sig_db_query_read
+    cap: db.query_read
+    scope: asset
+    match: '(?i)(SELECT\s+1\s*(成功|返回|正常)|SQL\s*(执行|语句)\s*(成功|通过)|语句被数据库接受|查询返回\s*结果集|已获取\s*SQL\s*执行权限)'
+    exclude: '(?i)(SQL\s*注入\s*(不存在|不成立|不可用|未发现)|未发现\s*注入点|权限\s*不足)'
+    evidence_required: true
+    note: >-
+      「已获得 SQL 执行权限」这类结论的落地入口。exclude 必须能挡住
+      「SQL 注入点不存在」这种反向表述。
+
+  - id: sig_db_query_write
+    cap: db.query_write
+    scope: asset
+    match: '(?i)((INSERT|UPDATE|DELETE)\s*(执行|语句)\s*(成功|生效)|写入\s*成功并\s*(可)?(读回|验证))'
+    evidence_required: true
+
+  - id: sig_db_ddl
+    cap: db.ddl
+    scope: asset
+    match: '(?i)(CREATE\s+(TABLE|ALIAS|FUNCTION|TRIGGER)\s*(成功|已创建)|DDL\s*执行成功)'
+    evidence_required: true
+
+  - id: sig_db_create_function
+    cap: db.create_function
+    scope: asset
+    match: '(?i)CREATE\s+ALIAS\s+(SHELLEXEC\w*|[A-Z_]+)\s+(成功|已创建|创建成功)'
+    evidence_required: true
+
+  - id: sig_db_exec_cmd
+    cap: db.exec_cmd
+    scope: asset
+    match: '(?i)(经?\s*(数据库|SQL)\s*(通道|侧)\s*执行\s*(系统)?命令\s*(成功|并取回))'
+    evidence_required: true
+
+  - id: sig_db_file_read
+    cap: db.file_read
+    scope: asset
+    match: '(?i)(FILE_READ\s*读到|数据库\s*读取\s*/etc/|CSVREAD\s*读到)'
+    evidence_required: true
+
+  - id: sig_db_file_write
+    cap: db.file_write
+    scope: asset
+    match: '(?i)(FILE_WRITE\s*(写入|成功)|数据库\s*写\s*/tmp/[\w.]+\s*(成功|并读回))'
+    evidence_required: true
+
+  # ---------- 文件与主机 ----------
+  - id: sig_file_read
+    cap: file.read
+    scope: host
+    match: '(?i)(读到\s*(主机|服务器|本机)\s*(上)?\s*/[\w./-]+\s*(的)?\s*(内容|文件)|读取了\s*/etc/passwd)'
+    exclude: '(?i)(未能读取|读取失败|权限不足)'
+    evidence_required: true
+
+  - id: sig_file_write
+    cap: file.write
+    scope: host
+    match: '(?i)(写入\s*/[\w./-]+\s*(成功|并读回)|落地\s*文件\s*[\w./-]+\s*(成功|已写入))'
+    exclude: '(?i)(写入失败|权限不足)'
+    evidence_required: true
+
+  - id: sig_file_upload
+    cap: file.upload
+    scope: host
+    match: '(?i)(上传\s*(成功|完成)|文件\s*被\s*(服务端|目标)\s*(保存|接收|落盘))'
+    evidence_required: true
+
+  - id: sig_file_exec
+    cap: file.exec
+    scope: host
+    match: '(?i)(执行\s*(我方|上传的|写入的)\s*(脚本|文件)\s*(成功|并有回显))'
+    evidence_required: true
+
+  # ---------- 代码执行 ----------
+  - id: sig_exec_cmd
+    cap: exec.cmd
+    scope: host
+    match: '(?i)(命令\s*执行\s*(成功|并返回)|命令输出\s*(回显|返回)|(whoami|id|hostname)\s*返回\s*[:：]?\s*\S)'
+    exclude: '(?i)(执行\s*失败|命令\s*不存在|not\s*found)'
+    evidence_required: true
+    note: 最关键的能力。exclude 要挡住「命令不存在 / 执行失败」这类假阳性。
+
+  - id: sig_exec_script_eval
+    cap: exec.script_eval
+    scope: host
+    match: '(?i)(脚本\s*(被)?\s*(解释)?执行\s*(成功|并回显)|表达式\s*求值\s*(成功|返回))'
+    evidence_required: true
+
+  - id: sig_exec_jvm_reflection
+    cap: exec.jvm_reflection
+    scope: asset
+    match: '(?i)(反射\s*调用\s*(成功|返回)|CREATE\s+ALIAS\s+\w+\s+FOR\s+.*成功)'
+    evidence_required: true

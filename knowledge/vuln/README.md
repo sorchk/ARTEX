@@ -1,0 +1,546 @@
+# 漏洞知识包 (Vulnerability Knowledge Pack) — 样例与格式规范
+
+本目录是 ARTEX 漏洞候选调度器的**知识来源**，是一份可直接使用的完整样例。
+它不含任何执行代码，只描述四件事：
+
+1. 有哪些**能力**（手上能做什么）
+2. 如何从探索事实里**判定**拿到了这些能力
+3. 哪些**产品 × 利用面**存在，各自需要哪些前置条件、怎么测
+4. **已知漏洞清单**（离线快照）
+
+```
+knowledge/vuln/
+├── capabilities.yaml       # 能力词表：能力的定义（名词）
+├── signals.yaml            # 判定规则：从事实文本识别能力与产品指纹（谓词）
+├── vulns/
+│   └── sample.jsonl        # 已知漏洞离线快照：产品+版本 → CVE
+├── playbooks/
+│   ├── h2.yaml             # 一个产品一个文件，内含多个利用面(entry)
+│   └── log4j.yaml
+├── examples/
+│   └── walkthrough.md      # 端到端演算：一个 H2 任务怎么走完的
+└── validate.py             # 内部一致性校验器
+```
+
+配套阅读顺序：先看 `README.md`（规范），再看 `examples/walkthrough.md`（演算）。
+
+**这套机制的整体设计与工程改动清单见同目录的 `DESIGN.md`** —— 本文件只讲「怎么写数据」，`DESIGN.md` 讲「为什么这么设计、代码怎么接」。
+
+---
+
+## 0. 这个包在整体架构里的位置
+
+ARTEX 的调度链路是五段，知识包只占中间三段：
+
+```
+worker 探索 ──► 事实(fact) ──► [signals 判定] ──► 能力集 + 指纹
+                                                      │
+                                    [playbooks 求值] ◄─┘
+                                          │
+                          ┌───────────────┴───────────────┐
+                          ▼                               ▼
+                     armed(就绪)                      parked(挂起)
+                          │                               │
+                    生成利用意图                     缺的能力→给 planner
+                          │                               │
+                          └───── worker 实测 ──────────────┘
+                                    │
+                        成功 → report_finding + 授予新能力
+                                    │
+                            重算 → parked 里的候选可能转 armed
+```
+
+知识包**不参与**的部分：任务调度、资产发现、事实的采集、报告生成。这些是 ARTEX 原有能力。
+
+### 关键性质：装不装都一样
+
+- 目录不存在 → 调度器整段短路，ARTEX 行为与安装前完全一致。
+- 目录存在但为空 → 同上。
+- 单个文件 YAML 语法错误 → 跳过该文件，其余照常。
+- 全部文件损坏 → 视为空包，任务继续跑。
+
+所以这个目录可以随时增删，不会有「半装状态」。
+
+---
+
+## 1. capabilities.yaml — 能力词表
+
+回答「有哪些能力」。见文件头注释，核心约定：
+
+### id 稳定
+
+`db.exec_cmd` 一旦发布就不再改语义。废弃的能力加 `deprecated: true` 并保留条目——历史事实里记录过的能力 id 仍然要有参照物，否则那些事实变成无法解释的垃圾数据。
+
+### 作用域不是布尔
+
+每条能力都带 `scopes`，取值 `asset` / `host` / `network` / `origin`：
+
+| scope | 含义 | 例子 |
+|---|---|---|
+| `asset` | 只在这个资产上成立 | 这个 Web 服务有 SQL 注入 |
+| `host` | 在该资产所属主机上成立 | 宿主机上能执行命令 |
+| `network` | 从该资产出发的网络可达性 | 从这台机器能扫到内网 |
+| `origin` | 从攻击者位置出发 | 我方有可控的 DNS |
+
+**A 资产上的 `db.query_read` 不能满足 B 资产的同名需求**——这是求值时按资产隔离判定的原因（见 §4）。
+
+### implies 表达严格包含
+
+```
+svc.jdbc_exposed implies net.tcp_open     # 端口开着，TCP 自然通
+db.query_write  implies db.query_read      # 能写就能读
+auth.session_admin implies auth.session_user
+```
+
+求值时做传递闭包。这样 playbook 里不必写「既要能连 TCP 又要 JDBC 暴露」这种冗余条件。
+
+**同作用域内**的蕴含才是合法的。`file.read`（host）不蕴含 `db.query_read`（asset）——那不是包含关系。
+
+### negative 能力入表
+
+`net.no_egress` 是「出网被封」这种**缺失型**能力，单独入表，用 `none_of` 表达：
+
+```yaml
+requires:
+  all_of: []
+  any_of: []
+  none_of:
+    - {cap: net.no_egress, scope: asset}
+```
+
+比在 playbook 正文里写一句「如果出网被封就跳过」更可判定——后者只有人能读懂，引擎读不懂。
+
+---
+
+## 2. signals.yaml — 判定规则
+
+回答「怎么从事实文本看出拿到了能力」。这是本样例里最需要解释的部分。
+
+### 为什么需要它
+
+调度器是确定性代码，它不能理解中文。事实长这样：
+
+```json
+{"summary": "H2 1.4.200 的 9092 端口开放，确认可以执行 SQL", "detail": "...", "evidence": "...", "confidence": "observed"}
+```
+
+要从这段文本推出「这个资产上有了 `db.query_read`、`svc.jdbc_exposed`、`info.version`」，需要一个可执行的映射。这就是 signals。
+
+### 结构
+
+```yaml
+techs:            # 产品指纹：认出「是什么产品、什么版本」
+  - product: h2
+    name_patterns: [...]       # 任一命中 → 产品存在
+    version_patterns: [...]    # 任一命中 → 捕获组 1 是版本号
+    grants: [...]              # 认出来即授予的能力
+
+caps:             # 能力判定
+  - id: sig_db_query_read
+    cap: db.query_read
+    scope: asset
+    match: '(?i)(SELECT\s+1\s*(成功|返回|正常)|...)'
+    exclude: '(?i)(SQL\s*注入\s*(不存在|不成立)|...)'
+    fields: [summary, detail, evidence]   # 默认即此
+    evidence_required: true
+    note: 为什么要这么写
+```
+
+### 六条判定原则
+
+**1. 只认 observed 事实。**
+`confidence=inferred` 的事实既不授予能力，也不产生反向否定。理由：inferred 是模型的推测，用它去激活漏洞会把幻觉变成攻击流量。这与 `agent/promptcatalog.go:69` 的纪律一致。
+
+**2. 命中判定是正则匹配。**
+规则命中事实的某个字段即成立。一条事实命中多条规则 → 授予多条能力（并集）。
+
+**3. exclude 挡否定式结论。**
+这是最容易写错的地方。「SQL 注入点不存在」如果只靠 `match` 里的 `SQL`，会被误判成拿到了 `db.query_read`。所以每条可能撞上否定表述的规则都要配 exclude：
+
+```yaml
+- id: sig_db_query_read
+  match:   '(?i)(SELECT\s+1\s*(成功|返回)|已获取\s*SQL\s*执行权限)'
+  exclude: '(?i)(SQL\s*注入\s*(不存在|不成立|不可用|未发现)|未发现\s*注入点)'
+```
+
+**写 exclude 的规矩**：只写明确的否定词，不要写「失败」这种宽泛词。否则「SQL 执行成功但后续某步失败」会被整个排除掉。
+
+**4. scope_ref 由事实的资产锚点决定，规则里不写死。**
+
+| scope | scope_ref 取值 |
+|---|---|
+| `asset` | 该事实锚定的每个资产 id |
+| `host` | 这些资产所属的主机（资产→主机映射缺失则不授予） |
+| `network` | 该事实锚定的资产 |
+| `origin` | 我方，不绑定资产 |
+
+一条事实锚定多个资产时，`scope=asset` 会对每个锚定资产各授予一次。
+
+**5. 宁可漏判，不可误判。**
+漏判 → 候选保持 parked，等下一条事实补上。
+误判 → 直接产生攻击流量。
+所以规则的门槛应当偏高。样例里 `evidence_required: true` 是默认写法。
+
+**6. 正则方言是 Go RE2。**
+无反向引用、无环视。`python3 knowledge/vuln/validate.py` 会预检语法。
+
+**7. `match` / `exclude` 必须写成单行。**
+用 YAML 折叠标量（`>-`）把正则拆成多行时，YAML 会把换行折成**一个空格**，而那个空格是正则里的字面空格——每个分支末尾因此多要求一个空格，本该命中的事实会全部落空。校验器只查语法，查不出这类语义坑，所以：
+
+- 拆行时用单行（可以很长），或用双引号标量 + 行尾 `\` 续行（不引入空格）；
+- 写完拿 3～5 句真实措辞的样本句跑一遍 `re.search`，确认能命中、且否定句被 `exclude` 挡住。
+
+`signals.yaml` 里的 `sig_input_jdbc_url` 就是踩过这个坑的实例（折行版让「JDBC 连接串可控」永远匹配不上）。
+
+### techs 的 grants
+
+认出产品本身就授予能力：`h2` → `info.banner@asset` + `info.version@asset`。这样「H2 1.4.200」这条事实自动带上版本能力，后续 `affected_versions` 判定和 `requires` 求值都直接可用。
+
+---
+
+## 3. vulns/sample.jsonl — 已知漏洞离线快照
+
+回答「这个产品+版本有没有已知漏洞」。格式是一行一条 JSON：
+
+```json
+{
+  "cve": "CVE-2022-23221",
+  "product": "h2",
+  "aliases": ["h2database"],
+  "affected_versions": ["<2.0.206", ">=2.1.0 <2.1.210"],
+  "severity": "critical",
+  "surface": "rce",
+  "summary": "H2 Console 在 JDBC URL 含 IGNORE_UNKNOWN_SETTINGS=TRUE;FORBID_CREATION=FALSE;INIT=RUNSCRIPT 时可远程执行代码",
+  "refs": ["https://nvd.nist.gov/vuln/detail/CVE-2022-23221"],
+  "playbook_entry": "jdbc_url_init_runscript"
+}
+```
+
+### 字段语义
+
+| 字段 | 作用 |
+|---|---|
+| `cve` | 漏洞编号，主键 |
+| `product` | 对应 playbooks 里的 `product` 值 |
+| `aliases` | 指纹匹配时的别名（"h2database"、"log4j-core"…） |
+| `affected_versions` | **该 CVE 编号**的受影响区间。列表元素之间是 **OR**（任一分支命中即适用），分支内空格分隔是 AND。多个分支是常态——log4j2 的 2.0.x / 2.4–2.12.x / 2.13+ 是三条互不相连的线 |
+| `severity` | 严重级别 |
+| `surface` | 利用面类型，与 playbook 的 `surface` 同枚举 |
+| `summary` | 一句话描述，给人看 |
+| `refs` | 外部参考链接 |
+| `playbook_entry` | 对应的 playbook entry id；**为 null 表示尚未编写利用面** |
+
+### 区间必须按 CVE 逐条维护
+
+这是本包踩过的一个真坑，早期版本把三个 CVE 合并成一个 entry 级区间，结果：
+
+- `log4j_jndi_rce` 挂着 CVE-2021-44228 / 45046 / 45105，三个编号的区间其实各不相同（`<2.15.0` / `<2.16.0` / `<=2.16.0`），合并成一个区间后，2.15.0 这个最该报的版本反而被排除。
+- `sql_alias_exec` 挂着 CVE-2022-45868，那是 H2 Console 的 `-webAdminPassword` 口令明文问题（`<2.1.215`），跟 CREATE ALIAS 毫无关系；CREATE ALIAS RCE 的正确编号是 **CVE-2018-10054**（H2 1.4.197）。
+- `sql_file_access` 挂着 CVE-2021-42392，那是 `JdbcUtils.getConnection` 的 JNDI 问题，也不是文件读写。
+
+结论：**区间跟着 CVE 号走，不跟着利用面走**。利用面只引用编号。要改区间就改这一条 jsonl，改一处。
+
+### `playbook_entry: null` 是刻意留的
+
+CVE-2021-5638（Struts2 OGNL）、CVE-2019-0232（Tomcat Ghostcat）在样例里都没有 playbook entry。这演示了**召回与利用是两层**：
+
+- 召回层知道这些产品版本有已知漏洞 → 报告里要提
+- 但没有 playbook 就没有可执行的探测步骤 → 不排队、不生成意图
+
+这比「有 CVE 就报漏洞」诚实。样例里 H2 有 3 条 CVE 覆盖 3 个 entry，Log4j2 有 3 条 CVE 但只覆盖 2 个 entry（`log4j_jndi_lookup` 和 `log4j_jndi_local` 共用 CVE-2021-44228）。
+
+### 为什么是文件而不是实时查库
+
+运行时零网络、零外部进程、零 MCP。知识包整个目录可以离线分发、可以塞进容器镜像、可以审计。
+
+代价是 CVE 覆盖面依赖人工维护快照。需要更广覆盖时，把 NVD/OSV 的导出结果按同样格式追加进 `vulns/` 即可，格式不变。
+
+---
+
+## 4. playbooks/*.yaml — 利用面
+
+回答「怎么打、需要什么前置、测成之后给什么」。一个产品一个文件，内含多个 entry。
+
+### entry 字段速查
+
+```yaml
+product: h2                      # 产品标识，与 vulns/*.jsonl 的 product 对应
+product_aliases: [h2database]   # 指纹别名
+entries:
+  - entry: sql_alias_exec        # 产品内唯一，用作 surface_id
+    name: H2 CREATE ALIAS 执行系统命令
+    surface: rce                 # rce|sqli|file_read|file_write|auth_bypass|info_leak|deser|dos|ssrf|other
+    cves: [CVE-2018-10054]       # 只引用编号；区间在 vulns/*.jsonl 里，不在这里重复
+    severity_hint: critical
+    unknown_version_policy: probe   # 版本未知时：probe(仍探测并标注) | skip
+    requires:
+      all_of: [{cap: db.query_read, scope: asset}]
+      any_of: []
+      none_of: []
+      version:                       # 版本条件：利用面在哪些版本存在
+        product: h2
+        ranges: [">=1.4.197"]
+    detect: [...]                # 指纹线索（给人/给模型看的判定提示）
+    probe:                       # 探测步骤，写给 worker
+      - {id: s1, title: ..., action: ..., expect: ...}
+    success_criteria: [...]      # 全真才算触发成功 → 才允许 report_finding
+    grants: [...]                # 测成后授予的能力
+    evidence_template: |         # report_finding 的证据骨架
+    references: [...]
+```
+
+### 关键点
+
+**`entry` 是 surface_id 的来源。** 调度器用 `product/entry` 作为利用面的唯一标识，已测过的不会重复排队。ARTEX 的 intent 软删除后 id 不复用（`db/exploration.go:389`），所以用 payload 里的字符串标识比用 intent id 可靠。
+
+### 两条版本线，务必分清
+
+| | surface 区间 | CVE 区间 |
+|---|---|---|
+| 位置 | `entry.requires.version.ranges` | `vulns/*.jsonl` 每条记录自己的 `affected_versions` |
+| 含义 | 这个**利用面**在哪些版本存在 | 这个**编号**在哪些版本被认定受影响 |
+| 谁用 | 候选排队（要不要测） | 报告归因（写不写这个 CVE 号） |
+| 例子 | H2 的 `INIT=RUNSCRIPT` 特性 ≥1.4.197 一直存在 | CVE-2022-23221 只覆盖 `<2.0.206` 与 `>=2.1.0 <2.1.210` |
+
+两者会**分叉**：2.1.210 之后 H2 的 INIT=RUNSCRIPT 特性照样在（surface 成立），但 CVE-2022-23221 不再适用（CVE 不成立）。这时候该报的是「产品特性被误用」，不能硬套编号。
+
+**版本区间用 semver 风格字符串。** 分支内空格分隔是 AND；列表元素之间是 OR。仓库里没有 semver 库，引擎侧手写一个三段比较器即可（`major.minor.patch` 三段，忽略 prerelease 后缀）。
+
+**`unknown_version_policy` 决定版本未知时怎么办。** 默认 `probe`：仍然探测，但候选打上 `version_unknown` 标记，报告里必须写明版本未确认。选 `skip` 则版本未知直接不排队。
+
+**`probe` 每步有 `action` 和 `expect`。** `expect` 必须**可观测**——「我方监听器收到来自目标的 GET /p.sql」是可观测的，「目标执行了命令」不是（它假设了成功）。
+
+**`success_criteria` 是 playbook 层的「召回≠漏洞」落点。** 全为真才算触发成功，才允许 `report_finding`。这条纪律在 `agent/promptcatalog.go:54,69` 有文字版本，这里是它的数据版本。
+
+**`grants` 是闭环的枢纽。** 测成之后授予的新能力会解锁其它 entry。样例里：
+
+```
+H2 sql_alias_exec 成功 ──► grants: exec.cmd@host
+                              │
+                              ▼
+              H2 jdbc_url_init_runscript 的 any_of 分支之一
+              （{cap: exec.cmd, scope: host}）被满足
+```
+
+**`detect` 是给模型的提示，不是判定依据。** 判定由 signals 做的。`detect` 帮助 worker 确认「这个产品确实在」，避免凭版本号脑补。
+
+---
+
+## 5. requires 表达式与求值算法
+
+```
+requires:
+  all_of:  [clause, ...]        # 全部满足
+  any_of:  [[clause, ...], ...] # 任一组的组内全部满足即通过（组间 OR）
+  none_of: [clause, ...]        # 全部不满足
+  version:                      # 版本条件：与上面三组并列，独立判定
+    product: h2
+    ranges: [">=1.4.197"]       # 列表元素 OR，分支内 AND
+```
+
+clause 语法：
+
+```yaml
+- {cap: db.query_read, scope: asset}    # cap 必填，scope 可选（省略 = 任意作用域）
+```
+
+### 求值算法（纯函数，无 LLM）
+
+1. 取该候选绑定资产上所有 `confidence=observed` 的 fact。
+2. 用 signals 判定这些 fact 授予的能力，收集授予集合 `(cap, scope, scope_ref)`。
+3. 对每个 clause 判定「是否被授予」：
+   - `scope` 省略 → 授予集合里存在该 cap 即可。
+   - `scope: asset` → 授予记录 scope=asset **且** scope_ref == 候选资产 id。
+   - `scope: host` → 授予记录 scope=host **且** scope_ref == 候选资产所属主机 id。资产→主机映射缺失时判为**不满足**——宁可挂起也不误激活。
+   - `scope: network` / `origin` → 同 scope 即可，scope_ref 不参与比较。
+4. `implies` 传递闭包：授予集合对 implies 关系展开。
+5. `all_of` / `any_of` / `none_of` 按上述语义合取。
+6. `version` 条件独立判定：目标版本落在 `ranges` 任一分支内 → TRUE；已知版本且不在区间 → FALSE（终态排除）；版本未知 → UNKNOWN（挂起，并把「探版本」作为缺口交给 planner）。
+
+### 判定是建议，不是门禁
+
+挂起（parked）只影响**排序**，不否决任何原有路径。模型自己想到的利用路径永远不受知识包影响——这是「旁路增强」的核心含义。
+
+不确定时的默认倾向是**偏向允许尝试并记录理由**。理由见 §7 的风险分析。
+
+### 条件分两类：cap 条件与 version 条件
+
+`requires` 里除 all_of/any_of/none_of 之外，还有一条独立的 `version` 条件。两者语义不同，判定结果也不同：
+
+| 条件类型 | TRUE（满足） | FALSE（不满足） | UNKNOWN（信息不足） |
+|---|---|---|---|
+| **cap 条件**（能力前置） | 该能力被授予 → 继续 | **暂态**：挂起 parked，等其它能力凑齐后重算 | 缺前置 → 挂起 parked |
+| **version 条件**（版本落在受影响区间） | 版本落入区间 → 该编号适用 | **终态**：永久排除 `n/a`——版本不会变，挂着也是死条目 | 版本未探明 → 挂起 parked，并把「探版本」作为缺口交给 planner |
+
+关键差别在于 FALSE 的性质：
+
+- cap 的 FALSE 是**暂时的**。`db.query_read` 今天没拿到，明天可能就有了——所以挂起，等条件变化后自动重新求值（这正是「凑齐攻击面再激活」）。
+- version 的 FALSE 是**永久的**。目标跑的是 2.1.220，而 CVE-2022-23221 只到 2.1.210，那么这条 CVE 对这个目标**永远**不成立。再挂一万轮也不会变，所以直接排除，别占用候选队列。
+
+于是版本条件天然回答了「这个漏洞是不是真的适用于这台机器」。它不是一个能力（能力描述「具备什么」，版本条件描述「是什么版本」），而是与能力并列的一种**判定输入**。把它统一进 requires 表达式语言的好处是：调度器只需一套三值判定逻辑，cap 与 version 都返回 TRUE/FALSE/UNKNOWN，UNKNOWN 一律进 parked 队列并带上「缺什么」的说明。
+
+### version 条件的 UNKNOWN 该做什么
+
+版本未知时**不要**默认放行也不要默认排除。正确做法是把「探版本」变成一个缺口交给 planner：
+
+```
+候选 H2#sql_alias_exec
+  version 条件: UNKNOWN（未拿到 H2 版本）
+  缺: 探明 H2 版本
+  → planner situational 收到「缺探版本」，生成一个「指纹 H2 版本」的意图
+  → worker 拿到版本 → fact 写入 → 重新求值 → TRUE 或 FALSE 落定
+```
+
+这条路径同时解决了「版本区间写错」的危害：区间写错时，UNKNOWN→TRUE 的那一步会把候选送进测试，但 `success_criteria` 与 `report_finding` 仍然是独立关卡（见 §4），区间写错最多浪费一次探测，不会产生假漏洞报告。
+
+### 求值结果是纯函数，但判定输入可以换
+
+求值算法（§5 五步）本身不含任何模型调用，它是纯代码。但**第 2 步「用 signals 判定这些 fact 授予的能力」是可以替换的**——这一步决定判定输入的质量。三种实现的取舍见下节。
+
+---
+
+## 5.5 判定实现：纯正则 / 纯 LLM / 混合
+
+「signals 的正则能不能换成 LLM 来判？」——能，但不该全换。判定链的**求值**始终是纯代码（§5），可换的只是**第 2 步：把事实文本变成能力授予集**。
+
+| 判定实现 | 漏判（措辞变体） | 误判（脑补／过宽） | 确定性与可审计 | 调用成本 | LLM 不可用时 |
+|---|---|---|---|---|---|
+| **纯正则 signals**（当前实现） | 高——worker 写的是自然语言自由文本，措辞穷举不完。`examples/walkthrough.md` 里 `sig_svc_jdbc_exposed` 第 1 轮就漏判了（「H2 1.4.200 暴露，9092 端口开放」不含「JDBC 端口」字样） | 中——正则过宽就会命中；否定式误命中只能靠 `exclude` 逐条列否定词，而否定词的空间是无穷的（「不可达」「未开放」「超时」「拒绝」「过滤」……漏一个就是误判） | **强**——纯数据，可 diff、可版本化、可回放、可审 | 近零 | 仍可用（唯一路径） |
+| **纯 LLM 判定** | 低——语义理解是它的强项 | 中高——无证据约束时会脑补（报错里出现 `SELECT` 就判 `db.query_read` 成立） | 弱——同输入两次判定可能不同，要靠缓存才幂等；且判定依据是模型自己说的话，人无法复核 | 高——每条 fact 一次调用，fact 是几十到几百条量级 | **判定链直接断在 LLM 配额上** |
+| **混合（推荐）** | 低——只有正则未命中的 fact 才走 LLM | 低——LLM 给出的断言必须带 `evidence_quote`，代码校验 quote ∈ fact 原文，不实即丢弃 | 中——缓存后同一 fact 永不重判，可复现；缓存键 = fact id + 模型 + 提示版本 | 中——只对「可能相关」的 fact 批量调用，且结果缓存 | **降级到正则，闭环不破** |
+
+### 混合方案的具体形状
+
+```
+fact（自由文本）
+  │
+  ├─→ 正则快筛：signals.yaml 里所有 caps 规则按 cap 分组跑一遍
+  │      命中 → 授予该 cap（带 evidence_required 校验）
+  │      未命中 → 进 LLM 候选池
+  │
+  ├─→ LLM 抽取（批量，一次调多条 fact）：
+  │      输出 [{cap, scope, evidence_quote, confidence}]
+  │      断言必须带 evidence_quote
+  │
+  ├─→ 证据校验（纯代码）：
+  │      quote ∈ fact.summary + detail + evidence ?
+  │      否 → 丢弃该断言（脑补防线）
+  │      是 → 授予该 cap
+  │
+  └─→ 授予集 → §5 的五步纯函数求值 → TRUE / FALSE / UNKNOWN
+```
+
+三条约束：
+
+1. **LLM 只做抽取，不做判定。** 「这条事实是否授予 `db.query_read`」最终由代码判定，模型只是把散文切成结构化断言。判定链因此保持可复现。
+2. **断言必须带证据。** 这是防脑补的关键——没有 `evidence_quote` 的断言一律丢弃。没有证据的断言本身就是模型的猜测。
+3. **缓存优先。** 同一 fact 不重复调用。fact 是不可变节点，fact id + 模型标识 + 提示版本即可做缓存键，判定结果因此幂等。
+
+### 为什么现在先不上 LLM
+
+三个理由，按重要性排：
+
+- **纯正则的漏判目前代价可控。** 漏判导致候选没被排队 → 该利用面不被自动测试 → 但旁路设计下，模型自己想到这条路径照样会测。漏判损失的是「自动化覆盖率」，不是「能不能测」。
+- **误判的代价更大，但两者都能被 evidence 校验压住。** 误判导致候选被错误排队 → 浪费一轮探测。而 `success_criteria` 仍然把关，不会产生假漏洞报告。所以严重性是「浪费」而非「错误结论」。
+- **引入 LLM 会把知识包从「零网络零外部依赖」变成「依赖 LLM 可用」。** 这与整个设计基线（§0、§6）冲突：知识包装上就要能用，LLM 配额耗尽时能力判定不能跟着断。
+
+结论：**先把纯正则做完整，把「规则覆盖不到」的样本收集起来**（每条漏判都记一条），等样本攒够、看清真实的措辞分布，再决定要不要加 LLM 抽取层。加 LLM 是纯增量：正则命中的部分不受影响，只多一个兜底通道。
+
+### 混合方案要改的东西
+
+对现有结构影响很小：
+
+- `signals.yaml` 增加可选的 `llm_hint` 字段（描述该能力容易用什么词描述，供 LLM 抽取时作提示），**可选**，缺省不影响。
+- 新增 `agent/surface/llm.go`：批量抽取 + 缓存 + 证据校验。
+- 求值器不变（§5 五步），只在第 2 步把「signals 判定」换成「signals 判定 ∪ LLM 抽取校验后结果」。
+- 仍然零 DDL。LLM 调用复用 ARTEX 既有的 LLM 通道（`server/engine.go` 的 provider 链），失败即降级。
+
+---
+
+## 6. 目录位置与热更新
+
+### 位置
+
+复用 `SkillDir()` 的成熟模式（`config/config.go:116`）：
+
+```
+env ARTEX_KNOWLEDGE_DIR  >  config.json 的 knowledge_dir  >  BaseDir()/knowledge
+```
+
+**与 `SkillDir()` 的一处刻意差异：不调用 `MkdirAll`。** `SkillDir()` 会主动建目录，因为 skills 缺失意味着功能不可用。knowledge 缺失只意味着「没有增强」，所以保持缺失，让「未安装」和「装了但空」在日志里是同一件事。
+
+### 热更新
+
+用**签名轮询**，不引入 fsnotify 依赖：
+
+- 每轮 planner 前扫描知识目录，算签名 = 所有文件的 `(相对路径, mtime, size)` 排序后的哈希。
+- 签名与上次一致 → 复用已解析的 corpus。
+- 签名变了 → 重新解析，只重解析变化的部分（整包重解析也可以，几十个文件的开销可以忽略）。
+
+于是：改一个 playbook 的 YAML，下一轮规划立刻生效，不需要重启 ARTEX。
+
+---
+
+## 7. 能提升什么，不能提升什么
+
+### 能提升
+
+- **覆盖广度**：一个指纹确认能同时激活多条利用面，而不是只挑最著名的那条 CVE。
+- **前置准确度**：版本区间能挡住过时的候选；前置条件能挡住明显跑不通的尝试。
+- **链式利用的接续**：前期拿到的能力被显式记录，后期具备时能自动接上。
+
+### 不能提升
+
+- **渗透深度**：通用 Web 漏洞（逻辑缺陷、越权组合）、深度利用链、WAF 绕过、0day。0day 本质上是「已知集合之外的负资产」——知识包越完备，这个盲区越明显但越无法弥补。
+- **模型自身的判断力**：playbook 的 `probe` 是步骤模板，执行中的临场判断仍在模型手里。
+
+### 最大风险：前置误判导致假阴
+
+- 假阳（把不该试的当候选）→ 人工能过滤，代价是时间和流量。
+- 假阴（该试的没试）→ **直接消失**，没人会知道漏了什么。
+
+所以判定只做建议不做门禁，且不确定时偏向允许尝试。
+
+---
+
+## 8. 校验
+
+```bash
+python3 knowledge/vuln/validate.py --dir knowledge/vuln
+```
+
+检查项：
+
+1. capabilities.yaml 自身的引用完整性（implies 指向存在的 id）
+2. implies 无环
+3. 能力 id 格式合法（`domain.lowercase`）
+4. scopes 取值合法
+5. playbook 中引用的每个 cap 都存在于词表
+6. playbook 的 clause scope 必须在被引用能力的 scopes 内
+7. grants 里的 cap/scope 同样校验
+8. entry id 在产品内唯一、surface 取值合法
+9. `requires.version` 必须存在（product + 非空 ranges），每条 range 可解析；entry 级 `affected_versions` 若存在则告警「已废弃」
+10. **signals.yaml**：引用的 cap 存在、scope 合法、match/exclude 正则可编译
+11. **signals.yaml**：techs 的 grants 同样校验
+12. **vulns/*.jsonl**：每行合法 JSON、必填字段齐、affected_versions 可解析、CVE 不重复登记
+13. **交叉引用**：vulns 里的 `playbook_entry` 若非空，必须在对应产品的 playbook 里存在
+14. **交叉引用**：playbook entry 引用的每个 CVE 必须在 vulns 里登记，且 product 一致
+15. **交叉引用**：该 CVE 的 `affected_versions` 与 entry 的 `requires.version.ranges` 必须**有交集**——没交集说明区间写错，或这个 CVE 根本不属于这个利用面
+
+第 15 项是这套校验里最有价值的一条：它把「CVE 挂错利用面」这种人工维护错误变成机器可发现的错误。早期样例里 `sql_alias_exec` 挂着 CVE-2022-45868（H2 Console 口令问题）就是这么被抓出来的。
+
+校验器**查不出正则的语义问题**（折行引入的字面空格、措辞覆盖不足、误命中否定句）。这类问题只能靠样本句自测，规矩见 §2 判定原则第 7 条。
+
+新增产品后跑一次，避免「引用了不存在的 cap」这种到运行时才发现的错误。
+
+---
+
+## 9. 扩展这个知识包的顺序
+
+1. **认产品** → 在 `signals.yaml` 的 `techs` 里加指纹规则（name_patterns / version_patterns）。
+2. **认能力** → 在 `signals.yaml` 的 `caps` 里加判定规则；如果词表里没有对应能力，先在 `capabilities.yaml` 加。
+3. **写利用面** → 在 `playbooks/` 下建 `<产品>.yaml`，每个利用面一个 entry。
+4. **登记漏洞** → 在 `vulns/` 的 jsonl 里追加该产品的 CVE 记录，`playbook_entry` 指向 entry id；还没写利用面的先填 `null`。
+5. **校验** → `python3 knowledge/vuln/validate.py --dir knowledge/vuln`。
+
+五步都是纯数据操作，不碰代码。

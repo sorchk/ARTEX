@@ -1,0 +1,475 @@
+# =====================================================================
+# 能力词表 (capability vocabulary) — ARTEX 漏洞候选调度器的地基
+# =====================================================================
+# 设计原则（每条能力都必须同时满足）：
+#
+# 1. 原子性：一个能力 = 一种"手上的手段"，不掺杂"漏洞名"或"产品名"。
+#    反例（不要这样写）：h2_rce、struts2_ssti  ← 这些是 playbook，不是能力。
+#    正例：db.exec_cmd、input.expression、exec.cmd
+#
+# 2. 可观测性：一个能力必须能被"一条事实"证伪或证实。granted_by 里写的是
+#    判定依据（看到什么才算拿到了这个能力），不是推测路径。
+#
+# 3. 作用域 (scope)：能力永远绑定作用域，绝不是全局布尔。
+#    scope=asset  → 只在这个资产上成立（如这个 Web 服务、这个 DB 实例）
+#    scope=host   → 在该资产所属主机上成立（宿主机 OS）
+#    scope=network→ 从该资产出发的网络可达性
+#    scope=origin → 从攻击者位置出发（我方可控资源）
+#    作用域不同 = 不同能力实例。A 机器的 db.exec_cmd 不能满足 B 机器的同名需求。
+#
+# 4. 否定能力同样入表：net.no_egress 这类"缺失型"能力用 none_of 表达，
+#    比在正文里写"如果出网被封就跳过"更可判定。
+#
+# 5. implies 只表达真正的包含关系（同作用域内的严格更强手段）。
+#    蕴含在求值时闭包展开，避免 playbook 手写长条件。
+#
+# 6. 词表只增不改语义：id 一旦发布就是稳定标识。废弃请加 deprecated: true
+#    并保留条目，否则历史 fact 里的 caps 会失去参照。
+#
+# 字段说明：
+#   id              稳定标识，snake_case，域前缀表示能力域
+#   name            中文名（面向人）
+#   category        能力域分类
+#   scopes          该能力可能在哪些作用域上被授予（子集，其余作用域视为非法授予）
+#   implies         持有本能力即自动持有的其它能力 id（同作用域）
+#   granted_by      判定"拿到了这个能力"的证据形态（写给 worker 看）
+#   grants          常见来源提示（写给 planner 看，用于找"怎么拿到它"）
+#   negative        true 表示这是"缺失/受限"型能力，用 none_of 判定
+# =====================================================================
+
+version: 1
+
+capabilities:
+
+  # ---------- 网络可达与出网 ----------
+  - id: net.tcp_open
+    name: 某端口可建立 TCP 连接
+    category: net
+    scopes: [asset, network]
+    implies: []
+    granted_by: "对该端口的 connect/nc/nmap 结果为 open"
+    grants: "端口探测结论"
+
+  - id: net.http_service
+    name: HTTP 服务可访问并有响应
+    category: net
+    scopes: [asset]
+    implies: []
+    granted_by: "对该 URL 发起请求拿到 HTTP 状态码与响应体"
+    grants: "任意 HTTP 探测"
+
+  - id: net.outbound_http
+    name: 目标可主动向外发起 HTTP 请求
+    category: net
+    scopes: [asset, host]
+    implies: []
+    granted_by: "目标对外部 URL 的请求到达了我方监听器（SSRF/回连验证）"
+    grants: "SSRF 类漏洞、SSRF 作前置的利用链"
+
+  - id: net.dns_resolve
+    name: 可解析外部域名
+    category: net
+    scopes: [asset, host]
+    implies: []
+    granted_by: "目标侧解析了我方域名并回传结果"
+    grants: "DNS 利用链"
+
+  - id: net.dns_control
+    name: 可控制 DNS 解析结果
+    category: net
+    scopes: [origin]
+    implies: []
+    granted_by: "我方 DNS 服务对查询返回了自定义记录"
+    grants: "域名劫持类利用"
+
+  - id: net.reverse_connect
+    name: 目标可反向连接回我方
+    category: net
+    scopes: [asset, host]
+    implies: []
+    granted_by: "目标主动连接我方监听端口并建立会话"
+    grants: "反弹 shell、JNDI/RMI 外带"
+
+  - id: net.internal_reach
+    name: 从该资产可达内网网段
+    category: net
+    scopes: [asset]
+    implies: []
+    granted_by: "从该资产探到内网地址/端口有响应"
+    grants: "横向移动类 playbook"
+
+  - id: net.no_egress
+    name: 出网被封
+    category: net
+    scopes: [asset, host]
+    negative: true
+    implies: []
+    granted_by: "目标对外部地址的请求明确失败（连接超时/被拒）且已排除我方故障"
+    grants: "反向阻断出网的前置利用"
+
+  - id: svc.jdbc_exposed
+    name: JDBC/数据库服务对外暴露
+    category: net
+    scopes: [asset]
+    implies: [net.tcp_open]
+    granted_by: "数据库原生端口（5432/3306/9092/1521 等）可连接"
+    grants: "直连数据库类 playbook"
+
+  - id: svc.admin_console
+    name: 管理控制台对外暴露
+    category: net
+    scopes: [asset]
+    implies: [net.http_service]
+    granted_by: "管理后台/控制台路径可访问（h2-console、druid、jolokia 等）"
+    grants: "控制台未授权访问类 playbook"
+
+  - id: svc.debug_port
+    name: 调试/管理端口暴露
+    category: net
+    scopes: [asset]
+    implies: [net.tcp_open]
+    granted_by: "JDWP/Node inspect/JMX 等调试端口可连接"
+    grants: "远程调试类 playbook"
+
+  # ---------- 认证与凭据 ----------
+  - id: auth.session_user
+    name: 持有普通用户会话
+    category: auth
+    scopes: [asset]
+    implies: []
+    granted_by: "登录成功后的有效 Cookie/Token 可访问用户级功能"
+    grants: "越权/水平访问类 playbook"
+
+  - id: auth.session_admin
+    name: 持有管理会话
+    category: auth
+    scopes: [asset]
+    implies: [auth.session_user]
+    granted_by: "管理后台功能可访问且响应显示管理员身份"
+    grants: "管理功能类 playbook"
+
+  - id: auth.api_key
+    name: 持有有效 API Key
+    category: auth
+    scopes: [asset]
+    implies: []
+    granted_by: "携带该 Key 的请求返回成功业务数据"
+    grants: "接口越权类 playbook"
+
+  - id: auth.password_known
+    name: 掌握可用口令
+    category: auth
+    scopes: [asset]
+    implies: []
+    granted_by: "用该凭据成功登录"
+    grants: "弱口令/凭据复用类 playbook"
+
+  - id: auth.jwt_sign_key
+    name: 拿到 JWT 签名密钥
+    category: auth
+    scopes: [asset]
+    implies: []
+    granted_by: "用该密钥签发的 Token 被服务端接受"
+    grants: "Token 伪造类 playbook"
+
+  # ---------- 信息获取 ----------
+  - id: info.version
+    name: 知道组件精确版本
+    category: info
+    scopes: [asset]
+    implies: []
+    granted_by: "banner/响应头/静态资源/报错中读到具体版本号字符串"
+    grants: "版本区间判定"
+
+  - id: info.banner
+    name: 拿到服务 banner
+    category: info
+    scopes: [asset]
+    implies: []
+    granted_by: "协议握手或 HTTP 响应头里读到标识信息"
+    grants: "组件识别"
+
+  - id: info.source_code
+    name: 拿到源码或源码映射
+    category: info
+    scopes: [asset]
+    implies: []
+    granted_by: "下载到 .java/.js/.map 等源码文件"
+    grants: "代码审计类 playbook"
+
+  - id: info.config_file
+    name: 读到配置文件
+    category: info
+    scopes: [asset, host]
+    implies: [file.read]
+    granted_by: "读到含连接串/密钥的配置文件内容"
+    grants: "凭据提取类 playbook"
+
+  - id: info.env
+    name: 读到环境变量
+    category: info
+    scopes: [asset, host]
+    implies: []
+    granted_by: "接口/报错/执行结果里出现环境变量内容"
+    grants: "凭据提取类 playbook"
+
+  - id: info.db_schema
+    name: 知道库表结构
+    category: info
+    scopes: [asset]
+    implies: []
+    granted_by: "information_schema / SHOW TABLES 返回了表名与列"
+    grants: "数据导出类 playbook"
+
+  - id: info.error_trace
+    name: 拿到异常堆栈
+    category: info
+    scopes: [asset]
+    implies: []
+    granted_by: "响应体包含异常类名/文件路径/行号"
+    grants: "技术栈识别、路径泄露"
+
+  # ---------- 可控输入点（注入面） ----------
+  - id: input.query_param
+    name: 可控查询参数
+    category: input
+    scopes: [asset]
+    implies: []
+    granted_by: "参数值原样出现在下游处理中"
+    grants: "注入类 playbook"
+
+  - id: input.path_param
+    name: 可控路径参数
+    category: input
+    scopes: [asset]
+    implies: []
+    granted_by: "路径段原样进入文件/查找逻辑"
+    grants: "路径穿越、文件包含"
+
+  - id: input.header
+    name: 可控 HTTP 头
+    category: input
+    scopes: [asset]
+    implies: []
+    granted_by: "自定义头被服务端读取并影响行为"
+    grants: "日志注入、请求走私、Host 头类利用"
+
+  - id: input.cookie
+    name: 可控 Cookie
+    category: input
+    scopes: [asset]
+    implies: []
+    granted_by: "Cookie 值进入服务端逻辑"
+    grants: "反序列化、会话类利用"
+
+  - id: input.json_body
+    name: 可控 JSON 请求体
+    category: input
+    scopes: [asset]
+    implies: []
+    granted_by: "JSON 字段被解析并进入危险处理"
+    grants: "反序列化、表达式注入"
+
+  - id: input.xml_body
+    name: 可控 XML 请求体
+    category: input
+    scopes: [asset]
+    implies: []
+    granted_by: "XML 被解析（XXE/实体展开可观测）"
+    grants: "XXE、XML 注入"
+
+  - id: input.file_upload
+    name: 可控文件上传
+    category: input
+    scopes: [asset]
+    implies: []
+    granted_by: "上传的文件被服务端接收并落盘"
+    grants: "文件上传类 playbook"
+
+  - id: input.jdbc_url
+    name: 可控 JDBC 连接串
+    category: input
+    scopes: [asset]
+    implies: []
+    granted_by: "连接串中的自定义属性（INIT/allowLoadLocalInfile 等）被服务端接受"
+    grants: "JDBC 客户端攻击面"
+
+  - id: input.expression
+    name: 可控表达式求值
+    category: input
+    scopes: [asset]
+    implies: []
+    granted_by: "输入被当作表达式/脚本求值（可观测到求值副作用）"
+    grants: "OGNL/EL/SpEL/模板注入"
+
+  - id: input.template
+    name: 可控模板渲染
+    category: input
+    scopes: [asset]
+    implies: []
+    granted_by: "输入被拼入模板并渲染"
+    grants: "模板注入、文件读取"
+
+  - id: input.log_message
+    name: 可控日志内容
+    category: input
+    scopes: [asset]
+    implies: []
+    granted_by: "输入被写入日志文件/日志系统"
+    grants: "Log4Shell 类利用"
+
+  # ---------- 数据库能力 ----------
+  - id: db.query_read
+    name: 可执行只读查询
+    category: db
+    scopes: [asset]
+    implies: []
+    granted_by: "SELECT 类语句返回结果集"
+    grants: "数据读取类 playbook"
+
+  - id: db.query_write
+    name: 可执行写操作
+    category: db
+    scopes: [asset]
+    implies: [db.query_read]
+    granted_by: "INSERT/UPDATE/DELETE 生效且可验证"
+    grants: "数据篡改、写入 webshell"
+
+  - id: db.ddl
+    name: 可执行 DDL
+    category: db
+    scopes: [asset]
+    implies: []
+    granted_by: "CREATE/ALTER 等 DDL 成功执行"
+    grants: "建表、建函数、建触发器类利用"
+
+  - id: db.create_function
+    name: 可创建自定义函数/别名
+    category: db
+    scopes: [asset]
+    implies: [db.ddl]
+    granted_by: "CREATE ALIAS/CREATE FUNCTION 成功"
+    grants: "数据库侧代码执行"
+
+  - id: db.exec_cmd
+    name: 通过数据库执行系统命令
+    category: db
+    scopes: [asset, host]
+    implies: []
+    granted_by: "经数据库通道执行命令并取回输出"
+    grants: "数据库侧 RCE"
+
+  - id: db.file_read
+    name: 通过数据库读取本地文件
+    category: db
+    scopes: [asset, host]
+    implies: []
+    granted_by: "经数据库文件函数读到磁盘文件内容"
+    grants: "凭据文件窃取"
+
+  - id: db.file_write
+    name: 通过数据库写入本地文件
+    category: db
+    scopes: [asset, host]
+    implies: []
+    granted_by: "经数据库文件函数在磁盘落文件"
+    grants: "落地载荷"
+
+  - id: db.list_tables
+    name: 可枚举库表
+    category: db
+    scopes: [asset]
+    implies: [db.query_read]
+    granted_by: "枚举接口返回表名列表"
+    grants: "拖库类 playbook"
+
+  # ---------- 文件与主机 ----------
+  - id: file.read
+    name: 可读取主机任意文件
+    category: file
+    scopes: [asset, host]
+    implies: []
+    granted_by: "读到了宿主机上非公开路径的文件内容"
+    grants: "凭据文件窃取、源码获取"
+
+  - id: file.write
+    name: 可写入主机任意路径
+    category: file
+    scopes: [asset, host]
+    implies: []
+    granted_by: "文件在宿主机目标路径落盘并可回读"
+    grants: "落地 webshell、覆盖配置"
+
+  - id: file.upload
+    name: 可落地文件到主机
+    category: file
+    scopes: [asset, host]
+    implies: []
+    granted_by: "上传文件被服务端保存"
+    grants: "上传即执行链"
+
+  - id: file.list_dir
+    name: 可列目录
+    category: file
+    scopes: [asset, host]
+    implies: []
+    granted_by: "拿到目录项列表"
+    grants: "路径枚举"
+
+  - id: file.exec
+    name: 可执行主机上的文件
+    category: file
+    scopes: [asset, host]
+    implies: []
+    granted_by: "主机上执行了我方写入的脚本/二进制并有回显"
+    grants: "文件上传即执行"
+
+  # ---------- 代码执行 ----------
+  - id: exec.cmd
+    name: 任意命令执行
+    category: exec
+    scopes: [asset, host]
+    implies: []
+    granted_by: "命令输出回到会话中（uid/whoami/hostname 可见）"
+    grants: "一切后置利用"
+
+  - id: exec.jvm_reflection
+    name: 可做 JVM 反射/调用任意 Java 方法
+    category: exec
+    scopes: [asset]
+    implies: []
+    granted_by: "反射调用返回预期类型/结果"
+    grants: "JVM 侧 gadget 利用"
+
+  - id: exec.jvm_deser
+    name: 可控 Java 反序列化
+    category: exec
+    scopes: [asset]
+    implies: []
+    granted_by: "序列化数据被服务端反序列化（可观测副作用）"
+    grants: "反序列化 gadget 链"
+
+  - id: exec.script_eval
+    name: 可执行脚本
+    category: exec
+    scopes: [asset, host]
+    implies: []
+    granted_by: "脚本被解释执行并回显结果"
+    grants: "脚本类 RCE"
+
+  # ---------- 加密 ----------
+  - id: crypto.key_material
+    name: 拿到密钥材料
+    category: crypto
+    scopes: [asset]
+    implies: []
+    granted_by: "读到私钥/对称密钥/盐值等可用于解密或签名的材料"
+    grants: "解密类 playbook"
+
+  - id: crypto.hash_crackable
+    name: 拿到可离线破解的哈希
+    category: crypto
+    scopes: [asset]
+    implies: []
+    granted_by: "取得哈希值且算法弱（MD5/SHA1/无盐）"
+    grants: "凭据破解"
