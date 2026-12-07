@@ -7,7 +7,7 @@ whenToUse: 需要改动 knowledge/vuln/ 下任何数据文件时；需要新增�
 # 漏洞知识包编写规范（vuln-knowledge-authoring）
 
 面向 ARTEX 的 `knowledge/vuln/` 知识包。它是**纯数据**：能力词表 + 判定信号 + 利用面 playbook + 漏洞快照，
-由 `knowledge/vuln/validate.py` 校验。引擎在渗透测试中用「产品版本 + 已观测事实」算出能力集，
+由 `validate.py` 校验（技能内带只读副本，规范源在 `knowledge/vuln/validate.py`，见 §0.1）。引擎在渗透测试中用「产品版本 + 已观测事实」算出能力集，
 再由能力集决定**哪些利用面可打**。
 
 ## 分工原则：校验器管机器可查的错，SKILL 管机器查不出的语义坑
@@ -23,6 +23,10 @@ whenToUse: 需要改动 knowledge/vuln/ 下任何数据文件时；需要新增�
 校验项编号以 `knowledge/vuln/CHECKS.md` 为**唯一定义**。本 SKILL 引用检查编号时与 CHECKS.md 严格一致；
 口径若要改，先改 CHECKS.md，再改实现与数据。
 
+本技能目录内带了两份**只读副本**（见 §0.1）：`references/CHECKS.md` 与 `scripts/validate.py`，
+它们是规范源的逐字节快照，存在的唯一目的是让本技能能脱离 ARTEX 源码树单独分发。
+副本**不参与口径定义**——两份不一致时，一律以规范源 `knowledge/vuln/` 下的同名文件为准。
+
 ---
 
 ## 0. 边界（硬约束）
@@ -37,6 +41,11 @@ whenToUse: 需要改动 knowledge/vuln/ 下任何数据文件时；需要新增�
    `knowledge/vuln/CHECKS.md`、`knowledge/vuln/README.md`、`knowledge/vuln/DESIGN*.md`、
    数据库 schema（`db/schema.sql`）、以及其它并行流正在改的其它知识包文件。
    需要改校验器语义时，**只写进报告交给维护者**，不要自己改 `validate.py` 让校验通过。
+
+   **本技能目录里的两份副本同样是只读的**：`skills/vuln-knowledge-authoring/scripts/validate.py`
+   与 `skills/vuln-knowledge-authoring/references/CHECKS.md`。它们由 `scripts/sync_pack.sh`
+   从规范源同步，**禁止手改**。要改口径或改实现 → 先改规范源 → 再跑
+   `bash skills/vuln-knowledge-authoring/scripts/sync_pack.sh` 刷新副本。
 
 2. **不确定的事实标 TODO，绝不编造。**
    - 不确定某个 CVE 号 → 不写编号。利用面照写，`cves: []`，`summary` 里写「产品特性被误用，无对应 CVE」。
@@ -57,6 +66,51 @@ whenToUse: 需要改动 knowledge/vuln/ 下任何数据文件时；需要新增�
 
 ---
 
+## 0.1 依赖与定位（技能自带副本，但知识包数据不在技能里）
+
+```
+skills/vuln-knowledge-authoring/
+├── SKILL.md                 # 本文件
+├── references/CHECKS.md     # ← knowledge/vuln/CHECKS.md  的只读副本（口径）
+├── scripts/validate.py      # ← knowledge/vuln/validate.py 的只读副本（实现）
+├── scripts/pack_root.sh     # 知识包根目录解析（与 config.KnowledgeDir() 同序）
+├── scripts/validate_pack.sh # 校验入口：定位 PACK_ROOT → 跑副本 → 显式传 --dir
+└── scripts/sync_pack.sh     # 维护者工具：规范源 → 副本（--check 只查漂移不写入）
+```
+
+**副本 vs 规范源**
+
+- 副本存在的唯一目的：让本技能可单独分发（zip 上传、部署版 ARTEX）。
+- 口径的唯一定义仍是 `<PACK_ROOT>/CHECKS.md`；实现的唯一定义仍是 `<PACK_ROOT>/validate.py`。
+- 副本必须与规范源**逐字节一致**；不一致时以规范源为准，并跑 `scripts/sync_pack.sh` 刷新。
+- 副本**不含任何知识包数据**（capabilities / signals / playbooks / vulns 都在 PACK_ROOT 里）。
+  副本只是校验器：它能校验**任何一个**内容合规的知识包，不只是规范源那一份。
+- 本 SKILL 正文里说的「`CHECKS.md` §N」= `references/CHECKS.md`（副本）= `knowledge/vuln/CHECKS.md`（规范源），
+  两份内容一致；写报告时引用编号即可，不必写路径。
+
+**知识包根目录 `<PACK_ROOT>` 的解析顺序**（与 `config/config.go` 的 `KnowledgeDir()` 一致）：
+
+1. 环境变量 `ARTEX_KNOWLEDGE_DIR`
+2. `config.json` 的 `knowledge_dir` 字段
+3. `<BaseDir>/knowledge/vuln`（BaseDir = 二进制/项目根，即技能目录的上两级）
+
+**校验命令**（不要用仓库相对路径——worker 的工作目录不是仓库根）：
+
+```bash
+bash "${SKILL_DIR}/scripts/validate_pack.sh"
+```
+
+`${SKILL_DIR}` 由 harness 在注入技能时展开成技能目录的绝对路径；等价手写法是
+`bash skills/vuln-knowledge-authoring/scripts/validate_pack.sh`。
+该脚本等价于 `python3 <PACK_ROOT>/validate.py --strict --dir <PACK_ROOT>`，
+但会自己解析 PACK_ROOT 并显式传 `--dir`（`validate.py` 的 `--dir` 默认值是 CWD 相对的
+`knowledge/vuln`，不在仓库根执行直接 exit=2）。想看 warn 而不被它挡住时加 `--no-strict`。
+
+**知识包没装时**：脚本 exit=2 并打印处理方式。此时**停止并报告**，不要猜路径、不要改校验器、
+不要从别处拷一份数据来凑。
+
+---
+
 ## 1. 五步顺序（不可跳步）
 
 顺序即依赖。跳步的典型症状是「校验报引用了不存在的 id」。
@@ -67,7 +121,7 @@ whenToUse: 需要改动 knowledge/vuln/ 下任何数据文件时；需要新增�
 | 2 | **认能力**：把新出现的能力形态登记进词表 | `capabilities.yaml` → `capabilities[]` | 每条新能力都有 `granted_by`（怎么被一条事实证实）与合法 `scopes` |
 | 3 | **写利用面**：可打的面、前置、探测步骤、授予什么 | `playbooks/<product>.yaml` → `entries[]` | `requires` 全部可获得、无循环；`grants` 每条都有 probe 支撑 |
 | 4 | **登记漏洞**：CVE 与版本区间的归属 | `vulns/<product>.jsonl` | 每行一个 CVE 对象；`affected_versions` 与 entry 区间有交集 |
-| 5 | **校验** | — | `python3 knowledge/vuln/validate.py --strict` 零 error |
+| 5 | **校验** | — | `bash "${SKILL_DIR}/scripts/validate_pack.sh"` 零 error |
 
 顺序理由：
 
@@ -441,14 +495,18 @@ A 成立而 B 不成立 → 这是「产品特性被误用」型发现：**照�
 ### 7.1 跑校验器
 
 ```bash
-python3 knowledge/vuln/validate.py --strict
+bash "${SKILL_DIR}/scripts/validate_pack.sh"
 ```
 
+- 该脚本等价于 `python3 <PACK_ROOT>/validate.py --strict --dir <PACK_ROOT>`，会自动定位知识包根目录。
 - **必须零 error。** `--strict` 会把 warn 升级为 error，所以**目标就是零输出**。
 - 若输出里出现新检查项（14–21：授予来源 / 前置悬空循环 / exclude 必填 / 否定守卫 / 版本正则三段 /
   grants 支撑 / 区间重叠与风格 / probe_group 失效），按 `CHECKS.md` 对应条目修**数据**，
   不要改校验器。
+- 20c（跨 entry 的 surface 区间重叠）会产生一批 warn，CHECKS.md §0 说明这是**正常的真实信号**：
+  不要为了压 warn 数字去改区间数据，也不要改校验器。只看 error 分布时加 `--no-strict`。
 - 报错位置形如 `signals.yaml:caps[sig_svc_admin_console].exclude` —— 按这个路径定位。
+- 怀疑技能内副本与规范源不一致时，先跑 `bash "${SKILL_DIR}/scripts/sync_pack.sh" --check`（只查漂移，不写入）。
 
 ### 7.2 正则在真实措辞上自测（校验器查不出）
 
@@ -649,5 +707,5 @@ vulns/tomcat.jsonl  CVE-2019-0232 ──区间匹配──▶ 候选排队
 改完跑一次：
 
 ```bash
-python3 knowledge/vuln/validate.py --strict
+bash "${SKILL_DIR}/scripts/validate_pack.sh"
 ```
