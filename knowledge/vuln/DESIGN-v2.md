@@ -33,6 +33,7 @@
 | 2026-12-07 17:49 | **新增需求 2**：增加让 AI 编写漏洞知识库的 SKILL，必须包含编写规范约束，防止写完没法用、会落能力 | D6、§2.11 |
 | 2026-12-07 22:10 | **阶段 5 落地修订**（实现期发现设计前提不成立，据实修订） | §2.3、§2.6、§3 |
 | 2026-12-08 00:58 | **阶段 6 落地修订**：新增第三张表 `knowledge_round_metrics`（每轮度量一行），并把「过授候选」定为一类可导出的误判信号；度量只写开关打开的任务（关闭时 DB 里一行都不落），因此开关开/关两组的对比天然是「有度量行 vs 无度量行」 | §2.9、§3 |
+| 2026-12-08 10:00 | **真机 A/B 复核修订**（三处实现缺陷据实修订）：parked 展示按 entry 聚合（原按 (entry,scope) 重复，3 个资产时 planner 只看得到 4 个不同利用面）；测败利用面加 3 轮冷却 + 指纹门槛（原每轮原样重建）；能力台账闭环加宽松授予兜底（原 `success_criteria` 是可选字段，模型不填 → `cap_grants` 永远 0 行，主线从未跑通） | §2.3、§2.6、§2.9、§3 |
 
 ---
 
@@ -441,6 +442,20 @@ v1 §10.3 承认「假阳可发现、假阴不可发现」。没有度量就无�
 
 1. **任务开关回读不到**。`server/manager.go` 的 `updateLifecycle` 把生命周期状态写回 `Task` 普通字段时，漏了 `VulnKnowledgeEnabled` —— 于是 PATCH 把开关打开后，`GET /api/tasks/{id}` 仍回报 `false`，前端复选框会弹回关闭态。补上 `t.VulnKnowledgeEnabled = state.VulnKnowledgeEnabled`（回归测试在 `server/task_knowledge_metrics_test.go`）。
 2. **归档默认值钩子**。`db/task_archives_restore.go` 的恢复走 `json_populate_recordset`（缺列写 NULL、绕过 SQL DEFAULT），所以给 `knowledge_round_metrics` 加 NOT NULL 列时，老归档恢复会撞约束。已按仓库既有模式留好 `knowledgeRoundMetricsDefaults()` 钩子并写明兼容点。
+
+### 2026-12-08 真机 A/B 复核与三处修订
+
+用本机真实引擎跑开关开/关对照任务（同一目标 `http://127.0.0.1:9099`，BladeX 4.2.0 演示靶标），暴露三处「代码写了但主线没跑通」的缺陷，已全部修复并提交：
+
+| 缺陷 | 真机现象 | 修订 |
+|---|---|---|
+| **能力台账闭环从未触发**（致命） | 开关开的任务按知识包利用面打出了 critical 漏洞（未鉴权建号端点），但 `report_finding` 的 `success_criteria` 是可选字段，模型没填 → 严格判据核对失败 → `cap_grants` 全程 0 行 → 「补齐能力解锁更深利用面」这条主线从没跑通过 | 三处修复：① `renderIntentTask` 把该利用面的成功判据原文写进 worker prompt，schema 描述改为强指令；② worker 没抄判据但 finding 确实来自该 surface 意图时，代码仍授予（note 打「宽松授予」标记）；填了却抄错仍拒绝；③ 度量 Detail 新增 `loose_grants` 段，让门禁是否真的在用可查 |
+| **测败利用面每轮重建** | 意图 46 进入 `exhausted` 后，下一轮立刻原样重建同名 53；61 `done` 后又建出 68，worker 对着同一个打不通的面反复消耗预算 | 兑现 §2.6 的冷却承诺：在飞无条件阻止；`done/blocked/exhausted` 冷却 3 轮，且需指纹（能力集 + 版本证据）变化才允许重排；旧意图豁免。指纹与冷却判定是纯函数，21 个用例覆盖 |
+| **parked 提示重复** | 3 个资产上同一 `parked` 利用面被写 3–6 遍，`summaryMaxParked=12` 的上限被重复项吃掉，planner 实际只看到 4 个不同的面 | `Summarize` 改为按 entry 聚合：一个面一条、scope 取 missing 最少者、Missing 去重、已 armed 的不进 parked；新增 `Summary.MissingCaps`（能力并集）保住 worker 词表，度量口径不受影响 |
+
+**A/B 旁路复核结论**：开关开的任务有 3 条 `origin='surface'` 的利用面意图、有 `knowledge_round_metrics` 行；开关关的任务这两项始终为 0 —— 旁路成立（关闭时连一行度量都不落）。`cap_grants` 的端到端闭环在单测层已验证（`TestGrantFromFindingWritesLooseGrantWhenCriteriaAreNotQuoted` 等 3 个用例），真机端到端因演示期 LLM 网关 503 未完成最终确认，待网关恢复后补验。
+
+> 附：**「planner prompt 69KB 膨胀」是错误归因**。实测 `llm_records`：开关开的任务 planner prompt 平均 32.8KB，开关关的平均 16.9KB，但同为开关开的 task3 是 32.8KB、task5 是 76.9KB —— 体积随轮次与探索图规模增长为主因，与开关无必然关系（开关开的 task3 反而小于开关关的 task1 的 43.7KB）。parked 重复的缺陷是**信息密度**问题（同一面重复 3–6 次），不是体积问题；上面的修订修的是密度。
 
 ---
 
