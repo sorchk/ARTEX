@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"strings"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/surface"
@@ -86,6 +87,37 @@ type metricDetail struct {
 	OrphanGrants  []metricOrphanGrant     `json:"orphan_grants"`
 	NARecords     []metricNARecord        `json:"na_records"`
 	Versions      []metricVersionEvidence `json:"versions"`
+	LooseGrants   []metricLooseGrant      `json:"loose_grants"`
+}
+
+// metricLooseGrant is a capability that was granted without the worker
+// quoting the surface's success criterion.
+//
+// It is a grant the code trusts on the strength of "the finding was reported
+// while working on this surface intent" alone. Listing them keeps that trust
+// visible: a ledger full of loose grants means the criterion gate is not
+// actually being used, and the grants deserve a second look.
+type metricLooseGrant struct {
+	Cap       string `json:"cap"`
+	Scope     string `json:"scope"`
+	ScopeRef  int64  `json:"scope_ref"`
+	SurfaceID string `json:"surface_id"`
+}
+
+// listLedgerGrants reads the task's capability ledger for the round detail.
+//
+// A read failure is not fatal: the round's counters still stand, and the
+// detail simply carries no ledger view.
+func listLedgerGrants(as *db.AssetStore, taskID int64) []db.CapGrant {
+	if as == nil {
+		return nil
+	}
+	grants, err := as.ListActiveGrants(taskID)
+	if err != nil {
+		log.Printf("[knowledge] 读取能力台账失败 task=%d: %v", taskID, err)
+		return nil
+	}
+	return grants
 }
 
 // buildMetricDetail turns one measured round into the JSON document that is
@@ -100,11 +132,23 @@ type metricDetail struct {
 // It is a pure function: same input → same bytes, so two rounds can be
 // diffed and an export is reproducible.
 func buildMetricDetail(m *surface.KnowledgeMetrics, versions map[string][]surface.VersionEvidence) (json.RawMessage, error) {
+	return buildMetricDetailWithLedger(m, versions, nil)
+}
+
+// buildMetricDetailWithLedger is buildMetricDetail plus the ledger view.
+//
+// The ledger is what tells a reviewer whether the grants in this round were
+// verified (the worker quoted the surface's criterion) or merely trusted (the
+// finding came from the surface intent but cited nothing). Keeping that in the
+// same document means one export answers both "what did the round think" and
+// "what did the round grant".
+func buildMetricDetailWithLedger(m *surface.KnowledgeMetrics, versions map[string][]surface.VersionEvidence, grants []db.CapGrant) (json.RawMessage, error) {
 	detail := metricDetail{
 		MissedSignals: []metricMissedSignal{},
 		OrphanGrants:  []metricOrphanGrant{},
 		NARecords:     []metricNARecord{},
 		Versions:      []metricVersionEvidence{},
+		LooseGrants:   []metricLooseGrant{},
 	}
 	if m != nil {
 		for _, ms := range m.MissedSignals {
@@ -137,6 +181,17 @@ func buildMetricDetail(m *surface.KnowledgeMetrics, versions map[string][]surfac
 		}
 	}
 	detail.Versions = flattenVersionEvidence(versions)
+	for _, g := range grants {
+		if !strings.Contains(g.Note, looseGrantMarker) {
+			continue
+		}
+		detail.LooseGrants = append(detail.LooseGrants, metricLooseGrant{
+			Cap:       g.Cap,
+			Scope:     g.Scope,
+			ScopeRef:  g.ScopeRef,
+			SurfaceID: g.SurfaceID,
+		})
+	}
 
 	raw, err := json.Marshal(detail)
 	if err != nil {
@@ -223,7 +278,7 @@ func collectRoundMetrics(taskID int64, as *db.AssetStore, ts *db.ExplorationStor
 		return nil, nil
 	}
 
-	detail, err := buildMetricDetail(m, res.Versions)
+	detail, err := buildMetricDetailWithLedger(m, res.Versions, listLedgerGrants(as, taskID))
 	if err != nil {
 		return nil, err
 	}

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
@@ -100,6 +101,93 @@ func TestGrantFromFindingIsNoopWithoutCriteria(t *testing.T) {
 	// No asset store → no write happens, and no error is returned.
 	if err := grantFromFinding(1, nil, nil, pack, 1, entry, surface.AssetScope{AssetID: 1}, "", 1); err != nil {
 		t.Fatalf("an ordinary finding must not be an error: %v", err)
+	}
+}
+
+// TestGrantFromFindingWritesLooseGrantWhenCriteriaAreNotQuoted is the
+// regression test for the closure gap the first end-to-end run exposed: the
+// worker simply did not fill the optional success_criteria field, so the
+// verified grant path never fired and no capability ever reached the ledger.
+//
+// The finding was reported while working on the surface intent, so the code
+// still grants the surface's own capabilities — but the ledger note has to
+// say the criterion was not quoted, so a reviewer can see which grants rest
+// on trust rather than on a checked criterion.
+func TestGrantFromFindingWritesLooseGrantWhenCriteriaAreNotQuoted(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+
+	pack, err := surface.Load("../knowledge/vuln")
+	if err != nil {
+		t.Skipf("knowledge pack not available: %v", err)
+	}
+	entry, ok := pack.EntryByID("bladex_feign_user_create")
+	if !ok {
+		t.Skip("knowledge pack has no bladex_feign_user_create entry")
+	}
+	task, err := d.CreateTask("loose grant", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatalf("create task: %v", err)
+	}
+	as := d.Assets()
+	scope := surface.AssetScope{AssetID: 1}
+	grants := pack.GrantsFor(entry, scope)
+	if len(grants) == 0 {
+		t.Skip("entry grants nothing in this scope")
+	}
+	// The ledger row points at the finding that proved the surface, so the
+	// test needs a real one.
+	findingID, err := d.AddFinding(task.ID, 0, "test", "loose grant fixture", "critical", "fixture", "evidence", "test", nil)
+	if err != nil {
+		t.Fatalf("add finding: %v", err)
+	}
+	if err := grantFromFinding(task.ID, as, nil, pack, 1, entry, scope, "", findingID); err != nil {
+		t.Fatalf("loose grant must not error: %v", err)
+	}
+	rows, err := as.ListActiveGrants(task.ID)
+	if err != nil {
+		t.Fatalf("list grants: %v", err)
+	}
+	if len(rows) != len(grants) {
+		t.Fatalf("expected %d grants, got %d", len(grants), len(rows))
+	}
+	for _, r := range rows {
+		if !strings.Contains(r.Note, looseGrantMarker) {
+			t.Fatalf("an unquoted criterion must leave the loose marker in the note: %q", r.Note)
+		}
+	}
+}
+
+// TestGrantFromFindingRefusesAWrongQuote is the other half: a quote that is
+// present but belongs to no criterion of this surface grants nothing. Trusting
+// a wrong quote would be worse than trusting no quote at all.
+func TestGrantFromFindingRefusesAWrongQuote(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+
+	pack, err := surface.Load("../knowledge/vuln")
+	if err != nil {
+		t.Skipf("knowledge pack not available: %v", err)
+	}
+	entry, ok := pack.EntryByID("bladex_feign_user_create")
+	if !ok {
+		t.Skip("knowledge pack has no bladex_feign_user_create entry")
+	}
+	task, err := d.CreateTask("wrong quote", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatalf("create task: %v", err)
+	}
+	as := d.Assets()
+	scope := surface.AssetScope{AssetID: 1}
+	if err := grantFromFinding(task.ID, as, nil, pack, 1, entry, scope, "完全无关的一句话", 42); err != nil {
+		t.Fatalf("a wrong quote must not be an error: %v", err)
+	}
+	rows, err := as.ListActiveGrants(task.ID)
+	if err != nil {
+		t.Fatalf("list grants: %v", err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("a wrong quote must grant nothing, got %d grants", len(rows))
 	}
 }
 

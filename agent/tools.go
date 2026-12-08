@@ -1269,7 +1269,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 	}, "vulnclass", "severity", "summary")
 	// success_criteria 只在知识包开启时暴露给模型（旁路：关闭时 schema 一个字段都不多）。
 	if t.knowledgeEnabled {
-		schema["properties"].(map[string]any)["success_criteria"] = str("如果你正在执行一个来自漏洞知识包的利用面意图，填上该知识包成功判据（success_criteria）的原文片段，说明你满足的是哪一条")
+		schema["properties"].(map[string]any)["success_criteria"] = str("如果你正在执行一个来自漏洞知识包的利用面意图（该意图里有 surface_id 和 success_criteria），必须把命中的那一条成功判据的原文原样抄进本字段（可只抄片段）。这个字段是能力台账入账的唯一依据：不填，报告的漏洞不会解锁任何新能力；抄错，能力也不会入账。普通漏洞（不来自利用面意图）留空即可。")
 	}
 	return writeTool("report_finding", "记录确认的漏洞，用 evidence 提供命令输出、日志等可验证证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。", schema, func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {

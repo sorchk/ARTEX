@@ -26,12 +26,31 @@ import (
 //
 // 反过来，普通漏洞（不是来自利用面意图的）什么都不做——不报错，也不授予。
 
+// looseGrantMarker tags a ledger note whose grant did not go through the
+// criterion check.
+//
+// The note is the only place the difference survives (the ledger row itself
+// looks the same), so the marker is a single constant shared by the writer and
+// the metrics reader.
+const looseGrantMarker = "宽松授予"
+
 // grantFromFinding writes the capabilities an exploit surface grants into the
 // task's capability ledger.
 //
 // It is a no-op (nil error) when the finding is not part of the knowledge-pack
-// flow: no success criteria quoted, or the quoted text does not match any of
-// the surface's own criteria. Those are ordinary findings, not failures.
+// flow: the worker quoted something that belongs to no criterion of this
+// surface, or the surface grants nothing in this scope. Those are ordinary
+// findings, not failures.
+//
+// Two grant paths:
+//
+//   - strict: the worker quoted a criterion of this surface and the quote
+//     matched. This is the verified path.
+//   - loose: the worker quoted nothing at all. The finding was reported while
+//     working on this very surface intent, so the code still grants the
+//     surface's own capabilities — but the ledger note says so, and the round
+//     metrics count it, so a ledger full of loose grants is visible instead of
+//     silently trusted. A quote that is present but wrong never grants.
 //
 // A real failure (the ledger write itself) is returned as an error, but the
 // caller must not let it discard the finding: the vulnerability is already
@@ -41,9 +60,10 @@ func grantFromFinding(taskID int64, as *db.AssetStore, ts *db.ExplorationStore, 
 	if as == nil || pack == nil {
 		return nil
 	}
-	// The criteria must be quoted and must match one of the surface's own
-	// criteria. A model that quotes something unrelated gets nothing.
-	if !criteriaMatches(entry, successCriteria) {
+	// A quote that is present must match one of the surface's own criteria.
+	// A model that quotes something unrelated gets nothing.
+	quoted := criteriaMatches(entry, successCriteria)
+	if !quoted && strings.TrimSpace(successCriteria) != "" {
 		return nil
 	}
 	grants := pack.GrantsFor(entry, scope)
@@ -51,6 +71,10 @@ func grantFromFinding(taskID int64, as *db.AssetStore, ts *db.ExplorationStore, 
 		return nil
 	}
 	surfaceID := pack.SurfaceID(entry)
+	note := "由漏洞 " + surfaceID + " 的成功判据证实"
+	if !quoted {
+		note = "由漏洞 " + surfaceID + " 的利用面证实（未附判据引用，" + looseGrantMarker + "）"
+	}
 	inputs := make([]db.CapGrantInput, 0, len(grants))
 	for _, g := range grants {
 		inputs = append(inputs, db.CapGrantInput{
@@ -59,7 +83,7 @@ func grantFromFinding(taskID int64, as *db.AssetStore, ts *db.ExplorationStore, 
 			ScopeRef:  g.ScopeRef,
 			SurfaceID: surfaceID,
 			FindingID: &findingID,
-			Note:      "由漏洞 " + surfaceID + " 的成功判据证实",
+			Note:      note,
 		})
 	}
 	return as.GrantCapabilities(taskID, inputs)
@@ -143,9 +167,6 @@ func grantFromRecordedFinding(taskID int64, as *db.AssetStore, ts *db.Exploratio
 	// AssetScope the surface layer will use at the next evaluation. A host
 	// grant is bound to the host id, an asset grant to the asset id; using a
 	// different scope here would write a grant the layer can never see.
-	if !criteriaMatches(entry, successCriteria) {
-		return 0 // the worker quoted nothing, or something unrelated
-	}
 	if err := grantFromFinding(taskID, as, ts, pack, intentID, entry, scope, successCriteria, findingID); err != nil {
 		log.Printf("[knowledge] 能力授予失败 finding=%d intent=%d surface=%s: %v", findingID, intentID, surfaceID, err)
 		return 0

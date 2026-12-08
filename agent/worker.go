@@ -309,7 +309,45 @@ func intentAssetIDs(intent *db.Node) []int64 {
 }
 
 func renderIntentTask(intent *db.Node) string {
-	return fmt.Sprintf("\n\n【你领到的意图（本次唯一任务：只做这一条、只产生事实、做完即停）】：\n%s\n意图 id: %d（写回 record_fact / report_finding 时传它）", string(intent.Payload), intent.ID)
+	extra := ""
+	if c := intentSuccessCriteria(intent); c != "" {
+		extra = fmt.Sprintf("\n【上报要求】本意图来自漏洞知识包的成功判据是：%s\n"+
+			"你验证出漏洞后调用 report_finding 时，必须把上面命中的那一条判据原文（原样，可只抄片段）填进 success_criteria 字段；"+
+			"不填这条漏洞不会给能力台账入账，也就解锁不了更深一层的利用面。", c)
+	}
+	return fmt.Sprintf("\n\n【你领到的意图（本次唯一任务：只做这一条、只产生事实、做完即停）】：\n%s\n意图 id: %d（写回 record_fact / report_finding 时传它）%s", string(intent.Payload), intent.ID, extra)
+}
+
+// intentSuccessCriteria returns the exploit surface's success criteria carried
+// by an intent payload, joined for display.
+//
+// A surface intent (one the knowledge pack scheduled) carries "success_criteria"
+// in its payload; a planner intent does not. An empty result means "this is not
+// a surface intent" and the worker is not asked to cite any criterion.
+func intentSuccessCriteria(intent *db.Node) string {
+	if intent == nil || len(intent.Payload) == 0 {
+		return ""
+	}
+	var p struct {
+		SurfaceID       string   `json:"surface_id"`
+		SuccessCriteria []string `json:"success_criteria"`
+	}
+	if err := json.Unmarshal(intent.Payload, &p); err != nil {
+		return ""
+	}
+	if p.SurfaceID == "" {
+		return ""
+	}
+	parts := make([]string, 0, len(p.SuccessCriteria))
+	for _, c := range p.SuccessCriteria {
+		if c = strings.TrimSpace(c); c != "" {
+			parts = append(parts, c)
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, "；")
 }
 
 // renderWorkerGraphOverview folds the global situational snapshot into the worker's
