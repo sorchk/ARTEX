@@ -1319,12 +1319,17 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
-		// 漏洞知识包 → 能力台账（阶段 5 块 3）：漏洞来自某条利用面意图、且 worker
-		// 引用了该利用面的成功判据时，把这条利用面要求的能力写进台账，让下一轮
-		// 判定层解锁更深的利用面。
+		// 漏洞知识包 → 能力台账（阶段 5 块 3）：漏洞来自某条利用面意图时，把这条
+		// 利用面要求的能力写进台账，让下一轮判定层解锁更深的利用面。
+		//
+		// 这里只判总开关，不判 successCriteria 是否为空 —— 判据的核对（含「没
+		// 引用判据但仍授予」的宽松路径与「引用了却抄错」的拒绝路径）全部在
+		// grantFromRecordedFinding 内部。曾经在这里加 `successCriteria != ""`
+		// 守卫，结果 worker 不填判据时宽松授予路径根本进不来，cap_grants 永远
+		// 0 行（真机 task 357 复现：finding 有 surface 意图归因但台账空）。
 		//
 		// 授予失败只记日志：漏洞已经记上了，不能因为台账写失败而丢漏洞。
-		if t.knowledgeEnabled && successCriteria != "" {
+		if t.knowledgeEnabled {
 			// 意图 id 缺省时用 worker 正在执行的那条意图（与 notifyFinding 同源）：
 			// 模型漏填 intent_id 不该让闭环断掉。
 			grantIntent := input.IntentID
