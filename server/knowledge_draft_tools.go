@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/Autumn-27/artex/config"
+	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -151,9 +152,14 @@ func (s *Server) toolKnowledgePackRead() actool.CoreTool {
 // The target is always <PACK_ROOT>/.drafts/<product>/<path> — the draft
 // directory is built by draftDirFor (server/knowledge_drafts.go), which already
 // validates the product name and keeps the directory inside the pack.
+//
+// The write also registers (or reuses) the matching knowledge_drafts row, so
+// the result carries a draft_id that can be handed to
+// POST /api/knowledge/drafts/{id}/validate — the file and the row are created
+// together, never one without the other.
 func (s *Server) toolKnowledgeDraftWrite() actool.CoreTool {
 	return wrTool("knowledge_draft_write",
-		"写入漏洞知识包草稿文件。只能写 <PACK_ROOT>/.drafts/<产品>/ 下的 "+strings.Join(adoptableFileNames, " / ")+"，不能写其它路径、其它文件名，也不能写子目录。",
+		"写入漏洞知识包草稿文件。只能写 <PACK_ROOT>/.drafts/<产品>/ 下的 "+strings.Join(adoptableFileNames, " / ")+"，不能写其它路径、其它文件名，也不能写子目录。返回值里的 draft_id 是这次草稿的 id，可以直接用来触发校验。",
 		objSchema(map[string]any{
 			"product": strParam("产品目录名，例如 weblogic"),
 			"path":    strParam("草稿文件名，只允许 " + strings.Join(adoptableFileNames, " / ")),
@@ -180,7 +186,8 @@ func (s *Server) toolKnowledgeDraftWrite() actool.CoreTool {
 			if len(a.Content) > knowledgeDraftMaxBytes {
 				return toolErrf("内容过大（%d 字节，上限 %d）", len(a.Content), knowledgeDraftMaxBytes), nil
 			}
-			dir, err := draftDirFor(root, strings.TrimSpace(a.Product))
+			product := strings.TrimSpace(a.Product)
+			dir, err := draftDirFor(root, product)
 			if err != nil {
 				return toolErrf("%s", err.Error()), nil
 			}
@@ -188,18 +195,84 @@ func (s *Server) toolKnowledgeDraftWrite() actool.CoreTool {
 			if err != nil {
 				return toolErrf("%s", err.Error()), nil
 			}
+			// Task 11 的端到端集成：写盘之前先保证库里有一行对应的草稿。
+			// 少了这行，后面的 POST /api/knowledge/drafts/{id}/validate 按 id
+			// 查不到这个草稿，「写 → 校验 → 采纳」这条链会在第一步断掉。
+			draftID, err := s.ensureDraftRowForProduct(product, dir)
+			if err != nil {
+				return toolErrf("登记草稿行失败: %s", err.Error()), nil
+			}
 			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 				return toolErrf("创建草稿目录失败: %s", err.Error()), nil
 			}
 			if err := os.WriteFile(full, []byte(a.Content), 0o644); err != nil {
 				return toolErrf("写入失败: %s", err.Error()), nil
 			}
-			return jsonResult(map[string]any{
-				"product": strings.TrimSpace(a.Product),
+			out := map[string]any{
+				"product": product,
 				"path":    name,
 				"bytes":   len(a.Content),
-			})
+				"dir":     dir,
+			}
+			// 没有 PG 时不登记，也就没有 draft_id —— 写盘本身照做。
+			if draftID != "" {
+				out["draft_id"] = draftID
+			}
+			return jsonResult(out)
 		})
+}
+
+// ensureDraftRowForProduct 保证产品在库里有一行对应的草稿，返回草稿 id。
+//
+// Task 11 的端到端集成：knowledge_draft_write 原本只往磁盘写文件，库里没有
+// knowledge_drafts 行，于是后续按 id 校验/采纳时根本查不到这个草稿。
+//
+// 复用规则（同一产品 = 同一个草稿目录）：
+//
+//   - 已有 editing 行 ⇒ 直接复用它的 id（不要每次写盘都新建一行，否则库里会
+//     堆出一串同产品的空草稿行）；
+//   - 已有其它状态的行（validated / adopted）⇒ 复用这一行但把状态打回
+//     editing：内容变了必须重新校验，否则旧报告会被当成新内容的报告；
+//   - 目录对不上（PACK_ROOT 换过）⇒ 新建一行。
+//
+// 没有 PG（例如纯单元测试里的 &Server{}）时返回空 id：写盘照做，只是不登记。
+func (s *Server) ensureDraftRowForProduct(product, draftDir string) (string, error) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return "", nil
+	}
+	pg := s.m.pg
+	drafts, err := pg.ListKnowledgeDrafts(200)
+	if err != nil {
+		return "", err
+	}
+	for _, dr := range drafts {
+		if dr.Product != product || dr.Dir != draftDir {
+			continue
+		}
+		if dr.Status == "discarded" {
+			continue
+		}
+		if dr.Status != "editing" {
+			// 复用这一行，但把状态打回 editing：改过内容就得重新校验。
+			if err := pg.UpdateKnowledgeDraft(dr.ID, "editing", ""); err != nil {
+				return "", err
+			}
+		}
+		return dr.ID, nil
+	}
+	id, err := draftIDFor(pg, product)
+	if err != nil {
+		return "", err
+	}
+	if err := pg.CreateKnowledgeDraft(db.KnowledgeDraft{
+		ID:      id,
+		Product: product,
+		Status:  "editing",
+		Dir:     draftDir,
+	}); err != nil {
+		return "", err
+	}
+	return id, nil
 }
 
 // toolKnowledgeDraftList lists the files of one product's draft directory.

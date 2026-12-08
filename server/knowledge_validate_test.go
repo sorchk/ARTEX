@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"net/http"
@@ -8,10 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 // 漏洞知识包 Task 11：服务端校验动作与草稿采纳的测试。
@@ -577,6 +580,205 @@ func TestAdoptRefusesValidatedDraftWithFailedReport(t *testing.T) {
 		t.Fatalf("product playbook.yaml = %q, want %q", got, "original")
 	}
 	assertNoBackup(t, packRoot, "vadopt6")
+}
+
+// ---------------------------------------------------------------------------
+// Task 11 的 C 段：端到端集成——写草稿的工具必须同时登记库里的草稿行。
+//
+// knowledge_draft_write 原本只往磁盘写文件，库里没有 knowledge_drafts 行；
+// 于是 POST /api/knowledge/drafts/{id}/validate 按 id 查不到这个草稿，
+// 「写 → 校验 → 采纳」这条链在第一步就断了。
+// ---------------------------------------------------------------------------
+
+// draftToolShared 让本文件的工具用例共用**一套**最小服务：工具要写库行。
+// 整包测试里几十个用例各自开池、池子又从不关闭，很容易把 PG 的
+// max_connections 顶穿（too many clients）——所以这里只开一个 2 连接的池，
+// HTTP 那侧复用 Task 10 已经建好的共享服务，不再另开。
+var draftToolShared struct {
+	once sync.Once
+	s    *Server
+	pg   *db.DB
+	err  error
+}
+
+// draftToolEnv 返回共享的 *Server（供 knowledgeDraftTools 用）与底层 PG 连接。
+func draftToolEnv(t *testing.T) (*Server, *db.DB) {
+	t.Helper()
+	draftToolShared.once.Do(func() {
+		dsn, _, err := db.DSN()
+		if err != nil {
+			draftToolShared.err = err
+			return
+		}
+		pg, err := db.Open(dsn)
+		if err != nil {
+			draftToolShared.err = err
+			return
+		}
+		// 只留 2 条连接：这个池在整包测试里活得最久，别让它抢别人的连接。
+		pg.DB.SetMaxOpenConns(2)
+		pg.DB.SetMaxIdleConns(2)
+		draftToolShared.pg = pg
+		draftToolShared.s = &Server{m: &Manager{pg: pg}}
+	})
+	if draftToolShared.err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", draftToolShared.err)
+	}
+	return draftToolShared.s, draftToolShared.pg
+}
+
+// pickKnowledgeTool 从工具集里挑出指定名字的工具。
+func pickKnowledgeTool(t *testing.T, tools []actool.CoreTool, name string) actool.CoreTool {
+	t.Helper()
+	for _, tl := range tools {
+		if tl.Name() == name {
+			return tl
+		}
+	}
+	names := make([]string, 0, len(tools))
+	for _, tl := range tools {
+		names = append(names, tl.Name())
+	}
+	t.Fatalf("tool %q not found in %v", name, names)
+	return nil
+}
+
+// TestKnowledgeDraftWriteRegistersDraftRow 守住 Task 11 的 C 段端到端缺口：
+// knowledge_draft_write 写完盘必须同时在库里登记一行草稿，并把 draft_id 与
+// 草稿目录放进返回值——否则后续 POST /api/knowledge/drafts/{id}/validate 按 id
+// 根本查不到这个草稿，整条「写→校验→采纳」链在第一步就断了。
+func TestKnowledgeDraftWriteRegistersDraftRow(t *testing.T) {
+	s, pg := draftToolEnv(t)
+	// HTTP 侧复用 Task 10 的共享服务；packRoot 由 draftTestEnv 顺带设好
+	// ARTEX_KNOWLEDGE_DIR（工具与校验器都按它取路径）。
+	h, tok, packRoot := draftTestEnv(t)
+	writeFakeValidator(t, packRoot, fakeValidatorOKScript)
+
+	tl := pickKnowledgeTool(t, s.knowledgeDraftTools(), "knowledge_draft_write")
+	in, err := json.Marshal(map[string]string{
+		"product": "vtool1",
+		"path":    "playbook.yaml",
+		"content": "id: vtool1\n",
+	})
+	if err != nil {
+		t.Fatalf("marshal args: %v", err)
+	}
+	res, err := tl.Call(context.Background(), in, nil)
+	if err != nil {
+		t.Fatalf("draft_write hard error: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("draft_write should succeed: %s", res.Flatten())
+	}
+	var out struct {
+		Product string `json:"product"`
+		Path    string `json:"path"`
+		DraftID string `json:"draft_id"`
+		Dir     string `json:"dir"`
+	}
+	if err := json.Unmarshal([]byte(res.Flatten()), &out); err != nil {
+		t.Fatalf("decode draft_write result: %v (raw %s)", err, res.Flatten())
+	}
+	if out.DraftID == "" {
+		t.Fatalf("draft_write result must carry a non-empty draft_id: %s", res.Flatten())
+	}
+	// 库是共用的，别把这一行留在里面。
+	t.Cleanup(func() { _ = pg.DeleteKnowledgeDraft(out.DraftID) })
+	wantDir, err := draftDirFor(packRoot, "vtool1")
+	if err != nil {
+		t.Fatalf("draftDirFor: %v", err)
+	}
+	if out.Dir != wantDir {
+		t.Fatalf("draft_write dir = %q, want %q", out.Dir, wantDir)
+	}
+
+	// 库里必须能按 draft_id 查到这一行。
+	row, ok, err := pg.GetKnowledgeDraft(out.DraftID)
+	if err != nil {
+		t.Fatalf("GetKnowledgeDraft(%q): %v", out.DraftID, err)
+	}
+	if !ok {
+		t.Fatalf("draft row %q not found in knowledge_drafts", out.DraftID)
+	}
+	if row.Product != "vtool1" {
+		t.Fatalf("draft row product = %q, want %q", row.Product, "vtool1")
+	}
+	if row.Status != "editing" {
+		t.Fatalf("draft row status = %q, want %q", row.Status, "editing")
+	}
+	if row.Dir != wantDir {
+		t.Fatalf("draft row dir = %q, want %q", row.Dir, wantDir)
+	}
+
+	// 端到端：拿这个 draft_id 去校验，必须能查到并返回 200。
+	code, body := draftDo(t, h, tok, "POST", "/api/knowledge/drafts/"+out.DraftID+"/validate", nil)
+	if code != 200 {
+		t.Fatalf("validate draft %q: status = %d, want 200 (body %s)", out.DraftID, code, body)
+	}
+}
+
+// TestKnowledgeDraftWriteReusesExistingDraftRow 守住「不要每次写盘都新建一行」：
+// 同一产品连续写两次草稿，库里应只有一行 editing 草稿，第二次复用同一个
+// draft_id——否则库里会堆出一串同产品的空草稿行。
+func TestKnowledgeDraftWriteReusesExistingDraftRow(t *testing.T) {
+	s, pg := draftToolEnv(t)
+	_, _, packRoot := draftTestEnv(t)
+
+	tl := pickKnowledgeTool(t, s.knowledgeDraftTools(), "knowledge_draft_write")
+	call := func(content string) string {
+		t.Helper()
+		in, err := json.Marshal(map[string]string{
+			"product": "vtool2",
+			"path":    "playbook.yaml",
+			"content": content,
+		})
+		if err != nil {
+			t.Fatalf("marshal args: %v", err)
+		}
+		res, err := tl.Call(context.Background(), in, nil)
+		if err != nil {
+			t.Fatalf("draft_write hard error: %v", err)
+		}
+		if res.IsError {
+			t.Fatalf("draft_write should succeed: %s", res.Flatten())
+		}
+		var out struct {
+			DraftID string `json:"draft_id"`
+		}
+		if err := json.Unmarshal([]byte(res.Flatten()), &out); err != nil {
+			t.Fatalf("decode draft_write result: %v (raw %s)", err, res.Flatten())
+		}
+		if out.DraftID == "" {
+			t.Fatalf("draft_write result must carry a non-empty draft_id: %s", res.Flatten())
+		}
+		return out.DraftID
+	}
+
+	first := call("id: vtool2\n")
+	second := call("id: vtool2-v2\n")
+	if first != second {
+		t.Fatalf("second write must reuse the same draft row, got %q then %q", first, second)
+	}
+	// 库是共用的，别把这一行留在里面。
+	t.Cleanup(func() { _ = pg.DeleteKnowledgeDraft(first) })
+	wantDir, err := draftDirFor(packRoot, "vtool2")
+	if err != nil {
+		t.Fatalf("draftDirFor: %v", err)
+	}
+	// 只数本次这个草稿目录下的行：库是共享的，别的 PACK_ROOT 留下的历史行不算。
+	rows, err := pg.ListKnowledgeDrafts(200)
+	if err != nil {
+		t.Fatalf("ListKnowledgeDrafts: %v", err)
+	}
+	n := 0
+	for _, r := range rows {
+		if r.Product == "vtool2" && r.Dir == wantDir {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("draft rows for product vtool2 in %s = %d, want 1", wantDir, n)
+	}
 }
 
 // assertNoBackup 断言 .drafts 下没有某个产品的备份目录。
