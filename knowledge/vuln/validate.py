@@ -44,7 +44,7 @@ CHECKS.md，再改本实现与数据。
         区间含非数字后缀 [warn]
     21. probe_group 引用必须存在                                              [error]
 
-分层布局（`<product>/playbook.yaml` 存在即启用）另有 4 项，只在分层模式下运行：
+分层布局（`<product>/playbook.yaml` 存在即启用）另有 5 项（22–26），只在分层模式下运行：
     22. 覆盖声明缺失：产品覆盖文件里与基线不同的条目必须在 overrides 里声明 id +
         非空 reason；未声明＝手滑漂移，报错并拒绝该产品包                    [error]
     23. 覆盖影响面：被覆盖的能力若被声明方以外的产品引用（entry.requires/grants、
@@ -54,7 +54,11 @@ CHECKS.md，再改本实现与数据。
                                                                           [error]
     25. 产品身份唯一口径：产品目录名必须与 playbook 的 product 字段完全一致
         （大小写敏感、不归一化），不一致＝报错并拒绝该产品包              [error]
-老布局（`--layout legacy`）不跑 22–25，输出与引入分层支持之前逐字节一致。
+    26. entry 证据字段（sources）：entry 至少 1 条证据来源；每条 source 的 url 非空、
+        kind 在 vendor_advisory/cve_db/blog/poc_repo 之内、fetched_at 可解析为
+        ISO8601；缺 verified: true 只告警（待核）。完全没写 sources 键只告警
+        （迁移期口径：存量基线 entry 还没有这个字段）                       [error/warn]
+老布局（`--layout legacy`）不跑 22–26，输出与引入分层支持之前逐字节一致。
 
 退出码: 0 = 全通过；1 = 有错误（--strict 时有警告也算）；2 = 用法/环境问题。
 """
@@ -62,6 +66,7 @@ CHECKS.md，再改本实现与数据。
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import re
 import sys
@@ -136,6 +141,20 @@ LAYERED_CHECK_COUNTERS = (
     "override_undeclared",  # 22 覆盖声明缺失
     "override_impact",  # 23 覆盖影响面
     "private_cap_shared",  # 24 私有能力跨产品引用
+    "missing_evidence",  # 26 entry 证据字段（sources）证据不足
+)
+
+# 检查 26：证据来源类型白名单。必须与 Go 侧 `EntrySource.Kind` 的取值同口径
+# （surface/knowledge 的 EntrySource 定义里也是这四个值）。
+SOURCE_KINDS = ("vendor_advisory", "cve_db", "blog", "poc_repo")
+
+# 检查 26：`fetched_at` 必须是 ISO8601。刻意只认 `YYYY-MM-DD` 与带时间的写法 ——
+# Python 3.11+ 的 `date.fromisoformat` 会接受 `20260115` 这类基本格式，所以这里
+# 自己卡正则，再交给 `date.fromisoformat` 验「日历上真的存在这一天」。
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ISO_TIME_RE = re.compile(
+    r"^(?P<h>\d{2}):(?P<m>\d{2})(?::(?P<s>\d{2})(?:\.\d+)?)?"
+    r"(?P<tz>Z|z|[+-]\d{2}:?\d{2})?$"
 )
 
 
@@ -1251,6 +1270,120 @@ def check_probe_group(playbooks: list[dict], rep: Report) -> None:
         rep.error("playbooks:check_probe_group", f"检查执行异常: {exc}")
 
 
+def _is_iso8601(value: object) -> bool:
+    """能否解析为 ISO8601 日期/日期时间。
+
+    接受：`2026-01-15`、`2026-01-15T10:00:00Z`、`2026-01-15T10:00:00+08:00`、
+    `2026-01-15 10:00:00.123`。拒绝：`2026/01/15`、`20260115`、`2026-13-45`、
+    `昨天`、空串、非字符串。
+    """
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text:
+        return False
+    parts = re.split(r"[T ]", text, maxsplit=1)
+    date_part = parts[0]
+    if not _ISO_DATE_RE.match(date_part):
+        return False
+    try:
+        datetime.date.fromisoformat(date_part)
+    except ValueError:
+        return False
+    if len(parts) == 1:
+        return True
+    m = _ISO_TIME_RE.match(parts[1])
+    if not m:
+        return False
+    if int(m.group("h")) > 23 or int(m.group("m")) > 59:
+        return False
+    if m.group("s") is not None and int(m.group("s")) > 59:
+        return False
+    return True
+
+
+def check_entry_sources(scoped_playbooks: list[tuple[Path, dict]], rep: Report) -> None:
+    """检查 26：entry 证据字段（sources）。口径见 CHECKS.md §15。
+
+    分层布局下每条 entry 都应给出可核对的证据来源（Go 侧 `Entry.Sources []EntrySource`）：
+
+      - `sources` 至少 1 条。**完全没写 `sources` 键** ⇒ 告警（迁移期口径：存量
+        基线包里的 entry 都还没有这个字段，判错会把基线包判为不合法）；写了
+        `sources` 却是空列表 / 非列表 ⇒ 错误。
+      - 每条 source 的 `url` 必须非空 ⇒ 错误。
+      - `kind` 必须在 vendor_advisory / cve_db / blog / poc_repo 之内 ⇒ 错误。
+      - `fetched_at` 必须能解析为 ISO8601 ⇒ 错误。
+      - 缺 `verified: true` ⇒ 告警（待核），不报错 —— 证据在，但还没核对过。
+
+    计数键 `missing_evidence`：**每条 entry 记一次**（一条 entry 里多个字段同时
+    不合规也只记 1），用于数据侧核对「还差多少条证据」。
+    """
+    try:
+        for path, data in scoped_playbooks:
+            if not isinstance(data, dict):
+                continue
+            entries = data.get("entries")
+            if not isinstance(entries, list):
+                continue
+            for idx, entry in enumerate(entries):
+                if not isinstance(entry, dict):
+                    continue
+                where = f"{_where(path)}#entries[{idx}]"
+                if "sources" not in entry:
+                    rep.warn(
+                        where,
+                        "缺少证据来源（sources）：entry 必须给出可核对的来源 URL 与检索日期",
+                    )
+                    rep.count("missing_evidence")
+                    continue
+                sources = entry.get("sources")
+                if not isinstance(sources, list) or not sources:
+                    rep.error(
+                        where,
+                        "sources 必须是非空列表（至少 1 条证据来源：url / kind / "
+                        "fetched_at / verified）",
+                    )
+                    rep.count("missing_evidence")
+                    continue
+                broken = False
+                for sidx, source in enumerate(sources):
+                    sw = f"{where}.sources[{sidx}]"
+                    if not isinstance(source, dict):
+                        rep.error(sw, "每条证据来源必须是 mapping")
+                        broken = True
+                        continue
+                    url = source.get("url")
+                    if not isinstance(url, str) or not url.strip():
+                        rep.error(sw, "证据来源缺少 url（或 url 为空）")
+                        broken = True
+                    kind = source.get("kind")
+                    if kind not in SOURCE_KINDS:
+                        rep.error(
+                            sw,
+                            f"证据来源 kind 必须是 {' / '.join(SOURCE_KINDS)} 之一，"
+                            f"得到 {kind!r}",
+                        )
+                        broken = True
+                    fetched_at = source.get("fetched_at")
+                    if not _is_iso8601(fetched_at):
+                        rep.error(
+                            sw,
+                            f"证据来源 fetched_at 必须是 ISO8601 时间，得到 {fetched_at!r}",
+                        )
+                        broken = True
+                    if source.get("verified") is not True:
+                        rep.warn(
+                            sw,
+                            "证据来源尚未核验（缺 verified: true）—— 待核，"
+                            "采纳前请人工核对来源与检索日期",
+                        )
+                        broken = True
+                if broken:
+                    rep.count("missing_evidence")
+    except Exception as exc:  # noqa: BLE001
+        rep.error("playbooks:check_entry_sources", f"检查执行异常: {exc}")
+
+
 # =====================================================================
 # 版本区间解析（区分开闭区间，见 CHECKS.md §7）
 # =====================================================================
@@ -2123,6 +2256,10 @@ def _validate_layered(root: Path, base_root: Path, strict: bool = False) -> Repo
     refs: dict[str, set[str]] = {product: set() for product in products}
     tech_refs: dict[str, set[str]] = {product: set() for product in products}
     playbook_objs: list[dict] = []
+    # 检查 26 要按 entry 定位（`<产品>/playbook.yaml#entries[i].sources[j]`），
+    # 所以额外留一份「路径 + playbook 数据」；与 playbook_objs 走同一批对象，
+    # 不再单独扫一遍目录。
+    pb_scoped: list[tuple[Path, dict]] = []
     pb_entries: dict[str, set[str]] = {}
     pb_entry_info: dict[tuple[str, str], dict] = {}
     sig_files: list[tuple[Path, dict]] = []
@@ -2132,9 +2269,11 @@ def _validate_layered(root: Path, base_root: Path, strict: bool = False) -> Repo
     cve_index: dict = {}
     total_entries = 0
 
-    def _register_playbook(product: str, data: dict) -> None:
+    def _register_playbook(product: str, data: dict, path: Path | None = None) -> None:
         nonlocal total_entries
         playbook_objs.append(data)
+        if path is not None:
+            pb_scoped.append((path, data))
         total_entries += len(data.get("entries") or [])
         inner = data.get("product") or product
         pb_entries.setdefault(inner, set())
@@ -2188,7 +2327,7 @@ def _validate_layered(root: Path, base_root: Path, strict: bool = False) -> Repo
         check_playbook(pb_path, caps_for_product, rep, dir_name=prod_dir.name)
         pb_data = _read_yaml_quiet(pb_path)
         if pb_data:
-            _register_playbook(product, pb_data)
+            _register_playbook(product, pb_data, pb_path)
 
         _register_signals(prod_dir / "signals.yaml", caps_for_product, owner=product)
 
@@ -2224,6 +2363,9 @@ def _validate_layered(root: Path, base_root: Path, strict: bool = False) -> Repo
     check_grants_support(playbook_objs, rep)  # 19
     check_version_ranges(playbook_objs, cve_index, rep)  # 20
     check_probe_group(playbook_objs, rep)  # 21
+    # 检查 26：entry 证据字段（sources）—— 与 14–21 走同一批 playbook 对象，
+    # 只在这里再按 entry 走一遍，不再单独扫目录。
+    check_entry_sources(pb_scoped, rep)  # 26
 
     # implies 环在合表后一次性查，但只报「基线图里没有的」环：基线自身的环已经由
     # check_capabilities 报过，这里再报一遍会把错误计数翻倍（I3）。
@@ -2310,6 +2452,7 @@ def _print_report(rep: Report, layered: bool) -> None:
             f"覆盖未声明 {c['override_undeclared']} 条 / 覆盖影响面 {c['override_impact']} 条 / "
             f"私有能力跨产品 {c['private_cap_shared']} 条"
         )
+        print(f"证据不足（检查 26） {c['missing_evidence']} 条")
     if c["precond_cycle"] == 0:
         print(
             "提示：检查 15 只能抓「直接循环」（唯一授予来源是自身 grants）；"

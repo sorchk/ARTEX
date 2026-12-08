@@ -1,6 +1,6 @@
 ---
 name: vuln-knowledge-authoring
-description: 编写或修改 ARTEX 漏洞知识包（knowledge/vuln/ 下的 capabilities.yaml、signals.yaml、<产品>/playbook.yaml、<产品>/vulns.jsonl）时加载。约束写出的知识包既过 validate.py --strict，又真能在渗透测试中「落能力」——覆盖能力词表纪律、signals 正则与否定守卫、playbook 前置与 grants 闭环、版本线串位等查不出的语义坑。用户要求加产品/漏洞知识、写利用面、补 signals 规则、登记 CVE、扩充能力词表时使用。
+description: 编写或修改 ARTEX 漏洞知识包（knowledge/vuln/ 下的 capabilities.yaml、signals.yaml、<产品>/playbook.yaml、<产品>/vulns.jsonl）时加载。约束写出的知识包既过服务端校验（零 error），又真能在渗透测试中「落能力」——覆盖能力词表纪律、signals 正则与否定守卫、playbook 前置与 grants 闭环、entry 证据来源、版本线串位等查不出的语义坑。用户要求加产品/漏洞知识、写利用面、补 signals 规则、登记 CVE、扩充能力词表时使用。
 whenToUse: 需要改动 knowledge/vuln/ 下任何数据文件时；需要新增产品指纹（techs）、判定信号（caps）、利用面（playbook entry）、漏洞快照（jsonl）时；排查知识包「校验能过但落不了能力」时。
 ---
 
@@ -78,6 +78,17 @@ whenToUse: 需要改动 knowledge/vuln/ 下任何数据文件时；需要新增�
 4. **不要把本次任务的目标写进知识包。** 知识包写通用规则与通用利用面；
    具体目标的 IP、端口、路径、版本写在 fact / finding 里，不写在知识包里。
 
+5. **本 agent 没有 Bash，不能执行任何命令。** 不能跑 `python3`、不能跑 `bash`、
+   不能 cat/grep、不能自己起进程。因此：
+   - **写**只走 `knowledge_draft_write`（只能写 `<PACK_ROOT>/.drafts/<产品>/` 下的
+     `playbook.yaml` / `vulns.jsonl` / `capabilities.yaml` / `signals.yaml`）；
+   - **读基线**只走 `knowledge_pack_read`；
+   - **看草稿**只走 `knowledge_draft_list`；
+   - **校验**只走服务端接口 `POST /api/knowledge/drafts/{id}/validate`。
+   - `scripts/validate_pack.sh` / `scripts/sync_pack.sh` 是**给人用**的脚本（离线环境、
+     维护者刷新副本时用），**不是**本 agent 的工具；不要在回答里建议用户去跑它们来替代
+     服务端校验，也不要假装自己跑过。
+
 ---
 
 ## 0.1 依赖与定位（技能自带副本，但知识包数据不在技能里）
@@ -88,7 +99,7 @@ skills/vuln-knowledge-authoring/
 ├── references/CHECKS.md     # ← knowledge/vuln/CHECKS.md  的只读副本（口径）
 ├── scripts/validate.py      # ← knowledge/vuln/validate.py 的只读副本（实现）
 ├── scripts/pack_root.sh     # 知识包根目录解析（与 config.KnowledgeDir() 同序）
-├── scripts/validate_pack.sh # 校验入口：定位 PACK_ROOT → 跑副本 → 显式传 --dir
+├── scripts/validate_pack.sh # 人工/离线兜底：优先服务端接口，回退跑副本（显式传 --dir/--base）
 └── scripts/sync_pack.sh     # 维护者工具：规范源 → 副本（--check 只查漂移不写入）
 ```
 
@@ -108,17 +119,31 @@ skills/vuln-knowledge-authoring/
 2. `config.json` 的 `knowledge_dir` 字段
 3. `<BaseDir>/knowledge/vuln`（BaseDir = 二进制/项目根，即技能目录的上两级）
 
-**校验命令**（不要用仓库相对路径——worker 的工作目录不是仓库根）：
+**校验（服务端接口 —— 本 agent 唯一可用的校验方式）**：
 
-```bash
+```
+POST /api/knowledge/drafts/{id}/validate
+```
+
+服务端在**知识包自己的目录**里跑校验器（规范源 `<PACK_ROOT>/validate.py`，或技能内的只读副本），
+把 errors / warnings 回传给你：
+
+- **零 error** → 可以交给用户采纳；
+- **有 error** → 按 `CHECKS.md` 的口径**改数据**，再请求一次校验；
+- **warning** → 逐条读一遍：要么补数据，要么在交付说明里解释为什么可以接受。
+  **不要**为了压 warning 数字去改数据（`CHECKS.md` §0 有明确告诫）。
+
+请求校验时的草稿 id 用 `knowledge_draft_list` 拿到的那个 id。
+
+**离线 / 人工兜底**（给有 shell 权限的人用，**不是**本 agent 的流程）：
+
+```
 bash "${SKILL_DIR}/scripts/validate_pack.sh"
 ```
 
-`${SKILL_DIR}` 由 harness 在注入技能时展开成技能目录的绝对路径；等价手写法是
-`bash skills/vuln-knowledge-authoring/scripts/validate_pack.sh`。
-该脚本等价于 `python3 <PACK_ROOT>/validate.py --strict --dir <PACK_ROOT>`，
-但会自己解析 PACK_ROOT 并显式传 `--dir`（`validate.py` 的 `--dir` 默认值是 CWD 相对的
-`knowledge/vuln`，不在仓库根执行直接 exit=2）。想看 warn 而不被它挡住时加 `--no-strict`。
+该脚本优先调服务端接口；拿不到 JWT / 接口未就绪时回退到
+`python3 <PACK_ROOT>/validate.py --dir <draft> --base <PACK_ROOT> --strict`。
+`${SKILL_DIR}` 由 harness 在注入技能时展开成技能目录的绝对路径。
 
 **知识包没装时**：脚本 exit=2 并打印处理方式。此时**停止并报告**，不要猜路径、不要改校验器、
 不要从别处拷一份数据来凑。
@@ -143,7 +168,7 @@ knowledge/vuln/
 └── __pycache__/               # 同上
 ```
 
-**四条硬纪律**：
+**五条硬纪律**：
 
 1. **目录名 == playbook 的 `product` 字段值**（大小写敏感，不归一化）。加载器拿目录名当产品键，
    两者不一致会让利用面归属与覆盖文件查找错位；**不一致会被拒绝**（加载器记
@@ -154,6 +179,9 @@ knowledge/vuln/
 4. **产品目录里的 `capabilities.yaml` / `signals.yaml` 是「覆盖」，不是「另起一套」**：
    文件里出现的条目替换基线里的同 id 条目；基线里没有的 id = 该产品的**私有能力**；
    文件里没提到的基线能力**照常继承**。覆盖必须声明（校验项 22–24，见 `CHECKS.md` §11–13）。
+5. **每条利用面都要有证据来源（校验项 26，见 `CHECKS.md` §15）**：
+   `entries[].sources` 至少 1 条，每条含非空 `url`、合法 `kind`、ISO8601 的 `fetched_at`；
+   `verified: true` 表示**人工核对过原文**，没核对就写 `false`（只告警）。
 
 **覆盖声明的最小写法**：
 
@@ -180,25 +208,54 @@ capabilities:
 
 ---
 
-## 1. 五步顺序（不可跳步）
+## 1. 写作流程（六步，工具驱动 —— 本 agent 没有 Bash）
+
+**先说清楚前提**：**本 agent 没有 Bash，不能执行任何命令** —— 不能跑 `python3`、不能跑
+`bash`、不能 cat/grep、不能自己起进程。所有落盘与校验都只能走**工具**：
+
+| 用途 | 工具 | 说明 |
+|---|---|---|
+| 读基线词表 | `knowledge_pack_read` | 读 `capabilities.yaml` / `signals.yaml` 等基线内容，用来对齐 id、scope、已有能力 |
+| 写草稿 | `knowledge_draft_write` | **唯一**的写入口；只能写 `<PACK_ROOT>/.drafts/<产品>/` 下的 `playbook.yaml` / `vulns.jsonl` / `capabilities.yaml` / `signals.yaml` |
+| 看草稿 | `knowledge_draft_list` | 列出当前草稿（哪些产品、哪些文件、行数），确认上一轮写进去了 |
+| 请求校验 | `POST /api/knowledge/drafts/{id}/validate` | 让服务端跑校验器并回传 errors / warnings |
 
 顺序即依赖。跳步的典型症状是「校验报引用了不存在的 id」。
 
-| 步 | 动作 | 落在哪个文件 | 完成标志 |
-|---|---|---|---|
-| 1 | **认产品**：产品指纹与版本提取规则 | `signals.yaml` → `techs[]`（或 `<产品>/signals.yaml`） | `name_patterns` 能认出该产品；`version_patterns` 能提取**三段**版本 |
-| 2 | **认能力**：把新出现的能力形态登记进词表 | `capabilities.yaml` → `capabilities[]`（或 `<产品>/capabilities.yaml`） | 每条新能力都有 `granted_by`（怎么被一条事实证实）与合法 `scopes` |
-| 3 | **写利用面**：可打的面、前置、探测步骤、授予什么 | `<产品>/playbook.yaml` → `entries[]` | `requires` 全部可获得、无循环；`grants` 每条都有 probe 支撑 |
-| 4 | **登记漏洞**：CVE 与版本区间的归属 | `<产品>/vulns.jsonl` | 每行一个 CVE 对象；`affected_versions` 与 entry 区间有交集 |
-| 5 | **校验** | — | `bash "${SKILL_DIR}/scripts/validate_pack.sh"` 零 error |
+| 步 | 动作 | 用什么 | 落在哪个文件 | 完成标志 |
+|---|---|---|---|---|
+| 1 | **读基线**：看清现有能力 id、scope、已有 signals 规则 | `knowledge_pack_read` | —（只读） | 知道新能力该叫什么、挂在哪个 scope |
+| 2 | **认产品与能力**：产品指纹、版本提取规则、新能力登记 | `knowledge_draft_write` | `.drafts/<产品>/signals.yaml`、`.drafts/<产品>/capabilities.yaml` | `name_patterns` 能认出该产品；`version_patterns` 能提取**三段**版本；每条新能力都有 `granted_by` |
+| 3 | **写利用面**：可打的面、前置、探测步骤、授予什么、**证据来源** | `knowledge_draft_write` | `.drafts/<产品>/playbook.yaml` | `requires` 全部可获得、无循环；`grants` 每条都有 probe 支撑；每条 entry 都有 `sources` |
+| 4 | **登记漏洞**：CVE 与版本区间的归属 | `knowledge_draft_write` | `.drafts/<产品>/vulns.jsonl` | 每行一个 CVE 对象；`affected_versions` 与 entry 区间有交集 |
+| 5 | **请求校验** | `POST /api/knowledge/drafts/{id}/validate` | — | 服务端回传 **零 error**；有 error 就按 `CHECKS.md` 修**数据**再重新校验 |
+| 6 | **用户采纳** | 用户操作 | 从草稿落到 `<产品>/` | 由用户决定采纳哪份草稿；**不要**自行把草稿搬进知识包 |
+
+**流程的两条硬要求**（不管流程怎么变，这两条不变）：
+
+1. **证据必须带来源 URL 与检索日期**。每条利用面都要在 `sources` 里写出**打开过的**来源原文地址
+   （`url`）与**检索日期**（`fetched_at`）；核对过原文才写 `verified: true`。
+   只有 URL 没有日期，等于没人能复核这条利用面是从哪来的（校验项 26，见 §4.1.1）。
+2. **引用 CVE 必须核对编号，不得编造**。CVE 号只能来自 NVD / 厂商公告原文；
+   **不许自造编号、不许套用相似编号、不许凭记忆写**。不确定就不写编号
+   （`cves: []`，`summary` 里写明「产品特性被误用，无对应 CVE」），并在交付说明的
+   「不确定项」里列出来。
 
 顺序理由：
 
+- **1 在 2 之前**：先知道词表里已有什么，才知道新能力该叫什么、能不能复用已有 cap。
 - **2 在 3 之前**：先写 playbook 再补词表，会引用到词表里不存在的能力 id。
 - **4 在 5 之前**：交叉引用检查要求 `entry.cves` 已在 jsonl 登记、且 `jsonl.playbook_entry` 指向存在的 entry。
-- **1 在 2 之前**：先知道产品长什么样，才知道要认哪些能力（例：H2 需要区分「JDBC 端口暴露」与「SQL 执行权」）。
+- **5 在 6 之前**：校验不通过的东西不许进知识包。
 
-**可以并行做的是同一产品内的多条 entry**；但同一文件内先写 `requires`/`probe`/`grants`，再补 `evidence_template`/`references`。
+**可以并行做的是同一产品内的多条 entry**；但同一文件内先写 `requires`/`probe`/`grants`/`sources`，再补 `evidence_template`/`references`。
+
+**关于草稿目录**：草稿写在 `<PACK_ROOT>/.drafts/<产品>/` 下（点开头的目录永远是草稿区，不是产品目录）。
+`knowledge_draft_write` 只接受这四个文件名；写别的东西会被工具拒绝 —— 这是有意的护栏，
+不是限制你的表达力。
+
+**关于校验失败**：服务端校验会把 error / warning 回传给你。**改数据，不要改校验器**：
+口径在 `CHECKS.md` 里，改口径是维护者的活。
 
 ---
 
@@ -397,7 +454,29 @@ entries:
     evidence_template: |
       ...
     references: [...]
+    sources:                    # 证据来源（校验项 26），至少 1 条
+      - url: https://…          # 来源原文地址（必填、非空）
+        fetched_at: "2026-01-15"  # 检索日期（ISO8601）
+        kind: vendor_advisory   # vendor_advisory | cve_db | blog | poc_repo
+        verified: true          # 人工核对过原文才写 true；没核对写 false
 ```
+
+### 4.1.1 证据来源 `sources`（校验项 26 —— 机器可查）
+
+**每条 entry 必须给出至少 1 条证据来源**，`sources` 的四个字段一次写全：
+
+| 字段 | 要求 | 写错的后果 |
+|---|---|---|
+| `url` | 必填、非空。指向**来源原文**（厂商公告页 / NVD 条目 / 文章 / PoC 仓库） | error |
+| `kind` | 只能是 `vendor_advisory` / `cve_db` / `blog` / `poc_repo` | error |
+| `fetched_at` | 检索日期，ISO8601（`2026-01-15` 或 `2026-01-15T10:00:00Z`） | error |
+| `verified` | 人工核对过原文才写 `true`；没核对写 `false` 或不写 | warn（待核） |
+
+- **没有 `sources` 键** → warn（待补证据，存量 entry 还没这个字段）；**写了却是空的或不合规** → error。
+- `references` 是给人读的补充链接，**不能替代** `sources` —— 后者才是机器可查的那份。
+- `verified: true` 的前提是**你真的打开过原文**：公告里确实有这条利用面、CVE 号与受影响版本对得上。
+  没核对过就写 `false`：warn 是在提醒你，写假的 `true` 是污染数据。
+- 证据必须带**来源 URL 与检索日期**两样东西：只有 URL 没有日期，半年后没人说得清当时看到的是什么。
 
 ### 4.2 `requires` 纪律
 
@@ -556,29 +635,36 @@ A 成立而 B 不成立 → 这是「产品特性被误用」型发现：**照�
 | 11 | **改 `validate.py` 让校验通过** | 掩盖真问题 | 报告给维护者，SKILL/CHECKS 与实现对齐 |
 | 12 | **为「放行」写超宽区间**（如 `>=0.0.0`） | 版本维度失效 | 区间写不出来就列进「不确定项」 |
 | 13 | **在知识包里写本次任务的具体目标**（IP/端口/真实版本/真实 token） | 知识包是通用知识，不是战果 | 写在 fact / finding 里 |
+| 14 | **凭记忆写 `sources`**（来源 URL、检索日期、来源内容靠编） | 假证据比没证据更坏：它让后来人以为这条利用面有据可依 | 只写打开过的来源；核对过原文才 `verified: true`，没核对写 `false` |
+| 15 | **编造 / 套用相似 CVE 编号** | 编号错了会污染漏洞快照与检索线索 | 只用 NVD / 厂商公告里的原编号；不确定就不写 |
 
 ---
 
 ## 7. 交付前自检
 
-### 7.1 跑校验器
+### 7.1 请求服务端校验
 
-```bash
-bash "${SKILL_DIR}/scripts/validate_pack.sh"
+```
+POST /api/knowledge/drafts/{id}/validate
 ```
 
-- 该脚本等价于 `python3 <PACK_ROOT>/validate.py --strict --dir <PACK_ROOT>`，会自动定位知识包根目录。
-- **必须零 error。** `--strict` 会把 warn 升级为 error，所以**目标就是零输出**。
+（`{id}` 用 `knowledge_draft_list` 拿到的草稿 id。）
+
+- **必须零 error。** 校验回传的 warning 要**逐条读过**：要么补数据，要么在交付说明里解释。
 - 若输出里出现新检查项（14–21：授予来源 / 前置悬空循环 / exclude 必填 / 否定守卫 / 版本正则三段 /
   grants 支撑 / 区间重叠与风格 / probe_group 失效），按 `CHECKS.md` 对应条目修**数据**，
   不要改校验器。
-- 分层布局还多跑三项（22–24：覆盖声明缺失 / 覆盖影响面 / 私有能力跨产品引用）。
-  这三项**只在分层布局下运行**，报错位置形如 `tomcat/capabilities.yaml:capabilities[i]`、
-  `tomcat/playbook.yaml`，按这个路径定位。
+- 分层布局还多跑四项（22–25：覆盖声明缺失 / 覆盖影响面 / 私有能力跨产品引用 / 产品身份唯一口径），
+  以及 26（entry 证据字段 `sources`）。这些**只在分层布局下运行**，报错位置形如
+  `tomcat/capabilities.yaml:capabilities[i]`、`tomcat/playbook.yaml`、`tomcat/playbook.yaml#entries[0].sources[0]`，
+  按这个路径定位。
+- 26 的口径：entry 缺 `sources` 键只告警（待补证据），**写了但不合法**才报错；
+  缺 `verified: true` 也只告警（待核）。详见 `CHECKS.md` §15。
 - 20c（跨 entry 的 surface 区间重叠）会产生一批 warn，CHECKS.md §0 说明这是**正常的真实信号**：
-  不要为了压 warn 数字去改区间数据，也不要改校验器。只看 error 分布时加 `--no-strict`。
+  不要为了压 warn 数字去改区间数据，也不要改校验器。
 - 报错位置形如 `signals.yaml:caps[sig_svc_admin_console].exclude` —— 按这个路径定位。
-- 怀疑技能内副本与规范源不一致时，先跑 `bash "${SKILL_DIR}/scripts/sync_pack.sh" --check`（只查漂移，不写入）。
+- 本 agent 没有 Bash，**不要**建议用 `scripts/validate_pack.sh` 代替服务端校验；
+  那个脚本是给有 shell 权限的人 / 离线环境用的兜底。
 
 ### 7.2 正则在真实措辞上自测（校验器查不出）
 
@@ -587,7 +673,7 @@ bash "${SKILL_DIR}/scripts/validate_pack.sh"
 
 ### 7.3 逐条核对禁止清单
 
-对着 §6 的 13 条逐条打勾，不靠记忆。
+对着 §6 的 15 条逐条打勾，不靠记忆。
 
 ### 7.4 交叉引用自查
 
@@ -616,7 +702,7 @@ bash "${SKILL_DIR}/scripts/validate_pack.sh"
 
 ## 8. 最小示例：一个产品的完整四件套（可直接复制改名）
 
-下面以 **tomcat 的 AJP Ghostcat** 为例，走完 §1 的五步。示例字段全部来自仓库现状
+下面以 **tomcat 的 AJP Ghostcat** 为例，走完 §1 的六步。示例字段全部来自仓库现状
 （`capabilities.yaml` / `signals.yaml` / `tomcat/playbook.yaml` / `tomcat/vulns.jsonl`），
 可复制后改名直接用。
 
@@ -733,6 +819,18 @@ entries:
       - cap: exec.cmd
         scope: host
 
+    # 证据来源（校验项 26）：至少 1 条，url 非空、kind 合法、fetched_at 是 ISO8601。
+    # verified: true 表示「人工打开过原文核对过」；没核对就写 false（只告警）。
+    sources:
+      - url: "https://nvd.nist.gov/vuln/detail/CVE-2019-0232"
+        fetched_at: "2026-01-15"
+        kind: cve_db
+        verified: true
+      - url: "https://github.com/0x727/CVE-2019-0232"
+        fetched_at: "2026-01-15"
+        kind: poc_repo
+        verified: false
+
     evidence_template: |
       AJP 端口: <target_ip>:8009
       Tomcat 版本: <version_or_unknown>
@@ -752,6 +850,8 @@ entries:
 - `grants` 不含 `requires` 用到的能力；每条都在 probe 文本里能找到验证词（校验项 19）。
 - `success_criteria` 两条全真才算成功，其中一条是隔离判据。
 - `evidence_template` 全是占位符，没有真实 secret / 真实响应内容。
+- `sources` 是**机器可查**的那份证据：每条 entry 至少 1 条，四个字段写全；
+  `references` 是给人读的补充链接，不能替代 `sources`。
 
 ### 8.4 漏洞快照（`tomcat/vulns.jsonl`，一行一个 JSON 对象）
 
@@ -781,8 +881,11 @@ tomcat/vulns.jsonl  CVE-2019-0232 ──区间匹配──▶ 候选排队
                               probe s2/s3 成功 ──grants──▶ file.read@host, exec.cmd@host
 ```
 
-改完跑一次：
+改完请求一次服务端校验：
 
-```bash
-bash "${SKILL_DIR}/scripts/validate_pack.sh"
 ```
+POST /api/knowledge/drafts/{id}/validate
+```
+
+（`{id}` 用 `knowledge_draft_list` 拿到的草稿 id。必须零 error；本 agent 没有 Bash，
+不需要也不能自己跑校验脚本。）

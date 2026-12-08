@@ -722,7 +722,7 @@ python3 knowledge/vuln/validate.py --dir knowledge/vuln
 | 20 | 区间问题：20a 同 entry 内区间重叠 error；20b 同 product 在 vulns 混用 `<X` 与 `<=X` warn；20c 同 product 多 entry 区间重叠 warn；非数字后缀 warn | error / warn | playbooks × vulns |
 | 21 | `probe_group` 引用必须存在 | error | playbooks |
 
-### 分层布局新增 4 项（22–25）
+### 分层布局新增 5 项（22–26）
 
 | 编号 | 检查 | 级别 | 数据来源 |
 |---|---|---|---|
@@ -730,8 +730,14 @@ python3 knowledge/vuln/validate.py --dir knowledge/vuln
 | 23 | 覆盖影响面：被覆盖能力的影响面含声明方以外的产品时必须放行（`allow_cross_product: true` + 非空 `reason`） | error | 分层包 × 有效词表 |
 | 24 | 私有能力跨产品引用：产品私有能力只能被声明它的产品引用 | error | 分层包 × 有效词表 |
 | 25 | 产品身份唯一口径：`<产品>/playbook.yaml` 的 `product` 字段必须与目录名完全一致（大小写敏感） | error | 分层包 × 目录名 |
+| 26 | entry 证据字段（`sources`）：至少 1 条来源；每条的 `url` 非空、`kind` 在 `vendor_advisory`/`cve_db`/`blog`/`poc_repo` 之内、`fetched_at` 可解析为 ISO8601 | error / warn | 分层包 × `entries[].sources` |
 
-22–24 只在分层布局下跑，25 同理（老布局无目录名可比）。详见 `CHECKS.md` §11–§14。
+22–24 只在分层布局下跑，25、26 同理（老布局无目录名可比、输出需逐字节不变）。详见 `CHECKS.md` §11–§15。
+
+**26 的迁移期口径**：entry **完全没写 `sources` 键**只告警（待补证据），**写了但不合法**才报错。
+存量基线包的 entry 还没有 `sources` 这个字段（Go 侧这一轮才加），判错等于用一条新检查否掉全部
+存量数据。缺 `verified: true` 的来源同样只告警（待核）—— 证据在、只是还没人工核对过。
+计数键 `missing_evidence`（每条 entry 记一次）。
 
 **14 抓的是「死词表」**：能力词表里躺着一批永远不会被授予的能力，它们让 `requires` 永远判不满足，也让词表看起来比实际能力面大。
 

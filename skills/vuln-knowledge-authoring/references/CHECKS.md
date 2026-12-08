@@ -21,8 +21,8 @@
 | 20 | 区间重叠与开闭区间混用 | error / warn | playbooks × vulns |
 | 21 | `probe_group` 引用必须存在 | error | playbooks |
 
-分层布局（`<product>/playbook.yaml` 存在即自动启用，判定规则见 §11）另有 **4 项**（编号 22–25），
-只在分层模式下生效。老布局（`--layout legacy`）**不跑**这四项，输出与引入分层支持之前逐字节一致。
+分层布局（`<product>/playbook.yaml` 存在即自动启用，判定规则见 §11）另有 **5 项**（编号 22–26），
+只在分层模式下生效。老布局（`--layout legacy`）**不跑**这五项，输出与引入分层支持之前逐字节一致。
 
 | 编号 | 检查 | 级别 | 数据来源 |
 |---|---|---|---|
@@ -30,6 +30,7 @@
 | 23 | 覆盖影响面（被覆盖能力被声明方以外的产品引用） | error | 覆盖文件 × 各产品 playbook / signals |
 | 24 | 私有能力跨产品引用 | error | 各产品有效词表 × 各产品 playbook / signals |
 | 25 | 产品身份唯一口径（产品目录名 == playbook 的 `product` 字段） | error | `<product>/playbook.yaml` × 产品目录名 |
+| 26 | entry 证据字段（`sources`） | error / warn | `<product>/playbook.yaml` 的 `entries[].sources` |
 
 `--strict` 把 warn 升级为 error。**阶段 0 验收线是「零 error」**，warn 允许存在但每条都要有解释。
 
@@ -287,7 +288,7 @@ crypto.hash_crackable → 哈希 / hash / md5 / sha1
 ## 10. 校验器实现约定
 
 - 新检查编号 14–21，函数名 `check_grant_sources` / `check_entry_preconditions` / `check_exclude_present` / `check_negative_guard` / `check_version_pattern` / `check_grants_support` / `check_version_ranges` / `check_probe_group`。
-- 分层布局的检查 22–24 由 `merge_capabilities` / `check_overrides` / `product_effective_table` / `validate_pack` 承担（见 §11–§13）。
+- 分层布局的检查 22–24 由 `merge_capabilities` / `check_overrides` / `product_effective_table` / `validate_pack` 承担（见 §11–§13）。检查 26 由 `check_entry_sources` 承担（见 §15）。
 - 每条检查独立函数，统一签名 `(path_or_obj, rep, ...) -> None`，通过 `rep.error(where, msg)` / `rep.warn(where, msg)` 报告。
 - 报错位置（`where`）必须能定位到具体文件与键路径，例如 `signals.yaml:caps[sig_svc_admin_console].exclude`。
   分层模式下 `where` 用相对 PACK_ROOT（或 `--base`）的路径，例如 `alpha/playbook.yaml#entries[0]`、
@@ -295,6 +296,7 @@ crypto.hash_crackable → 哈希 / hash / md5 / sha1
   老布局保持只写文件名（`playbook.yaml#entries[0]`），输出逐字节不变。
 - 汇总输出末尾追加一行：「授予来源缺失 N 条 / 前置悬空 N 条 / 前置循环（仅直接循环）N 条 / 缺 exclude N 条 / 否定守卫不足 N 条 / 版本正则两段 N 条 / grants 无支撑 N 条 / 区间问题 N 条 / probe_group 失效 N 条」。前置循环计数为 0 时额外打印一条提示，说明检查 15 只能抓直接循环（见 §2 能力边界）。
 - 分层模式在上一行之后再追加一行：「覆盖未声明 N 条 / 覆盖影响面 N 条 / 私有能力跨产品 N 条」。老布局不打印这一行，保证 `--layout legacy` 的输出逐字节不变。
+- 分层模式再追加一行：「证据不足（检查 26） N 条」（见 §15）。老布局不打印这一行。
 - `playbook_entry` 必须同时接受字符串与字符串数组（见 §9）。
 - **不改动**既有 13 项检查的语义与编号。
 
@@ -429,3 +431,112 @@ CVE 归属都按目录名走）；playbook 字段若与目录名不同，两套�
 （老布局里 `product` 就是产品键本身）。
 
 **级别**：error。**计数键**：Go 侧计入 `product_load_failed`；Python 侧计入 `rep.errors`。
+
+---
+
+## 15. 检查 26：entry 证据字段（sources）
+
+**作用域**：分层布局（`<product>/playbook.yaml`）下的**每条 entry**。老布局（`--layout legacy`）
+**不跑**本检查 —— 老布局的输出必须与引入分层支持之前逐字节一致（R2c）。
+
+**为什么要这条**：利用面（entry）是对外承诺的事实主张，没有来源就只是结论。知识包里的
+每个利用面都必须能指回一份可核对的公开材料（厂商公告 / CVE 库 / 技术文章 / PoC 仓库），
+并记下检索日期 —— 否则半年后没人说得清这条利用面是从哪来的、现在还成不成立。
+
+**字段形状**（与 Go 侧 `EntrySource` 一一对应，YAML 键名相同）：
+
+```go
+type EntrySource struct {
+    URL       string `yaml:"url" json:"url"`
+    FetchedAt string `yaml:"fetched_at" json:"fetched_at"`
+    Kind      string `yaml:"kind" json:"kind"` // vendor_advisory | cve_db | blog | poc_repo
+    Verified  bool   `yaml:"verified" json:"verified"`
+}
+```
+
+```yaml
+sources:
+  - url: "https://example.com/advisory"
+    fetched_at: "2026-01-15"
+    kind: vendor_advisory
+    verified: true
+```
+
+**规则**：
+
+| # | 规则 | 级别 | 报错位置 |
+|---|---|---|---|
+| 1 | entry 必须有 `sources`，且**至少 1 条** | **error** | `<product>/playbook.yaml#entries[i]` |
+| 2 | 每条 source 的 `url` 必须非空（非空串） | **error** | `…#entries[i].sources[j]` |
+| 3 | 每条 source 的 `kind` 必须在 `vendor_advisory` / `cve_db` / `blog` / `poc_repo` 之内 | **error** | `…#entries[i].sources[j]` |
+| 4 | 每条 source 的 `fetched_at` 必须能解析为 ISO8601 | **error** | `…#entries[i].sources[j]` |
+| 5 | 每条 source 必须带 `verified: true` | **warn**（待核） | `…#entries[i].sources[j]` |
+
+**迁移期口径（规则 1 的例外，必须写清）**：
+
+- **完全没写 `sources` 键** → **warn**，不是 error。
+  理由：`sources` 是 Go 侧这一轮才加进 `Entry` 的字段，存量基线包里的 entry（当前 25 条）
+  全都没有它。若把「没有 sources 键」判成 error，整包校验立刻对基线包报红，基线包被判为
+  不合法 —— 那等于用一条新检查否掉全部存量数据，这既不是本检查的意图，也让「整包校验零 error」
+  这条验收线永久失效。所以：**没写＝待补证据（warn），写了但不合法＝错（error）**。
+- **写了 `sources` 但不是非空列表**（`sources: []`、`sources:` 空值、写成字符串）→ **error**。
+  「声明了证据字段却拿不出证据」是硬错误，不能靠 warn 混过去。
+
+> 与之配套：`--strict` 下 warn 也会变成错误。所以基线包**不要**用 `--strict` 判它合格；
+> 数据侧补齐 `sources` 之前，用不带 `--strict` 的整包校验看 error 数。
+
+**规则 5 为什么是 warn**：证据「在但没核对过」与证据「不在」是两种不同的问题。前者只需人工
+点开来源确认一遍即可（告警里写「待核」），后者是作者压根没给来源（要补材料）。把两者都判成
+error 会让 warn 这档失去意义；把前者判成 warn 则提醒了、又不阻塞流程。
+
+**ISO8601 的接受范围**：接受 `2026-01-15`、`2026-01-15T10:00:00Z`、`2026-01-15T10:00:00+08:00`、
+`2026-01-15 10:00:00.123`；**拒绝** `2026/01/15`、`20260115`、`2026-13-45`、`昨天`、空串、
+非字符串。（Python 3.11+ 的 `date.fromisoformat` 会接受 `20260115` 这类基本格式，所以校验器
+自己卡正则再验日历有效性。）
+
+**失败示例**（会被判 error 的几种写法）：
+
+```yaml
+# ① 声明了却是空的 —— error：sources 必须是非空列表
+entries:
+  - entry: tomcat-1
+    sources: []
+
+# ② url 缺失 —— error：证据来源缺少 url（或 url 为空）
+    sources:
+      - fetched_at: "2026-01-15"
+        kind: blog
+        verified: true
+
+# ③ kind 不在白名单里 —— error：kind 必须是 vendor_advisory / cve_db / blog / poc_repo 之一
+    sources:
+      - url: "https://example.com/x"
+        fetched_at: "2026-01-15"
+        kind: 论坛帖子
+        verified: true
+
+# ④ fetched_at 不是 ISO8601 —— error：fetched_at 必须是 ISO8601 时间
+    sources:
+      - url: "https://example.com/x"
+        fetched_at: "2026/01/15"
+        kind: blog
+        verified: true
+```
+
+**修法**：给这条 entry 补上一条真实存在的证据来源，四个字段一次写全：
+
+```yaml
+    sources:
+      - url: "https://www.apache.org/security/notices/CVE-2026-0001.html"
+        fetched_at: "2026-01-15"
+        kind: vendor_advisory
+        verified: true
+```
+
+`verified: true` 的前提是**人工核对过**来源原文（公告里确实有这条利用面、版本号对得上）。
+没核对过就写 `verified: false`（或干脆不写这个键）—— 校验器会报一条「待核」warn，
+这比写一个假的 `verified: true` 好。
+
+**级别**：规则 1–4 为 **error**，规则 5 为 **warn**。
+**计数键**：`missing_evidence` —— **每条 entry 记一次**（一条 entry 里多个字段同时不合规也只记 1），
+用来回答「还差多少条证据没补」。
