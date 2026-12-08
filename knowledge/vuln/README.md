@@ -99,13 +99,13 @@ knowledge/vuln/
 └── examples/
 ```
 
-**目录名 == playbook 里的 `product` 字段值**（大小写敏感，不做归一化）。加载器用目录名当产品键，所以两者不一致会让利用面归属与覆盖文件查找错位。老包里 `playbooks/log4j.yaml` 的 `product` 是 `log4j2`，迁过来目录就得叫 `log4j2/`。
+**目录名 == playbook 里的 `product` 字段值**（大小写敏感，不做归一化）。加载器用目录名当产品键（覆盖文件查找、被作废产品的利用面撤销、CVE 归属都按目录名走），所以两者不一致会让利用面归属与覆盖文件查找错位 —— **不一致会被直接拒绝**：加载器记 `product_load_failed`、校验器报 ERROR（检查项 25）。老包里 `playbooks/log4j.yaml` 的 `product` 是 `log4j2`，迁过来目录就得叫 `log4j2/`。
 
 产品目录里的 `capabilities.yaml` / `signals.yaml` 是**对根层基线的覆盖**：文件里出现的条目替换基线里的同 id 条目，基线里没有的 id 视为该产品的私有能力。覆盖必须声明（校验项 22–24，详见 `CHECKS.md`）。
 
 ### 包根允许存在的非产品容器目录
 
-分层加载器把包根的**每一个**非 `.` 开头一级目录都当产品目录，所以包根允许存在几个**确知不是产品**的容器目录，加载器按白名单跳过它们：
+分层加载器把包根的**每一个**非 `.` 开头、非容器白名单的一级目录都当产品目录。包根允许存在几个**确知不是产品**的容器目录，**加载器与校验器共用同一份白名单**（Go 在 `surface/packlayer.go` 的 `packContainerDirs`，Python 在 `validate.py` 的 `PACK_CONTAINER_DIRS`，两份名单内容必须一致，有跨语言交叉校验）：
 
 | 目录 | 用途 |
 |---|---|
@@ -721,6 +721,17 @@ python3 knowledge/vuln/validate.py --dir knowledge/vuln
 | 19 | `entry.grants` 每条能力需在 probe / success_criteria / detect 文本里有支撑词 | error | playbooks |
 | 20 | 区间问题：20a 同 entry 内区间重叠 error；20b 同 product 在 vulns 混用 `<X` 与 `<=X` warn；20c 同 product 多 entry 区间重叠 warn；非数字后缀 warn | error / warn | playbooks × vulns |
 | 21 | `probe_group` 引用必须存在 | error | playbooks |
+
+### 分层布局新增 4 项（22–25）
+
+| 编号 | 检查 | 级别 | 数据来源 |
+|---|---|---|---|
+| 22 | 覆盖声明缺失：产品覆盖文件里的 id 必须在 `overrides` 里声明 | error | 分层包 × 覆盖文件 |
+| 23 | 覆盖影响面：被覆盖能力的影响面含声明方以外的产品时必须放行（`allow_cross_product: true` + 非空 `reason`） | error | 分层包 × 有效词表 |
+| 24 | 私有能力跨产品引用：产品私有能力只能被声明它的产品引用 | error | 分层包 × 有效词表 |
+| 25 | 产品身份唯一口径：`<产品>/playbook.yaml` 的 `product` 字段必须与目录名完全一致（大小写敏感） | error | 分层包 × 目录名 |
+
+22–24 只在分层布局下跑，25 同理（老布局无目录名可比）。详见 `CHECKS.md` §11–§14。
 
 **14 抓的是「死词表」**：能力词表里躺着一批永远不会被授予的能力，它们让 `requires` 永远判不满足，也让词表看起来比实际能力面大。
 
