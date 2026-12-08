@@ -81,6 +81,38 @@ FROM knowledge_drafts WHERE id=$1`, id).
 	return dr, true, nil
 }
 
+// GetLatestKnowledgeDraftByProductDir returns the newest draft row of one
+// (product, dir) pair. The bool reports whether such a row exists.
+//
+// This is the **precise** lookup used by the knowledge-pack author tools: one
+// product maps to exactly one draft directory (<PACK_ROOT>/.drafts/<product>),
+// so the tools need the row of that product, not a scan over the whole table.
+//
+// Rows in status 'discarded' are ignored: a discarded draft is a tombstone
+// and must not be resurrected by a later write.
+func (d *DB) GetLatestKnowledgeDraftByProductDir(product, dir string) (KnowledgeDraft, bool, error) {
+	if product == "" || dir == "" {
+		return KnowledgeDraft{}, false, nil
+	}
+	var dr KnowledgeDraft
+	var conversationID, validation sql.NullString
+	err := d.QueryRow(`SELECT id, product, conversation_id, status, dir, validation, created_at, updated_at
+FROM knowledge_drafts
+WHERE product=$1 AND dir=$2 AND status <> 'discarded'
+ORDER BY created_at DESC, updated_at DESC
+LIMIT 1`, product, dir).
+		Scan(&dr.ID, &dr.Product, &conversationID, &dr.Status, &dr.Dir, &validation, &dr.CreatedAt, &dr.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return KnowledgeDraft{}, false, nil
+	}
+	if err != nil {
+		return KnowledgeDraft{}, false, fmt.Errorf("get latest knowledge draft for product %q: %w", product, err)
+	}
+	dr.ConversationID = conversationID.String
+	dr.Validation = validation.String
+	return dr, true, nil
+}
+
 // ListKnowledgeDrafts returns the most recent drafts, newest first.
 //
 // limit<=0 means the default (50); anything above 200 is capped at 200.

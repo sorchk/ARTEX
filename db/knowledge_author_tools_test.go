@@ -95,7 +95,11 @@ func TestSeedKnowledgeAuthorToolsBindsOnlyKnowledgeAuthor(t *testing.T) {
 	if len(got) != len(knowledgeAuthorToolKeys) {
 		t.Fatalf("knowledge_author resolved tools = %v, want all of %v", got, knowledgeAuthorToolKeys)
 	}
-	for _, other := range []string{"worker", "auto", "planner", "mainagent", "pentest", "asset_mapper"} {
+	// 任务书点名核对 8 个内置 agent：worker/auto/planner/mainagent/pentest/
+	// asset_mapper/goals + knowledge_author（知识作者本身）。这里列出的是
+	// **除 knowledge_author 以外**的 7 个，漏掉任何一个都会让「草稿工具泄漏
+	// 给非授权 agent」这条护栏出现盲区。
+	for _, other := range []string{"worker", "auto", "planner", "mainagent", "pentest", "asset_mapper", "goals"} {
 		if leaked := resolveLikeServer(t, d, other, knowledgeAuthorToolKeys); len(leaked) != 0 {
 			t.Fatalf("agent %q resolved %v — knowledge_author 的草稿工具泄漏给了非授权 agent", other, leaked)
 		}
