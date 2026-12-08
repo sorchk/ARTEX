@@ -63,6 +63,12 @@ func knowledgeFileSignature(dir string) string {
 			return nil
 		}
 		if d.IsDir() {
+			// 草稿区（"." 开头的目录，如 .drafts/）不是知识包的内容：
+			// 它的变化不得触发知识包重载。根目录自身不算（它可能就叫
+			// ".something"）。
+			if path != dir && strings.HasPrefix(d.Name(), ".") {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		info, ierr := d.Info()

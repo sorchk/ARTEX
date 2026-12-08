@@ -2,6 +2,8 @@ package agent
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/Autumn-27/artex/surface"
@@ -149,5 +151,50 @@ func TestAssertionRequiresQuoteInFact(t *testing.T) {
 	unknown := surface.Assertion{CapID: "not.a.capability", Scope: "asset", EvidenceQuote: "返回 200 与管理员 token"}
 	if err := pack.ValidateAssertion(f, unknown); err == nil {
 		t.Fatalf("a capability outside the vocabulary must be rejected")
+	}
+}
+
+// knowledgeSigWriteFile 写一个文件（含父目录）。
+func knowledgeSigWriteFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		t.Fatalf("创建目录 %s 失败: %v", filepath.Dir(path), err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o640); err != nil {
+		t.Fatalf("写文件 %s 失败: %v", path, err)
+	}
+}
+
+// TestKnowledgeFileSignatureIgnoresDrafts 守住签名的口径：草稿区（"." 开头
+// 的目录，如 .drafts/）不是知识包内容，它的变化不得触发知识包重载。
+//
+// 这条规则是 Task 12 写回产品目录的前提：PUT 写回前会把原产品目录挪进
+// .drafts/<product>.bak.<ts>/，若签名把它算进去，每写一次就要多一次重载。
+func TestKnowledgeFileSignatureIgnoresDrafts(t *testing.T) {
+	dir := t.TempDir()
+	knowledgeSigWriteFile(t, filepath.Join(dir, "alpha", "playbook.yaml"), "product: alpha\n")
+	knowledgeSigWriteFile(t, filepath.Join(dir, ".drafts", "beta", "playbook.yaml"), "product: beta\n")
+
+	base := knowledgeFileSignature(dir)
+	if base == "" {
+		t.Fatalf("签名不该是空串")
+	}
+
+	// 草稿区里的文件改了：签名不能变。
+	knowledgeSigWriteFile(t, filepath.Join(dir, ".drafts", "beta", "playbook.yaml"), "product: beta\n# 改过了\n")
+	if got := knowledgeFileSignature(dir); got != base {
+		t.Errorf("改了 .drafts 里的文件后签名变了: %s → %s", base, got)
+	}
+
+	// 草稿区里多出一个产品目录：签名也不能变。
+	knowledgeSigWriteFile(t, filepath.Join(dir, ".drafts", "gamma", "playbook.yaml"), "product: gamma\n")
+	if got := knowledgeFileSignature(dir); got != base {
+		t.Errorf("在 .drafts 里新增产品目录后签名变了: %s → %s", base, got)
+	}
+
+	// 基线内容变了：签名必须变，否则改了包也不重载。
+	knowledgeSigWriteFile(t, filepath.Join(dir, "alpha", "playbook.yaml"), "product: alpha\n# 改过了\n")
+	if got := knowledgeFileSignature(dir); got == base {
+		t.Errorf("改了基线文件后签名没变，重载不会发生")
 	}
 }

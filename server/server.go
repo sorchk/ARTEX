@@ -904,6 +904,14 @@ func (s *Server) Handler() http.Handler {
 	// 草稿的校验与采纳：校验由服务端跑 validate.py（无 shell 的 agent 拿不到校验能力）。
 	mux.HandleFunc("POST /api/knowledge/drafts/{id}/validate", s.knowledgeDraftValidate)
 	mux.HandleFunc("POST /api/knowledge/drafts/{id}/adopt", s.knowledgeDraftAdopt)
+	// 知识包只读 API：统计卡（含实战度量）、产品清单、产品明细、文件清单与
+	// 文件读写。同样挂在 mux 上，路径是 /api/*，因此过 api := cors(s.requireAuth(mux))。
+	mux.HandleFunc("GET /api/knowledge/overview", s.knowledgeOverview)
+	mux.HandleFunc("GET /api/knowledge/packs", s.knowledgePacks)
+	mux.HandleFunc("GET /api/knowledge/packs/{product}", s.knowledgePackDetail)
+	mux.HandleFunc("GET /api/knowledge/packs/{product}/files", s.knowledgePackFiles)
+	mux.HandleFunc("GET /api/knowledge/packs/{product}/files/{path}", s.knowledgePackFileRead)
+	mux.HandleFunc("PUT /api/knowledge/packs/{product}/files/{path}", s.knowledgePackFileWrite)
 	// Asset relationships are read directly from the asset store. This action
 	// only runs the topology explanation and produces the asset/network reports.
 	mux.HandleFunc("POST /api/tasks/{id}/topology-mapping", s.taskAssetMapping)
