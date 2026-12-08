@@ -293,6 +293,8 @@ func (s *Server) pgCreateAgent(w http.ResponseWriter, r *http.Request) {
 // 默认 no_shell=true,用户可能想临时放开);名称/描述仍然只允许自定义 agent 改。
 // Name/Description 用指针:区分「没带这个字段」和「带了空串」——内置 agent 只带
 // no_shell 的 PATCH 不该被当成改名请求拒掉。
+// 自定义 agent 同样允许只带 no_shell 的 PATCH:旗标是运行期开关,不必绕道
+// PUT /config;此时 name/description 一律不动。
 func (s *Server) pgUpdateAgent(w http.ResponseWriter, r *http.Request) {
 	pg, a, ok := s.agentByKey(w, r)
 	if !ok {
@@ -314,7 +316,8 @@ func (s *Server) pgUpdateAgent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if req.NoShell == nil {
-			writeErr(w, 400, "内置 agent 不可修改名称/描述")
+			// 空对象：语义是「一个可改字段都没给」，不是「试图改名/改描述」。
+			writeErr(w, 400, "未提供可修改字段（内置 agent 仅允许修改 no_shell）")
 			return
 		}
 		if err := pg.SetAgentNoShell(a.Key, *req.NoShell); err != nil {
@@ -324,27 +327,50 @@ func (s *Server) pgUpdateAgent(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true})
 		return
 	}
+	// 非内置 agent：至少要给出一个可改字段。
+	//  - 给了 name：改 meta（名称/描述），可选顺带改 no_shell；
+	//  - 没给 name：只允许单独改 no_shell（描述不能脱离名称单独改，父版本行为）。
 	name := ""
 	if req.Name != nil {
 		name = strings.TrimSpace(*req.Name)
-	}
-	if name == "" {
-		writeErr(w, 400, "名称不能为空")
-		return
+		if name == "" {
+			writeErr(w, 400, "名称不能为空")
+			return
+		}
 	}
 	desc := ""
 	if req.Description != nil {
 		desc = *req.Description
+	}
+	if req.Name == nil {
+		if req.Description != nil {
+			// 只有描述没有名称 → 沿用父版本「名称不能为空」的拒绝。
+			writeErr(w, 400, "名称不能为空")
+			return
+		}
+		if req.NoShell == nil {
+			// 什么都没给：无可改字段。
+			writeErr(w, 400, "名称不能为空")
+			return
+		}
+		// 只改 no_shell，不动 name/description。
+		if err := pg.SetAgentNoShell(a.Key, *req.NoShell); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
+		return
+	}
+	// 先改 meta 再改旗标：meta 失败时 no_shell 保持原值，避免半个 PATCH 落库。
+	if err := pg.UpdateAgentMeta(a.Key, name, desc); err != nil {
+		writeErr(w, 500, err.Error())
+		return
 	}
 	if req.NoShell != nil {
 		if err := pg.SetAgentNoShell(a.Key, *req.NoShell); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
-	}
-	if err := pg.UpdateAgentMeta(a.Key, name, desc); err != nil {
-		writeErr(w, 500, err.Error())
-		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }

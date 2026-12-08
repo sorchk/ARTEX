@@ -217,6 +217,9 @@ var builtinAgents = []builtinAgent{
 	{"pentest", "渗透测试", "assistant", "独立渗透 agent：一人从侦察→找攻击面→深入利用→验证→收尾走完整条链，自己规划、自己执行、自己对抗式验证。", nil, true, false, false, intp(0)},
 	// 知识包作者:内置「知识包写作」agent。联网检索产品漏洞与利用面信息,把结论写成
 	// 知识包草稿;**不执行任何命令**(noShell=true),只写文件/知识包。
+	// 真值源:这里的 webSearch/noShell 是**新建行**的默认值(种子条目即唯一真值源);
+	// 下面 knowledge_author_flags_v1 一次性补种只负责补齐「升级前已存在的行」,
+	// 不覆盖新行、也不覆盖用户后续在 UI 上的手动调整。
 	{
 		key: "knowledge_author", name: "知识包作者", role: "assistant",
 		desc:      "联网检索产品漏洞与利用面信息，把结论写成知识包草稿；不执行任何命令。",
