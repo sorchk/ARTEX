@@ -121,6 +121,16 @@ type ProbeStep struct {
 	Expect string `yaml:"expect"`
 }
 
+// EntrySource 是单个利用面的结构化证据来源。
+// 与 References（自由文本引用）不同：Sources 是可机检的证据，
+// 必须带 URL 与检索日期，缺失时校验器（检查 26）会报问题。
+type EntrySource struct {
+	URL       string `yaml:"url" json:"url"`
+	FetchedAt string `yaml:"fetched_at" json:"fetched_at"`
+	Kind      string `yaml:"kind" json:"kind"` // vendor_advisory | cve_db | blog | poc_repo
+	Verified  bool   `yaml:"verified" json:"verified"`
+}
+
 // Entry is one exploit surface (a playbook entry).
 type Entry struct {
 	Entry                string      `yaml:"entry"`
@@ -137,6 +147,8 @@ type Entry struct {
 	Grants               []Grant     `yaml:"grants"`
 	EvidenceTemplate     string      `yaml:"evidence_template"`
 	References           []string    `yaml:"references"`
+	// Sources 是可机检的结构化证据来源（与自由文本的 References 不同）。
+	Sources []EntrySource `yaml:"sources" json:"sources"`
 
 	// Product is filled from the playbook file header.
 	Product string `yaml:"-"`
