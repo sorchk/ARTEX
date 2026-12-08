@@ -565,11 +565,13 @@ fact（自由文本）
 
 ### 位置
 
-复用 `SkillDir()` 的成熟模式（`config/config.go:116`）：
+复用 `SkillDir()` 的成熟模式（`config/config.go:132-154`）：
 
 ```
-env ARTEX_KNOWLEDGE_DIR  >  config.json 的 knowledge_dir  >  BaseDir()/knowledge
+env ARTEX_KNOWLEDGE_DIR  >  config.json 的 knowledge_dir  >  BaseDir()/knowledge/vuln
 ```
+
+这里的目录是**知识包根目录**（vuln 层本身），不是 `knowledge` 父目录：该目录下直接放着 `capabilities.yaml`、`signals.yaml`、`playbooks/`、`vulns/`，由 `surface.Load(dir)` 直接读取。指到父层会导致读取 `capabilities.yaml` 失败而整体静默失效。
 
 **与 `SkillDir()` 的一处刻意差异：不调用 `MkdirAll`。** `SkillDir()` 会主动建目录，因为 skills 缺失意味着功能不可用。knowledge 缺失只意味着「没有增强」，所以保持缺失，让「未安装」和「装了但空」在日志里是同一件事。
 
