@@ -160,10 +160,10 @@ def check_capabilities(path: Path, rep: Report) -> dict[str, dict]:
     caps: dict[str, dict] = {}
     raw_caps = data.get("capabilities")
     if raw_caps is not None and not isinstance(raw_caps, list):
-        rep.error(f"{path.name}#capabilities", "capabilities 必须是列表")
+        rep.error(f"{_where(path)}#capabilities", "capabilities 必须是列表")
         raw_caps = []
     for idx, cap in enumerate(raw_caps or []):
-        where = f"{path.name}#capabilities[{idx}]"
+        where = f"{_where(path)}#capabilities[{idx}]"
         if not isinstance(cap, dict):
             rep.error(where, f"每条能力必须是 mapping，得到 {type(cap).__name__}")
             continue
@@ -191,19 +191,21 @@ def check_capabilities(path: Path, rep: Report) -> dict[str, dict]:
     for cid, cap in caps.items():
         targets = cap.get("implies") or []
         if not isinstance(targets, list):
-            rep.error(f"{path.name}#{cid}", "implies 必须是列表")
+            rep.error(f"{_where(path)}#{cid}", "implies 必须是列表")
             targets = []
         graph[cid] = list(targets)
         for t in targets:
             if t not in caps:
-                rep.error(f"{path.name}#{cid}", f"implies 指向不存在的能力: {t}")
-    _detect_cycle(graph, rep, path.name)
+                rep.error(f"{_where(path)}#{cid}", f"implies 指向不存在的能力: {t}")
+    _detect_cycle(graph, rep, _where(path))
     return caps
 
 
-def _detect_cycle(graph: dict[str, list[str]], rep: Report, label: str) -> None:
+def _collect_cycles(graph: dict[str, list[str]]) -> list[list[str]]:
+    """按 _detect_cycle 完全相同的遍历顺序收集 implies 环（节点序列）。"""
     WHITE, GREY, BLACK = 0, 1, 2
     color = {n: WHITE for n in graph}
+    cycles: list[list[str]] = []
 
     def visit(node: str, stack: list[str]) -> None:
         color[node] = GREY
@@ -211,7 +213,7 @@ def _detect_cycle(graph: dict[str, list[str]], rep: Report, label: str) -> None:
             if nxt not in color:
                 continue
             if color[nxt] == GREY:
-                rep.error(label, "implies 存在环: " + " -> ".join(stack + [nxt]))
+                cycles.append(stack + [nxt])
                 continue
             if color[nxt] == WHITE:
                 visit(nxt, stack + [nxt])
@@ -220,6 +222,39 @@ def _detect_cycle(graph: dict[str, list[str]], rep: Report, label: str) -> None:
     for node in list(graph):
         if color.get(node) == WHITE:
             visit(node, [node])
+    return cycles
+
+
+def _graph_of(caps: dict) -> dict[str, list[str]]:
+    return {
+        cid: sorted(_str_set(cap.get("implies")))
+        for cid, cap in caps.items()
+        if isinstance(cap, dict)
+    }
+
+
+def _report_new_cycles(
+    global_graph: dict[str, list[str]],
+    base_graph: dict[str, list[str]],
+    rep: Report,
+    label: str,
+) -> None:
+    """只报「基线图里没有的」环。
+
+    分层模式会把基线与各产品有效词表合成一张图再查一次，基线自身的环已经由
+    check_capabilities 报过，重复报会把错误计数翻倍（I3）；而覆盖新增的边引入的
+    新环必须照报，所以按「环的节点集合」而不是「节点是否属于基线」去重。
+    """
+    known = {frozenset(cycle) for cycle in _collect_cycles(base_graph)}
+    for cycle in _collect_cycles(global_graph):
+        if frozenset(cycle) in known:
+            continue
+        rep.error(label, "implies 存在环: " + " -> ".join(cycle))
+
+
+def _detect_cycle(graph: dict[str, list[str]], rep: Report, label: str) -> None:
+    for cycle in _collect_cycles(graph):
+        rep.error(label, "implies 存在环: " + " -> ".join(cycle))
 
 
 def _iter_clauses(expr: dict, where: str):
@@ -273,16 +308,16 @@ def check_playbook(path: Path, caps: dict, rep: Report) -> None:
         return
     product = data.get("product")
     if not product:
-        rep.error(path.name, "缺少 product")
+        rep.error(_where(path), "缺少 product")
     entries = data.get("entries") or []
     if not isinstance(entries, list):
-        rep.error(path.name, "entries 必须是列表")
+        rep.error(_where(path), "entries 必须是列表")
         entries = []
     if not entries:
-        rep.warn(path.name, "没有任何 entries")
+        rep.warn(_where(path), "没有任何 entries")
     seen: set[str] = set()
     for idx, entry in enumerate(entries):
-        where = f"{path.name}#entries[{idx}]"
+        where = f"{_where(path)}#entries[{idx}]"
         if not isinstance(entry, dict):
             rep.error(where, f"每个 entry 必须是 mapping，得到 {type(entry).__name__}")
             continue
@@ -374,8 +409,15 @@ def _compile_pattern(pat: str, where: str, rep: Report) -> None:
         rep.error(where, "使用了 Go RE2 不支持的反向引用")
 
 
-def check_signals(path: Path, caps: dict, rep: Report) -> set[str]:
-    """校验 signals.yaml。返回它覆盖到的产品集合。"""
+def check_signals(
+    path: Path, caps: dict, rep: Report, default_product: str | None = None
+) -> set[str]:
+    """校验 signals.yaml。返回它覆盖到的产品集合。
+
+    default_product 用于产品目录内的 signals.yaml：省略 product 是合法写法，按所属
+    产品补齐（与 Go 侧 `if t.Product == "" { t.Product = product }` 一致，I4）。
+    基线 signals.yaml 不传该参数，仍要求显式写 product。
+    """
     if not path.exists():
         rep.warn(str(path), "找不到 signals.yaml（将无法从事实判定能力）")
         return set()
@@ -386,11 +428,11 @@ def check_signals(path: Path, caps: dict, rep: Report) -> set[str]:
     products: set[str] = set()
 
     for idx, tech in enumerate(data.get("techs") or []):
-        where = f"{path.name}#techs[{idx}]"
+        where = f"{_where(path)}#techs[{idx}]"
         if not isinstance(tech, dict):
             rep.error(where, "必须是 mapping")
             continue
-        product = tech.get("product")
+        product = tech.get("product") or default_product
         if not product:
             rep.error(where, "缺少 product")
             continue
@@ -411,7 +453,7 @@ def check_signals(path: Path, caps: dict, rep: Report) -> set[str]:
             )
 
     for idx, rule in enumerate(data.get("caps") or []):
-        where = f"{path.name}#caps[{idx}]"
+        where = f"{_where(path)}#caps[{idx}]"
         if not isinstance(rule, dict):
             rep.error(where, "必须是 mapping")
             continue
@@ -595,13 +637,13 @@ def check_grant_sources(
         for category in sorted(missing):
             ids = sorted(missing[category])
             rep.error(
-                f"{cap_path.name}:capabilities[{category}]",
+                f"{_where(cap_path)}:capabilities[{category}]",
                 "以下能力没有任何授予来源（既无 signals 规则，也无任一 entry.grants），"
                 f"引用它们的 requires 永远判不满足: {', '.join(ids)}",
             )
             rep.count("grant_source_missing", len(ids))
     except Exception as exc:  # noqa: BLE001
-        rep.error(f"{cap_path.name}:check_grant_sources", f"检查执行异常: {exc}")
+        rep.error(f"{_where(cap_path)}:check_grant_sources", f"检查执行异常: {exc}")
 
 
 def check_entry_preconditions(playbooks: list[dict], sig: dict, rep: Report) -> None:
@@ -680,13 +722,13 @@ def check_exclude_present(sig_path: Path, sig: dict, rep: Report) -> None:
             exclude = rule.get("exclude")
             if not exclude or (isinstance(exclude, str) and not exclude.strip()):
                 rep.error(
-                    f"{sig_path.name}:caps[{rid}].exclude",
+                    f"{_where(sig_path)}:caps[{rid}].exclude",
                     "缺少 exclude：只写 match 不写 exclude 的规则遇到否定结论"
                     "（「未收到」「控制台不可访问」）会误授能力",
                 )
                 rep.count("exclude_missing")
     except Exception as exc:  # noqa: BLE001
-        rep.error(f"{sig_path.name}:check_exclude_present", f"检查执行异常: {exc}")
+        rep.error(f"{_where(sig_path)}:check_exclude_present", f"检查执行异常: {exc}")
 
 
 def check_negative_guard(sig_path: Path, sig: dict, rep: Report) -> None:
@@ -713,13 +755,13 @@ def check_negative_guard(sig_path: Path, sig: dict, rep: Report) -> None:
                 if any(neg in exclude_text for neg in negations):
                     continue
                 rep.warn(
-                    f"{sig_path.name}:caps[{rid}].exclude",
+                    f"{_where(sig_path)}:caps[{rid}].exclude",
                     f"否定守卫不足：match 含触发词「{trigger}」，但 exclude 未覆盖"
                     f"任一对应否定词（{'/'.join(negations)}）",
                 )
                 rep.count("negative_guard_weak")
     except Exception as exc:  # noqa: BLE001
-        rep.error(f"{sig_path.name}:check_negative_guard", f"检查执行异常: {exc}")
+        rep.error(f"{_where(sig_path)}:check_negative_guard", f"检查执行异常: {exc}")
 
 
 def _capture_groups(pat: str) -> list[str]:
@@ -882,7 +924,7 @@ def check_version_pattern(sig_path: Path, sig: dict, rep: Report) -> None:
             for j, pat in enumerate(patterns):
                 if not isinstance(pat, str) or not pat:
                     continue
-                where = f"{sig_path.name}:techs[{product}].version_patterns[{j}]"
+                where = f"{_where(sig_path)}:techs[{product}].version_patterns[{j}]"
                 try:
                     re.compile(pat)
                 except re.error:
@@ -905,7 +947,7 @@ def check_version_pattern(sig_path: Path, sig: dict, rep: Report) -> None:
                     )
                     rep.count("version_pattern_two_seg")
     except Exception as exc:  # noqa: BLE001
-        rep.error(f"{sig_path.name}:check_version_pattern", f"检查执行异常: {exc}")
+        rep.error(f"{_where(sig_path)}:check_version_pattern", f"检查执行异常: {exc}")
 
 
 def _entry_support_text(entry: dict) -> str:
@@ -1382,7 +1424,7 @@ def check_vulns(vuln_dir: Path, rep: Report) -> tuple[dict[str, set[str]], set[s
             line = line.strip()
             if not line:
                 continue
-            where = f"{f.name}:{lineno}"
+            where = f"{_where(f)}:{lineno}"
             try:
                 rec = json.loads(line)
             except json.JSONDecodeError as exc:
@@ -1442,6 +1484,21 @@ def check_vulns(vuln_dir: Path, rep: Report) -> tuple[dict[str, set[str]], set[s
 #
 # 校验器只报错，不执行「跳过该产品包」这个动作（那是加载器/聚合器的职责，R28）。
 # =====================================================================
+
+# 分层模式下报错位置的「根」：非空时 where 用相对该根的路径（alpha/playbook.yaml），
+# 老布局保持 path.name（R2c：输出逐字节不变）。由 _validate_layered 绑定并复位。
+_WHERE_ROOTS: tuple[Path, ...] = ()
+
+
+def _where(path: Path) -> str:
+    """报错位置（I2）：分层模式下带产品目录前缀，能区分「哪一家的 playbook.yaml」。"""
+    for root in _WHERE_ROOTS:
+        try:
+            return str(path.relative_to(root))
+        except ValueError:
+            continue
+    return path.name
+
 
 # 检查 23/24 需要的跨产品视野；由 _validate_layered 在校验期间绑定。
 # 未绑定时 check_overrides 直接返回：单函数调用没有跨产品视野，不该瞎报。
@@ -1761,17 +1818,31 @@ def _playbook_cap_refs(pb: dict) -> set[str]:
     return refs
 
 
-def _tech_cap_refs(sig: dict) -> dict[str, set[str]]:
-    """techs 规则按其 product 归属，返回 product -> 被授予（＝被引用）的能力 id。"""
+def _tech_cap_refs(sig: dict, owner: str | None = None) -> dict[str, set[str]]:
+    """techs 规则按其 product 归属，返回 product -> 被授予（＝被引用）的能力 id。
+
+    owner 是该 signals 文件所属的产品：产品目录内的 signals 省略 product 时按 Go 侧
+    语义回落到所属产品（I4）；基线 signals.yaml 没有 owner，必须显式写 product。
+    """
     out: dict[str, set[str]] = {}
     for tech in sig.get("techs") or []:
         if not isinstance(tech, dict):
             continue
-        product = str(tech.get("product") or "").strip()
+        product = str(tech.get("product") or owner or "").strip()
         for grant in tech.get("grants") or []:
             if isinstance(grant, dict) and grant.get("cap"):
                 out.setdefault(product, set()).add(str(grant["cap"]))
     return out
+
+
+def _with_owner_product(data: dict, owner: str) -> dict:
+    """techs 里省略 product 的条目补成所属产品（I4）；其余原样返回副本。"""
+    techs = []
+    for tech in data.get("techs") or []:
+        if isinstance(tech, dict) and not str(tech.get("product") or "").strip():
+            tech = {**tech, "product": owner}
+        techs.append(tech)
+    return {**data, "techs": techs}
 
 
 def _changed_override_entries(base: dict, over: dict) -> dict[str, dict]:
@@ -1805,6 +1876,9 @@ def check_overrides(base: dict, product: str, over: dict, rep: Report) -> None:
         refs: dict[str, set[str]] = ctx["refs"]
         tech_refs: dict[str, set[str]] = ctx.get("tech_refs") or {}
         sig_rules: dict[str, str] = ctx["sig_rules"]
+        # 已经作废的产品包（合并失败）不再牵连别人 —— 与 Go 侧 capabilityImpactSet
+        # 传入 frozen = skippedProducts() 同义：坏包不打挂全局（I1）。
+        valid: set[str] | None = ctx.get("valid_products")
         all_tables = list(tables.values())
 
         def _refs_of(prod: str) -> set[str]:
@@ -1815,7 +1889,11 @@ def check_overrides(base: dict, product: str, over: dict, rep: Report) -> None:
         for cid in sorted(_changed_override_entries(base, over)):
             closure = _capability_closure(cid, all_tables, sig_rules)
             others = sorted(
-                p for p in set(refs) | set(tech_refs) if p != product and (_refs_of(p) & closure)
+                p
+                for p in set(refs) | set(tech_refs)
+                if p != product
+                and (valid is None or p in valid)
+                and (_refs_of(p) & closure)
             )
             if not others:
                 continue
@@ -1986,8 +2064,10 @@ def _validate_layered(root: Path, base_root: Path, strict: bool = False) -> Repo
     （CVE 的 playbook_entry 是否存在、CVE 产品一致性）逐产品成立。
     R2e：根目录缺 capabilities.yaml / signals.yaml 不算错，视为空基线。
     """
-    global _LAYERED_CONTEXT
+    global _LAYERED_CONTEXT, _WHERE_ROOTS
     rep = Report(strict=strict)
+    # 报错定位带上相对 PACK_ROOT（或基线目录）的路径（I2）；老布局不动这个变量。
+    _WHERE_ROOTS = (root, base_root)
 
     base_cap_path = base_root / "capabilities.yaml"
     base_caps = check_capabilities(base_cap_path, rep) if base_cap_path.exists() else {}
@@ -2024,17 +2104,26 @@ def _validate_layered(root: Path, base_root: Path, strict: bool = False) -> Repo
                 pb_entry_info[(inner, str(entry["entry"]))] = entry
         refs[product] |= _playbook_cap_refs(data)
 
-    def _register_signals(path: Path, caps: dict) -> None:
+    def _register_signals(path: Path, caps: dict, owner: str | None = None) -> None:
+        """校验并登记一份 signals.yaml。
+
+        owner 非空表示这是 `<owner>/signals.yaml`：其中的 techs 省略 product 时按所属
+        产品补齐（I4）。补齐后的副本进入 sig_files，保证检查 14–21 看到的是补齐后的
+        归属，而不是空归属。
+        """
         nonlocal sig_products
         if not path.exists():
             return
-        sig_products |= check_signals(path, caps, rep)
+        sig_products |= check_signals(path, caps, rep, default_product=owner)
         data = _read_yaml_quiet(path)
-        if data:
-            sig_files.append((path, data))
-            for product, caps_ref in _tech_cap_refs(data).items():
-                if product in tech_refs:
-                    tech_refs[product] |= caps_ref
+        if not data:
+            return
+        if owner:
+            data = _with_owner_product(data, owner)
+        sig_files.append((path, data))
+        for product, caps_ref in _tech_cap_refs(data, owner).items():
+            if product in tech_refs:
+                tech_refs[product] |= caps_ref
 
     # 基线 signals.yaml：无产品维度，被所有产品共同消费（R2e：缺失不算错）
     _register_signals(base_root / "signals.yaml", base_caps)
@@ -2061,7 +2150,7 @@ def _validate_layered(root: Path, base_root: Path, strict: bool = False) -> Repo
         if pb_data:
             _register_playbook(product, pb_data)
 
-        _register_signals(prod_dir / "signals.yaml", caps_for_product)
+        _register_signals(prod_dir / "signals.yaml", caps_for_product, owner=product)
 
         if sorted(prod_dir.glob("*.jsonl")):
             entries, products_seen, cve_map = check_vulns(prod_dir, rep)
@@ -2096,15 +2185,10 @@ def _validate_layered(root: Path, base_root: Path, strict: bool = False) -> Repo
     check_version_ranges(playbook_objs, cve_index, rep)  # 20
     check_probe_group(playbook_objs, rep)  # 21
 
-    # implies 环在合表后一次性查（按产品重复查会把基线问题重复报 N 次）
-    _detect_cycle(
-        {
-            cid: sorted(_str_set(cap.get("implies")))
-            for cid, cap in global_caps.items()
-            if isinstance(cap, dict)
-        },
-        rep,
-        base_cap_path.name,
+    # implies 环在合表后一次性查，但只报「基线图里没有的」环：基线自身的环已经由
+    # check_capabilities 报过，这里再报一遍会把错误计数翻倍（I3）。
+    _report_new_cycles(
+        _graph_of(global_caps), _graph_of(base_caps), rep, _where(base_cap_path)
     )
 
     # ---- 检查 22–24：覆盖声明 / 影响面 / 私有能力跨产品 ----
@@ -2117,6 +2201,8 @@ def _validate_layered(root: Path, base_root: Path, strict: bool = False) -> Repo
         "refs": refs,
         "tech_refs": tech_refs,
         "sig_rules": sig_rules,
+        # 有效产品＝合并成功、未被判作废的产品；检查 23 的影响面只在它们里面算（I1）。
+        "valid_products": merged_ok,
     }
     try:
         for product in products:
@@ -2130,6 +2216,7 @@ def _validate_layered(root: Path, base_root: Path, strict: bool = False) -> Repo
             check_overrides(base_caps, product, over, rep)
     finally:
         _LAYERED_CONTEXT = None
+        _WHERE_ROOTS = ()
 
     rep.totals = {
         "caps": len(global_caps),

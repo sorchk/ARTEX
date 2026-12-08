@@ -441,5 +441,247 @@ class LayeredProductTableTest(_TempPack):
 
 
 
+# 双能力基线：用于「作废产品不该牵连别人」的用例
+BASE_CAPS_TWO = """\
+version: 1
+capabilities:
+  - id: net.tcp_open
+    name: 端口开放
+    category: network
+    scopes: [network]
+    implies: []
+    granted_by: 判定规则：sig_net_tcp_open
+    grants: 端口探测结论
+  - id: net.http_open
+    name: HTTP 服务开放
+    category: network
+    scopes: [network]
+    implies: []
+    granted_by: 判定规则：sig_net_http_open
+    grants: HTTP 服务结论
+"""
+
+SIGNALS_CAPS_ONLY = """\
+version: 1
+caps:
+  - id: sig_net_tcp_open
+    cap: net.tcp_open
+    scope: network
+    match: 端口开放
+    exclude: 未开放/不可达
+    fields: [summary, detail, evidence]
+    evidence_required: false
+"""
+
+OVERRIDE_HTTP_RENAMED = """\
+version: 1
+overrides:
+  - id: net.http_open
+    reason: 本产品把 HTTP 服务开放并入端口开放判定
+capabilities:
+  - id: net.http_open
+    name: HTTP 服务开放（本产品口径）
+    category: network
+    scopes: [network]
+    implies: []
+    granted_by: 判定规则：sig_net_http_open
+    grants: HTTP 服务结论
+"""
+
+SIGNALS_TECH_NO_PRODUCT = """\
+version: 1
+techs:
+  - name_patterns: ["alpha"]
+    version_patterns: ['alpha (\d+\.\d+\.\d+)']
+    grants:
+      - cap: net.tcp_open
+        scope: network
+caps:
+  - id: sig_net_tcp_open
+    cap: net.tcp_open
+    scope: network
+    match: 端口开放
+    exclude: 未开放/不可达
+    fields: [summary, detail, evidence]
+    evidence_required: false
+"""
+
+BASE_CAPS_CYCLE = """\
+version: 1
+capabilities:
+  - id: a.one
+    name: 甲
+    category: network
+    scopes: [network]
+    implies: [b.two]
+    granted_by: 判定规则：sig_a_one
+    grants: 甲结论
+  - id: b.two
+    name: 乙
+    category: network
+    scopes: [network]
+    implies: [a.one]
+    granted_by: 判定规则：sig_b_two
+    grants: 乙结论
+"""
+
+
+BASE_CAPS_ACYCLE = """\
+version: 1
+capabilities:
+  - id: a.one
+    name: 甲
+    category: network
+    scopes: [network]
+    implies: []
+    granted_by: 判定规则：sig_a_one
+    grants: 甲结论
+  - id: b.two
+    name: 乙
+    category: network
+    scopes: [network]
+    implies: [a.one]
+    granted_by: 判定规则：sig_b_two
+    grants: 乙结论
+"""
+
+# 只在覆盖里给 a.one 加上 implies: [b.two] —— 与基线的 b.two -> a.one 组成新环
+OVERRIDE_MAKES_CYCLE = """\
+version: 1
+overrides:
+  - id: a.one
+    reason: 本产品认为甲能力蕴含乙能力
+capabilities:
+  - id: a.one
+    name: 甲
+    category: network
+    scopes: [network]
+    implies: [b.two]
+    granted_by: 判定规则：sig_a_one
+    grants: 甲结论
+"""
+
+
+class FixRound1Test(_TempPack):
+    """评审修复轮 1 的四个回归点。"""
+
+    # --- I1：作废的产品不该把健康产品的覆盖判错 -------------------------
+    def test_rejected_product_does_not_taint_others(self) -> None:
+        """alpha 未声明漂移作废；beta 合法覆盖只被 alpha 引用的能力 → 不报影响面。"""
+        self.write("capabilities.yaml", BASE_CAPS_TWO)
+        self.write("signals.yaml", SIGNALS_CAPS_ONLY)
+        # alpha：覆盖 net.tcp_open 但没在 overrides 里声明 → 整个 alpha 包作废
+        self.write(
+            "alpha/capabilities.yaml",
+            OVERRIDE_TCP_RENAMED.replace(
+                "overrides:\n  - id: net.tcp_open\n    reason: 本产品的端口开放口径不同\n",
+                "",
+            ),
+        )
+        self.write(
+            "alpha/playbook.yaml",
+            _playbook("alpha", "net.http_open", "alpha_entry", "CVE-2020-0001"),
+        )
+        self.write("alpha/vulns.jsonl", _vuln("alpha", "CVE-2020-0001", "alpha_entry") + "\n")
+        # beta：合法覆盖 net.http_open（只有 alpha 引用它）
+        self.write("beta/capabilities.yaml", OVERRIDE_HTTP_RENAMED)
+        self.write(
+            "beta/playbook.yaml",
+            _playbook("beta", "net.tcp_open", "beta_entry", "CVE-2020-0002"),
+        )
+        self.write("beta/vulns.jsonl", _vuln("beta", "CVE-2020-0002", "beta_entry") + "\n")
+
+        rep = validate.validate_pack(self.root)
+
+        self.assertEqual(rep.counts["override_undeclared"], 1, rep.errors)  # alpha 作废
+        self.assertEqual(
+            rep.counts["override_impact"],
+            0,
+            "作废的 alpha 不该再牵连 beta 的合法覆盖",
+        )
+        self.assertFalse(
+            [e for e in rep.errors if "会影响产品" in e and "alpha" in e],
+            rep.errors,
+        )
+        # beta 自己的合并是通过的：它的覆盖文件不该被报错
+        self.assertFalse([e for e in rep.errors if "beta/capabilities.yaml" in e], rep.errors)
+
+    # --- I2：分层模式的报错位置必须能定位到产品 -------------------------
+    def test_error_locations_include_product_prefix(self) -> None:
+        """两个产品各引用一个不存在的能力 → 两条报错的 where 各自带产品前缀。"""
+        self.write("capabilities.yaml", BASE_CAPS)
+        self.write("signals.yaml", SIGNALS_CAPS_ONLY)
+        for product, cve in (("alpha", "CVE-2020-0001"), ("beta", "CVE-2020-0002")):
+            self.write(
+                f"{product}/playbook.yaml",
+                _playbook(product, f"{product}.missing_cap", f"{product}_entry", cve),
+            )
+            self.write(
+                f"{product}/vulns.jsonl",
+                _vuln(product, cve, f"{product}_entry") + "\n",
+            )
+
+        rep = validate.validate_pack(self.root)
+
+        missing = [e for e in rep.errors if "不存在的能力" in e]
+        self.assertEqual(len(missing), 2, rep.errors)
+        wheres = sorted(e.split(":", 1)[0] for e in missing)
+        self.assertEqual(
+            wheres,
+            ["alpha/playbook.yaml#entries[0].requires.all_of[0]",
+             "beta/playbook.yaml#entries[0].requires.all_of[0]"],
+        )
+
+    # --- I3：基线 implies 环只报一次 -----------------------------------
+    def test_baseline_implies_cycle_reported_once(self) -> None:
+        """根 capabilities.yaml 有环 → 分层模式只报一条，不能翻倍。"""
+        self.write("capabilities.yaml", BASE_CAPS_CYCLE)
+        self.write("signals.yaml", SIGNALS_CAPS_ONLY)
+        self.write("alpha/playbook.yaml", _playbook("alpha", "a.one", "alpha_entry", "CVE-2020-0001"))
+        self.write("alpha/vulns.jsonl", _vuln("alpha", "CVE-2020-0001", "alpha_entry") + "\n")
+
+        rep = validate.validate_pack(self.root)
+
+        cycles = [e for e in rep.errors if "implies 存在环" in e]
+        self.assertEqual(len(cycles), 1, rep.errors)
+
+    # --- I4：产品级 signals 的 tech 省略 product 时回落到所属产品 --------
+    def test_tech_without_product_defaults_to_owner(self) -> None:
+        """alpha/signals.yaml 的 tech 没写 product → 合法，且其 grants 计入影响面。"""
+        self.write("capabilities.yaml", BASE_CAPS)
+        self.write("signals.yaml", SIGNALS_CAPS_ONLY)
+        self.write("alpha/signals.yaml", SIGNALS_TECH_NO_PRODUCT)
+        self.write("alpha/playbook.yaml", _playbook("alpha", "net.tcp_open", "alpha_entry", "CVE-2020-0001"))
+        self.write("alpha/vulns.jsonl", _vuln("alpha", "CVE-2020-0001", "alpha_entry") + "\n")
+        self.write("beta/capabilities.yaml", OVERRIDE_TCP_RENAMED)
+        self.write("beta/playbook.yaml", _playbook("beta", "net.tcp_open", "beta_entry", "CVE-2020-0002"))
+        self.write("beta/vulns.jsonl", _vuln("beta", "CVE-2020-0002", "beta_entry") + "\n")
+
+        rep = validate.validate_pack(self.root)
+
+        self.assertFalse([e for e in rep.errors if "缺少 product" in e], rep.errors)
+        self.assertEqual(
+            rep.counts["override_impact"],
+            1,
+            "tech 省略 product 时归属到 alpha，影响面必须有 alpha",
+        )
+
+    # --- I3 反面：覆盖引入的新环必须照报（不能因为节点属于基线就漏）---------
+    def test_override_introduced_cycle_still_reported(self) -> None:
+        """基线无环；覆盖给 a.one 加上 implies: [b.two] 造出新环 → 必须报一条。"""
+        self.write("capabilities.yaml", BASE_CAPS_ACYCLE)
+        self.write("signals.yaml", SIGNALS_CAPS_ONLY)
+        self.write("alpha/capabilities.yaml", OVERRIDE_MAKES_CYCLE)
+        self.write("alpha/playbook.yaml", _playbook("alpha", "a.one", "alpha_entry", "CVE-2020-0001"))
+        self.write("alpha/vulns.jsonl", _vuln("alpha", "CVE-2020-0001", "alpha_entry") + "\n")
+
+        rep = validate.validate_pack(self.root)
+
+        cycles = [e for e in rep.errors if "implies 存在环" in e]
+        self.assertEqual(len(cycles), 1, rep.errors)
+        self.assertIn("a.one", cycles[0])
+        self.assertIn("b.two", cycles[0])
+
+
 if __name__ == "__main__":
     unittest.main()

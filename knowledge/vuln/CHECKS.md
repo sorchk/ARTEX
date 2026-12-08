@@ -289,6 +289,9 @@ crypto.hash_crackable → 哈希 / hash / md5 / sha1
 - 分层布局的检查 22–24 由 `merge_capabilities` / `check_overrides` / `product_effective_table` / `validate_pack` 承担（见 §11–§13）。
 - 每条检查独立函数，统一签名 `(path_or_obj, rep, ...) -> None`，通过 `rep.error(where, msg)` / `rep.warn(where, msg)` 报告。
 - 报错位置（`where`）必须能定位到具体文件与键路径，例如 `signals.yaml:caps[sig_svc_admin_console].exclude`。
+  分层模式下 `where` 用相对 PACK_ROOT（或 `--base`）的路径，例如 `alpha/playbook.yaml#entries[0]`、
+  `beta/vulns.jsonl:3` —— 两个产品各有一份 `playbook.yaml`，不带产品前缀就分不清是哪一家。
+  老布局保持只写文件名（`playbook.yaml#entries[0]`），输出逐字节不变。
 - 汇总输出末尾追加一行：「授予来源缺失 N 条 / 前置悬空 N 条 / 前置循环（仅直接循环）N 条 / 缺 exclude N 条 / 否定守卫不足 N 条 / 版本正则两段 N 条 / grants 无支撑 N 条 / 区间问题 N 条 / probe_group 失效 N 条」。前置循环计数为 0 时额外打印一条提示，说明检查 15 只能抓直接循环（见 §2 能力边界）。
 - 分层模式在上一行之后再追加一行：「覆盖未声明 N 条 / 覆盖影响面 N 条 / 私有能力跨产品 N 条」。老布局不打印这一行，保证 `--layout legacy` 的输出逐字节不变。
 - `playbook_entry` 必须同时接受字符串与字符串数组（见 §9）。
@@ -354,6 +357,7 @@ capabilities:
 **判定**：
 
 - 影响面里只有声明方自己 → 不报（自产自用是正常覆盖）。
+- **已作废的产品包不计入影响面**（合并失败的产品先出局，再做影响面判定）：坏包不该把健康产品的覆盖判红。
 - 影响面里有别的产品 → **error**，报错位置 `<product>/capabilities.yaml:overrides`，消息里列出受影响产品。
 - **放行条件**：该 id 的 `overrides` 条目同时满足 `allow_cross_product: true` **且** `reason` 非空。
 
@@ -376,5 +380,9 @@ capabilities:
 **有效词表怎么算**：基线全集 ∪ 该产品覆盖文件里的私有 id ∪ 显式覆盖 id；没有覆盖文件的产品＝基线全集（此时它不可能新增私有能力）。
 
 **级别**：error。**计数键**：`private_cap_shared`。
+
+**产品级 signals 的 `product` 回落**：`<product>/signals.yaml` 里的 `techs[].product` 省略时按所属产品补齐（与 Go 侧 `if t.Product == "" { t.Product = product }` 一致），基线 `signals.yaml` 没有归属产品、仍必须显式写。补齐后的归属同时进入检查 23 的影响面，否则这批 `grants` 会让门禁静默失效。
+
+**`implies` 环只报一次**：分层模式会把基线词表与各产品有效词表合成一张图再查一次，基线自身的环已由 `check_capabilities` 报过，合表那一次按「环的节点集合」去重，只报基线图里没有的新环（覆盖新增边引入的环照报）。
 
 **分层模式下检查 1–21 的落地**（R2b）：按产品各跑一遍，能力存在性用该产品的有效词表；跨产品交叉检查（CVE 的 `playbook_entry` 是否存在、CVE 产品一致性）逐产品成立。检查 14 用「运行时的全局词表」＝基线 ∪ 各产品有效词表；`implies` 环在合表后只查一次，避免同一个基线问题按产品数重复报 N 次。
