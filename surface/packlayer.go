@@ -67,16 +67,25 @@ type PackIssue struct {
 
 // detectLayout 嗅探 dir 用的是哪种布局：任意一个非 "." 开头的一级子目录里
 // 有 playbook.yaml 就是分层布局，否则按老布局读。
+//
+// 容器目录白名单在这里同样生效：容器目录（tests/、examples/、__pycache__ 等）
+// 永远不会被 loadLayered 当产品加载，所以它们里面出现 playbook.yaml 也不能
+// 把整包翻成分层布局——否则会出现「布局判定说有产品、产品扫描却跳过它」
+// 的静默丢包：容器里的内容既不加载也不报错。
 func detectLayout(dir string) PackLayout {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return LayoutLegacy
 	}
 	for _, e := range entries {
-		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+		name := e.Name()
+		if !e.IsDir() || strings.HasPrefix(name, ".") {
 			continue
 		}
-		if fileExists(filepath.Join(dir, e.Name(), "playbook.yaml")) {
+		if isPackContainerDir(name) {
+			continue
+		}
+		if fileExists(filepath.Join(dir, name, "playbook.yaml")) {
 			return LayoutLayered
 		}
 	}

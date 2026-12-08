@@ -68,3 +68,51 @@ func TestLoadLayeredStillFlagsNonContainerDir(t *testing.T) {
 		t.Errorf("issue 应指向 weird 的 %q，实际 %+v", IssueProductLoadFailed, p.Issues[0])
 	}
 }
+
+// TestContainerDirWithPlaybookDoesNotFlipLayout 容器目录里放了 playbook.yaml
+// 也不能把整包翻成分层布局。
+//
+// 为什么不重要不成立：容器目录（tests/、examples/、__pycache__ 等）永远不会被
+// loadLayered 当产品加载。若 detectLayout 不跳过它们，就会出现「布局判定说有
+// 产品、产品扫描却跳过它」——容器里的内容既不加载也不报错，静默丢包，而且
+// 老布局的 playbooks/ 目录同样会被翻掉。
+func TestContainerDirWithPlaybookDoesNotFlipLayout(t *testing.T) {
+	root := t.TempDir()
+	// 老布局的最小可加载形态：根层基线 + playbooks/ 与 vulns/ 容器。
+	writeFile(t, filepath.Join(root, "capabilities.yaml"), testCapabilitiesYAML)
+	writeFile(t, filepath.Join(root, "signals.yaml"), testSignalsYAML)
+	writeFile(t, filepath.Join(root, "playbooks", "alpha.yaml"), testPlaybookYAML)
+	writeFile(t, filepath.Join(root, "vulns", "alpha.jsonl"), testVulnsJSONL)
+	// 只有容器目录里有 playbook.yaml：整包应当仍按老布局读。
+	writeFile(t, filepath.Join(root, "tests", "playbook.yaml"), testPlaybookYAML)
+	writeFile(t, filepath.Join(root, "examples", "playbook.yaml"), testPlaybookYAML)
+
+	p, err := Load(root)
+	if err != nil {
+		t.Fatalf("加载失败: %v", err)
+	}
+	if p.Layout != LayoutLegacy {
+		t.Fatalf("容器目录里的 playbook.yaml 不该翻转布局判定，实际布局 %q", p.Layout)
+	}
+	if len(p.Issues) != 0 {
+		t.Errorf("容器目录不该产生 issue，实际 %+v", p.Issues)
+	}
+	if len(p.Entries) != 1 {
+		t.Errorf("老布局的利用面应照常加载，实际 %d 条", len(p.Entries))
+	}
+}
+
+// TestDetectLayoutIgnoresContainerDirs 直接盯布局嗅探本身：容器目录里的
+// playbook.yaml 不参与判定，容器目录名也不许被当成产品候选。
+func TestDetectLayoutIgnoresContainerDirs(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "tests", "playbook.yaml"), testPlaybookYAML)
+	if got := detectLayout(root); got != LayoutLegacy {
+		t.Errorf("只有容器目录带 playbook.yaml 时应判老布局，实际 %q", got)
+	}
+
+	writeFile(t, filepath.Join(root, "alpha", "playbook.yaml"), testPlaybookYAML)
+	if got := detectLayout(root); got != LayoutLayered {
+		t.Errorf("产品目录带 playbook.yaml 时应判分层布局，实际 %q", got)
+	}
+}

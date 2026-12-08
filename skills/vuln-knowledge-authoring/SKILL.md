@@ -1,6 +1,6 @@
 ---
 name: vuln-knowledge-authoring
-description: 编写或修改 ARTEX 漏洞知识包（knowledge/vuln/ 下的 capabilities.yaml、signals.yaml、playbooks/*.yaml、vulns/*.jsonl）时加载。约束写出的知识包既过 validate.py --strict，又真能在渗透测试中「落能力」——覆盖能力词表纪律、signals 正则与否定守卫、playbook 前置与 grants 闭环、版本线串位等查不出的语义坑。用户要求加产品/漏洞知识、写利用面、补 signals 规则、登记 CVE、扩充能力词表时使用。
+description: 编写或修改 ARTEX 漏洞知识包（knowledge/vuln/ 下的 capabilities.yaml、signals.yaml、<产品>/playbook.yaml、<产品>/vulns.jsonl）时加载。约束写出的知识包既过 validate.py --strict，又真能在渗透测试中「落能力」——覆盖能力词表纪律、signals 正则与否定守卫、playbook 前置与 grants 闭环、版本线串位等查不出的语义坑。用户要求加产品/漏洞知识、写利用面、补 signals 规则、登记 CVE、扩充能力词表时使用。
 whenToUse: 需要改动 knowledge/vuln/ 下任何数据文件时；需要新增产品指纹（techs）、判定信号（caps）、利用面（playbook entry）、漏洞快照（jsonl）时；排查知识包「校验能过但落不了能力」时。
 ---
 
@@ -32,15 +32,27 @@ whenToUse: 需要改动 knowledge/vuln/ 下任何数据文件时；需要新增�
 ## 0. 边界（硬约束）
 
 1. **只写知识包数据。** 允许改动的文件仅限：
-   - `knowledge/vuln/capabilities.yaml`
-   - `knowledge/vuln/signals.yaml`
-   - `knowledge/vuln/playbooks/<product>.yaml`
-   - `knowledge/vuln/vulns/<product>.jsonl`
+   - `knowledge/vuln/capabilities.yaml`（根层基线词表）
+   - `knowledge/vuln/signals.yaml`（根层基线判定规则）
+   - `knowledge/vuln/<产品>/playbook.yaml`（该产品的利用面清单）
+   - `knowledge/vuln/<产品>/vulns.jsonl`（该产品的已知漏洞快照）
+   - `knowledge/vuln/<产品>/capabilities.yaml`（该产品对根层基线词表的覆盖，**可选**）
+   - `knowledge/vuln/<产品>/signals.yaml`（该产品对根层基线判定规则的覆盖，**可选**）
+
+   `<产品>` 是产品目录名，**必须等于 playbook 里的 `product` 字段值**（大小写敏感）。
+   加载器用目录名当产品键，两者不一致会让利用面归属与覆盖文件查找错位。
 
    其余一律不动：**Go 代码**（`agent/`、`server/` 等）、`knowledge/vuln/validate.py`、
    `knowledge/vuln/CHECKS.md`、`knowledge/vuln/README.md`、`knowledge/vuln/DESIGN*.md`、
    数据库 schema（`db/schema.sql`）、以及其它并行流正在改的其它知识包文件。
    需要改校验器语义时，**只写进报告交给维护者**，不要自己改 `validate.py` 让校验通过。
+
+   **目录布局**：知识包是**分层布局**——根层放基线 `capabilities.yaml` / `signals.yaml`，
+   每个产品一个目录 `<产品>/`，目录里放 `playbook.yaml`（必需）、`vulns.jsonl`（可选）、
+   `capabilities.yaml` / `signals.yaml`（覆盖，可选）。
+   **不要**在包根下新建 `playbooks/` 或 `vulns/` 这两个老布局容器目录——
+   它们是迁移前的残留，加载器会跳过它们，里面写的东西**既不加载也不报错**（静默丢失）。
+   老布局（`playbooks/*.yaml` + `vulns/*.jsonl`）只作为兼容读取路径存在，新增数据一律用分层布局。
 
    **本技能目录里的两份副本同样是只读的**：`skills/vuln-knowledge-authoring/scripts/validate.py`
    与 `skills/vuln-knowledge-authoring/references/CHECKS.md`。它们由 `scripts/sync_pack.sh`
@@ -55,7 +67,7 @@ whenToUse: 需要改动 knowledge/vuln/ 下任何数据文件时；需要新增�
 
 3. **禁止把密钥 / 凭据值写进知识包。** 知识包会被下发到每个 worker，是通用知识，不是本次任务的战果。
    - `signals.yaml` 的 `match` 里不得出现任何真实口令、token、cookie、私钥、API key 字面量。
-   - `playbooks/*.yaml` 的 `probe[].action`、`evidence_template` 里一律用占位符：
+   - `<产品>/playbook.yaml` 的 `probe[].action`、`evidence_template` 里一律用占位符：
      `<attacker_host>`、`<port>`、`<UNIQUE_MARKER>`、`<target_ip>`、`<version_or_unknown>`。
    - `evidence_template` 描述**证据长什么样**，不描述**这次拿到了什么值**。
    - 唯一例外是「判定密钥材料是否存在」这类信号的正则（如 `-----BEGIN ... PRIVATE KEY-----`）——
@@ -111,16 +123,70 @@ bash "${SKILL_DIR}/scripts/validate_pack.sh"
 
 ---
 
+## 0.2 分层布局速查（写之前先对一遍目录）
+
+知识包是**分层布局**：根层是**基线**，每个产品一个**产品目录**。
+
+```
+knowledge/vuln/
+├── capabilities.yaml          # 根层基线：能力词表
+├── signals.yaml               # 根层基线：判定规则
+├── <产品>/
+│   ├── playbook.yaml          # 必需：该产品的利用面清单
+│   ├── vulns.jsonl            # 可选：该产品的已知漏洞快照
+│   ├── capabilities.yaml      # 可选：覆盖根层基线能力词表
+│   └── signals.yaml           # 可选：覆盖根层基线判定规则
+├── tests/                     # 包根允许存在的非产品容器目录（加载器白名单跳过）
+├── examples/
+└── __pycache__/               # 同上
+```
+
+**四条硬纪律**：
+
+1. **目录名 == playbook 的 `product` 字段值**（大小写敏感，不归一化）。加载器拿目录名当产品键，
+   两者不一致会让利用面归属与覆盖文件查找错位。
+2. **产品目录里 `playbook.yaml` 必需**；`vulns.jsonl` 缺失＝该产品没有 CVE，不是错误。
+3. **不要新建 `playbooks/`、`vulns/`**（老布局容器）。加载器按白名单跳过它们，
+   里面写的东西**既不加载也不报错** —— 静默丢失。
+4. **产品目录里的 `capabilities.yaml` / `signals.yaml` 是「覆盖」，不是「另起一套」**：
+   文件里出现的条目替换基线里的同 id 条目；基线里没有的 id = 该产品的**私有能力**；
+   文件里没提到的基线能力**照常继承**。覆盖必须声明（校验项 22–24，见 §0.2 与 `CHECKS.md` §11–13）。
+
+**覆盖声明的最小写法**：
+
+```yaml
+# knowledge/vuln/<产品>/capabilities.yaml
+version: 1
+overrides:
+  - id: exec.cmd          # 必须与下面被改的条目 id 一致
+    reason: 本产品的 exec.cmd 判定依据不同（无 shell 回显）
+    # 影响面里有别的产品时，还必须加：
+    # allow_cross_product: true
+capabilities:
+  - id: exec.cmd          # 与基线不同的完整定义
+    ...
+```
+
+- 改了基线条目却**没在 `overrides` 里声明** → 校验项 22 报错，该产品包被拒绝。
+- 声明了 `reason` 为空 → 视同没声明。
+- 被覆盖的能力**别的产品也在引用** → 必须加 `allow_cross_product: true` + 非空 `reason`（校验项 23）。
+- 覆盖文件里**基线没有的 id** = 私有能力，只能被本产品引用（校验项 24）。
+
+**「逐字段相同」不算漂移**：只调整 `scopes` / `implies` 的顺序不算改语义，不需要声明。
+完整的六状态判定口径见 `CHECKS.md` §11（覆盖声明缺失）、§12（覆盖影响面）、§13（私有能力跨产品引用）。
+
+---
+
 ## 1. 五步顺序（不可跳步）
 
 顺序即依赖。跳步的典型症状是「校验报引用了不存在的 id」。
 
 | 步 | 动作 | 落在哪个文件 | 完成标志 |
 |---|---|---|---|
-| 1 | **认产品**：产品指纹与版本提取规则 | `signals.yaml` → `techs[]` | `name_patterns` 能认出该产品；`version_patterns` 能提取**三段**版本 |
-| 2 | **认能力**：把新出现的能力形态登记进词表 | `capabilities.yaml` → `capabilities[]` | 每条新能力都有 `granted_by`（怎么被一条事实证实）与合法 `scopes` |
-| 3 | **写利用面**：可打的面、前置、探测步骤、授予什么 | `playbooks/<product>.yaml` → `entries[]` | `requires` 全部可获得、无循环；`grants` 每条都有 probe 支撑 |
-| 4 | **登记漏洞**：CVE 与版本区间的归属 | `vulns/<product>.jsonl` | 每行一个 CVE 对象；`affected_versions` 与 entry 区间有交集 |
+| 1 | **认产品**：产品指纹与版本提取规则 | `signals.yaml` → `techs[]`（或 `<产品>/signals.yaml`） | `name_patterns` 能认出该产品；`version_patterns` 能提取**三段**版本 |
+| 2 | **认能力**：把新出现的能力形态登记进词表 | `capabilities.yaml` → `capabilities[]`（或 `<产品>/capabilities.yaml`） | 每条新能力都有 `granted_by`（怎么被一条事实证实）与合法 `scopes` |
+| 3 | **写利用面**：可打的面、前置、探测步骤、授予什么 | `<产品>/playbook.yaml` → `entries[]` | `requires` 全部可获得、无循环；`grants` 每条都有 probe 支撑 |
+| 4 | **登记漏洞**：CVE 与版本区间的归属 | `<产品>/vulns.jsonl` | 每行一个 CVE 对象；`affected_versions` 与 entry 区间有交集 |
 | 5 | **校验** | — | `bash "${SKILL_DIR}/scripts/validate_pack.sh"` 零 error |
 
 顺序理由：
@@ -150,7 +216,7 @@ bash "${SKILL_DIR}/scripts/validate_pack.sh"
 
 - 正例：`db.exec_cmd`、`input.expression`、`exec.cmd`、`svc.admin_console`
 - 反例（不要这样写）：`h2_rce`、`struts2_ssti`、`log4j_jndi` —— 这些是**利用面（playbook entry）**，不是能力。
-- 能力 id 里**不许出现产品名或漏洞名**。产品差异走 `playbooks/<product>.yaml` 的 `requires` 表达。
+- 能力 id 里**不许出现产品名或漏洞名**。产品差异走 `<产品>/playbook.yaml` 的 `requires` 表达。
 
 ### 2.3 每条新能力必须能回答「怎么被一条事实证实」
 
@@ -305,7 +371,7 @@ assert all(not re.search(match, s) or re.search(exclude, s) for s in neg), '否�
 
 ---
 
-## 4. playbook 纪律（playbooks/<product>.yaml）
+## 4. playbook 纪律（<产品>/playbook.yaml）
 
 ### 4.1 entry 的必备结构
 
@@ -427,7 +493,7 @@ svc.admin_console → 控制台 / console / 后台
   每个 entry id 必须存在于同一 playbook 文件；命名形式 `probe_group: group_name` 要求该文件顶层有
   `probe_groups:` 映射且组名是其中一个键（文件没有该映射时命名形式视为合法）。
   用途：版本区间重叠的多个 entry（校验项 20c warn）用 `probe_group` 标注「同组只排最高优先级的一条」。
-- **禁止 entry 级 `affected_versions`**：区间只写在 `vulns/*.jsonl`（见 §5）。
+- **禁止 entry 级 `affected_versions`**：区间只写在 `<产品>/vulns.jsonl`（见 §5）。
 - `detect[]` 是**提示**不是判定依据 —— 不要把判据只写在 `detect` 里。
 - `evidence_template` 用占位符写**证据形态**，不写真实值。
 
@@ -439,8 +505,8 @@ svc.admin_console → 控制台 / console / 后台
 
 | 线 | 写在哪 | 含义 | 用途 |
 |---|---|---|---|
-| **A. surface 区间** | `playbooks/<product>.yaml` → `entry.requires.version.ranges` | 这个**利用面**在哪些版本存在 | 候选排队（这个面能不能打） |
-| **B. CVE 区间** | `vulns/<product>.jsonl` → 每行的 `affected_versions` | 某个 **CVE 编号**在哪些版本被认定受影响 | 报告归因（挂不挂这个 CVE 号） |
+| **A. surface 区间** | `<产品>/playbook.yaml` → `entry.requires.version.ranges` | 这个**利用面**在哪些版本存在 | 候选排队（这个面能不能打） |
+| **B. CVE 区间** | `<产品>/vulns.jsonl` → 每行的 `affected_versions` | 某个 **CVE 编号**在哪些版本被认定受影响 | 报告归因（挂不挂这个 CVE 号） |
 
 A 成立而 B 不成立 → 这是「产品特性被误用」型发现：**照样要测、照样要报，只是不挂 CVE 号**。
 
@@ -503,6 +569,9 @@ bash "${SKILL_DIR}/scripts/validate_pack.sh"
 - 若输出里出现新检查项（14–21：授予来源 / 前置悬空循环 / exclude 必填 / 否定守卫 / 版本正则三段 /
   grants 支撑 / 区间重叠与风格 / probe_group 失效），按 `CHECKS.md` 对应条目修**数据**，
   不要改校验器。
+- 分层布局还多跑三项（22–24：覆盖声明缺失 / 覆盖影响面 / 私有能力跨产品引用）。
+  这三项**只在分层布局下运行**，报错位置形如 `tomcat/capabilities.yaml:capabilities[i]`、
+  `tomcat/playbook.yaml`，按这个路径定位。
 - 20c（跨 entry 的 surface 区间重叠）会产生一批 warn，CHECKS.md §0 说明这是**正常的真实信号**：
   不要为了压 warn 数字去改区间数据，也不要改校验器。只看 error 分布时加 `--no-strict`。
 - 报错位置形如 `signals.yaml:caps[sig_svc_admin_console].exclude` —— 按这个路径定位。
@@ -521,7 +590,7 @@ bash "${SKILL_DIR}/scripts/validate_pack.sh"
 
 - 新增 capability → 有授予来源（signals 规则 or entry `grants`）？（校验项 14）
 - 新增 entry → `requires` 的每个 cap 都有来源且不是自己 grants 的唯一来源？（校验项 15）
-- 新增 entry → `cves` 里的每个 CVE 已在 `vulns/<product>.jsonl` 登记，且 product 一致？
+- 新增 entry → `cves` 里的每个 CVE 已在 `<产品>/vulns.jsonl` 登记，且 product 一致？
 - 新增/修改 jsonl 行 → `playbook_entry` 指向的 entry 存在？
 - 新增/修改 entry → `requires.version.ranges` 与该 CVE 的 `affected_versions` **有交集**（无交集 → 交叉引用 error）？
 
@@ -545,8 +614,13 @@ bash "${SKILL_DIR}/scripts/validate_pack.sh"
 ## 8. 最小示例：一个产品的完整四件套（可直接复制改名）
 
 下面以 **tomcat 的 AJP Ghostcat** 为例，走完 §1 的五步。示例字段全部来自仓库现状
-（`capabilities.yaml` / `signals.yaml` / `playbooks/h2.yaml` / `vulns/sample.jsonl`），
+（`capabilities.yaml` / `signals.yaml` / `tomcat/playbook.yaml` / `tomcat/vulns.jsonl`），
 可复制后改名直接用。
+
+> **本例的四个文件落在哪里**：能力词表与 signals 增量写在**根层基线**
+> （`knowledge/vuln/capabilities.yaml` / `knowledge/vuln/signals.yaml`）；
+> 利用面与漏洞快照写在**产品目录** `knowledge/vuln/tomcat/` 下
+> （`playbook.yaml` / `vulns.jsonl`）。
 
 ### 8.1 能力词表增量（`capabilities.yaml`）
 
@@ -592,7 +666,7 @@ bash "${SKILL_DIR}/scripts/validate_pack.sh"
 - `match` 里用有界 `[^，。；\n]{0,20}` 而不是 `.*`。
 - `evidence_required: true`，且没写 `fields`（默认全字段）。
 
-### 8.3 利用面（`playbooks/tomcat.yaml`）
+### 8.3 利用面（`tomcat/playbook.yaml`）
 
 ```yaml
 product: tomcat
@@ -676,7 +750,7 @@ entries:
 - `success_criteria` 两条全真才算成功，其中一条是隔离判据。
 - `evidence_template` 全是占位符，没有真实 secret / 真实响应内容。
 
-### 8.4 漏洞快照（`vulns/tomcat.jsonl`，一行一个 JSON 对象）
+### 8.4 漏洞快照（`tomcat/vulns.jsonl`，一行一个 JSON 对象）
 
 ```json
 {"cve":"CVE-2019-0232","product":"tomcat","aliases":["apache tomcat"],"affected_versions":[">=7.0.0 <=7.0.93",">=8.5.0 <=8.5.39",">=9.0.1 <=9.0.17"],"severity":"critical","surface":"rce","summary":"Tomcat AJP Ghostcat 文件包含与代码执行（Windows + enableCmdOnlyArguments 默认开启）","refs":["https://nvd.nist.gov/vuln/detail/CVE-2019-0232"],"playbook_entry":"tomcat_ajp_ghostcat"}
@@ -684,7 +758,7 @@ entries:
 
 要点：
 
-- 一行一个 JSON 对象，字段与 `vulns/sample.jsonl` 现状一致：
+- 一行一个 JSON 对象，字段与 `tomcat/vulns.jsonl` 现状一致：
   `cve` / `product` / `aliases` / `affected_versions` / `severity` / `surface` / `summary` / `refs` / `playbook_entry`。
 - `affected_versions` 是 **CVE 区间**，与 entry 的 surface 区间（本例重合，因为该利用面只在受影响版本存在）分开维护。
 - `playbook_entry` 指向 8.3 里存在的 entry id；**还没写利用面的 CVE 写 `null`**（表示「尚未编写利用面」，不是「无漏洞」）。
@@ -697,9 +771,9 @@ signals.yaml  techs[tomcat]  ──识别产品/版本──▶  info.version@as
         │                                              │
         └─ caps[sig_svc_ajp_exposed] ──授予────────────┤
                                                        ▼
-capabilities.yaml  svc.ajp_service_exposed ◀──requires── playbooks/tomcat.yaml
+capabilities.yaml  svc.ajp_service_exposed ◀──requires── tomcat/playbook.yaml
                                                        │  (tomcat_ajp_ghostcat)
-vulns/tomcat.jsonl  CVE-2019-0232 ──区间匹配──▶ 候选排队
+tomcat/vulns.jsonl  CVE-2019-0232 ──区间匹配──▶ 候选排队
                                                        │
                               probe s2/s3 成功 ──grants──▶ file.read@host, exec.cmd@host
 ```

@@ -21,6 +21,15 @@
 | 20 | 区间重叠与开闭区间混用 | error / warn | playbooks × vulns |
 | 21 | `probe_group` 引用必须存在 | error | playbooks |
 
+分层布局（`<product>/playbook.yaml` 存在即自动启用，判定规则见 §11）另有 **3 项**（编号 22–24），
+只在分层模式下生效。老布局（`--layout legacy`）**不跑**这三项，输出与引入分层支持之前逐字节一致。
+
+| 编号 | 检查 | 级别 | 数据来源 |
+|---|---|---|---|
+| 22 | 覆盖声明缺失（改基线已有条目必须在 `overrides` 里声明） | error | `<product>/capabilities.yaml` × 根基线词表 |
+| 23 | 覆盖影响面（被覆盖能力被声明方以外的产品引用） | error | 覆盖文件 × 各产品 playbook / signals |
+| 24 | 私有能力跨产品引用 | error | 各产品有效词表 × 各产品 playbook / signals |
+
 `--strict` 把 warn 升级为 error。**阶段 0 验收线是「零 error」**，warn 允许存在但每条都要有解释。
 
 **warn 不阻塞**：默认模式下 warn 只打印、不影响退出码（退出码 0 = 无 error）；只有 `--strict` 才把 warn 当 error。跨 entry 的 surface 区间重叠（20c）会产出几十条 warn，这是**正常的真实信号** —— 跨 entry 重叠普遍存在，`probe_group` 是解药（见 §7）。**不要为了压 warn 数字去改区间数据。**
@@ -254,6 +263,9 @@ crypto.hash_crackable → 哈希 / hash / md5 / sha1
 | 19 | `grants` 每条能力都要在 probe / success_criteria 文本里有对应验证词（关键词表见 §6） |
 | 20 | entry 内区间不重叠；同 product 区间风格统一；重叠 entry 对用 `probe_group` 区分 |
 | 21 | `probe_group` 引用的 entry 都要存在 |
+| 22 | 产品覆盖文件里**每一条**与基线不同的能力，都必须在 `overrides` 里写 `{id, reason}`；`reason` 非空 |
+| 23 | 被覆盖的能力若被别的产品引用，覆盖头要加 `allow_cross_product: true` + 非空 `reason`，或改成产品私有能力 |
+| 24 | 私有能力只用在自己产品的 playbook / signals 里；别的产品要用的能力必须进基线词表 |
 
 ### `playbook_entry` 的两种写法
 
@@ -274,8 +286,116 @@ crypto.hash_crackable → 哈希 / hash / md5 / sha1
 ## 10. 校验器实现约定
 
 - 新检查编号 14–21，函数名 `check_grant_sources` / `check_entry_preconditions` / `check_exclude_present` / `check_negative_guard` / `check_version_pattern` / `check_grants_support` / `check_version_ranges` / `check_probe_group`。
+- 分层布局的检查 22–24 由 `merge_capabilities` / `check_overrides` / `product_effective_table` / `validate_pack` 承担（见 §11–§13）。
 - 每条检查独立函数，统一签名 `(path_or_obj, rep, ...) -> None`，通过 `rep.error(where, msg)` / `rep.warn(where, msg)` 报告。
 - 报错位置（`where`）必须能定位到具体文件与键路径，例如 `signals.yaml:caps[sig_svc_admin_console].exclude`。
+  分层模式下 `where` 用相对 PACK_ROOT（或 `--base`）的路径，例如 `alpha/playbook.yaml#entries[0]`、
+  `beta/vulns.jsonl:3` —— 两个产品各有一份 `playbook.yaml`，不带产品前缀就分不清是哪一家。
+  老布局保持只写文件名（`playbook.yaml#entries[0]`），输出逐字节不变。
 - 汇总输出末尾追加一行：「授予来源缺失 N 条 / 前置悬空 N 条 / 前置循环（仅直接循环）N 条 / 缺 exclude N 条 / 否定守卫不足 N 条 / 版本正则两段 N 条 / grants 无支撑 N 条 / 区间问题 N 条 / probe_group 失效 N 条」。前置循环计数为 0 时额外打印一条提示，说明检查 15 只能抓直接循环（见 §2 能力边界）。
+- 分层模式在上一行之后再追加一行：「覆盖未声明 N 条 / 覆盖影响面 N 条 / 私有能力跨产品 N 条」。老布局不打印这一行，保证 `--layout legacy` 的输出逐字节不变。
 - `playbook_entry` 必须同时接受字符串与字符串数组（见 §9）。
 - **不改动**既有 13 项检查的语义与编号。
+
+---
+
+## 11. 检查 22：覆盖声明缺失
+
+**布局前提**：一级子目录里存在 `playbook.yaml` → 该目录是一个产品，走分层布局；老布局（`playbooks/*.yaml`）不跑本检查。点开头的目录（如草稿区 `.drafts/`）永远不是产品。
+
+**包根的非产品容器目录**：包根允许存在几个**确知不是产品**的容器目录，加载器按白名单跳过它们，不把它们当产品目录：
+
+| 目录 | 用途 |
+|---|---|
+| `playbooks/`、`vulns/` | 老布局的两个容器目录（迁移前的残留，迁移后应当被删掉） |
+| `tests/` | 校验器与迁移等价性的单元测试 |
+| `examples/` | 端到端演算文档 |
+| `__pycache__/` | Python 跑过之后留下的字节码目录 |
+
+校验器侧本来就只认「含 `playbook.yaml` 的一级子目录」（`_product_dirs`），所以容器目录天然不参与检查；**Go 加载器侧**是把包根的每个非 `.` 开头一级目录都当产品目录，所以需要这份白名单（`surface/packlayer.go` 的 `packContainerDirs`）。
+
+白名单是白名单，不是「只认含 `playbook.yaml` 的目录」那种宽松做法：**白名单外的目录缺 `playbook.yaml` 照样报 `product_load_failed`** ——「产品目录丢了 playbook.yaml」必须显式炸出来，不能变成静默丢包。
+
+**覆盖文件**：`<pack_root>/<product>/capabilities.yaml`，形如
+
+```yaml
+version: 1
+overrides:
+  - id: exec.cmd          # 必须与下面被改的条目 id 一致
+    reason: 本产品的 exec.cmd 判定依据不同（无 shell 回显）
+capabilities:
+  - id: exec.cmd
+    ...                   # 与基线不同的完整定义
+```
+
+**规则**：覆盖文件里每一条 `capabilities[]` 按**六状态顺序**（顺序本身是语义）判定：
+
+| 状态 | 条件 | 结果 |
+|---|---|---|
+| 1 产品私有能力 | id 不在基线词表里 | 允许，无需声明，直接进全局词表 |
+| 2 等同继承 | 与基线条目**逐字段相同** | 允许，无需声明（用基线定义） |
+| 3 显式覆盖 | 与基线不同，且 `overrides` 里声明了该 id（`reason` 非空） | 允许，用产品版本 |
+| 4 未声明漂移 | 与基线不同，且没声明 | **error**（报错位置 `<product>/capabilities.yaml:capabilities[i]`），该产品包被拒绝 |
+| 5 声明缺失 | `overrides` 声明了 id，但文件里没有该条目 | **error**（报错位置 `<product>/capabilities.yaml:overrides`），该产品包被拒绝 |
+| 6 声明无效 | `overrides` 条目 `reason` 为空/空白（或缺 `id`） | 视为没声明：`reason` 为空的声明报 **error** 并按「未声明漂移」处理，同一个 id 只报一次 |
+
+**「逐字段相同」的比对口径**（与 Go 加载器的 `capabilityContentEqual` 一致）：
+
+- `id` / `name` / `category` / `negative` / `deprecated`：精确比较（**不去空格**）；
+- `granted_by` / `grants`：各自去首尾空白后比较；
+- `scopes` / `implies`：按**集合**比较（顺序无关、重复不计）。
+
+所以「只是把 `scopes` 换了个顺序」**不算**漂移，不需要声明。
+
+**继承语义**：产品目录里没有覆盖文件 ＝ 整份继承基线，有效词表就是基线，检查 22–24 对它不产生任何条目。
+
+**基线缺失**：根目录没有 `capabilities.yaml` 时按空基线处理（不报错）；此时产品覆盖文件里的每条能力都是「产品私有能力」。
+
+**级别**：error。**计数键**：`override_undeclared`。
+
+---
+
+## 12. 检查 23：覆盖影响面
+
+**为什么有这条**：能力定义在运行时的查表是**全局**的，无法只对一个产品生效。所以允许覆盖，但必须让作者知道「这一改会影响谁」。采用「重路径 + 影响面门禁」：加载器算出被覆盖能力 id 的影响面集合，影响面含声明方以外的产品时，该产品包被跳过并标红 —— 除非覆盖头显式放行。
+
+**影响面集合**（引用来源，与 Go 侧 `capabilityImpactSet` 一致）：
+
+1. entry 的 `requires.all_of` / `any_of` / `none_of` 里的 `cap`；
+2. entry 的 `grants[].cap`；
+3. 能力定义 `implies` 链（含**上游闭包**：改一个能力会连带影响所有能推出它的更强能力）；
+4. `granted_by` 里点到的 signal 所授予的能力（`granted_by` 里出现的 signal id → 该 signal 的 `cap`）；
+5. `signals.techs[].grants[].cap`（按 tech 的 `product` 归属）。
+
+**判定**：
+
+- 影响面里只有声明方自己 → 不报（自产自用是正常覆盖）。
+- **已作废的产品包不计入影响面**（合并失败的产品先出局，再做影响面判定）：坏包不该把健康产品的覆盖判红。
+- 影响面里有别的产品 → **error**，报错位置 `<product>/capabilities.yaml:overrides`，消息里列出受影响产品。
+- **放行条件**：该 id 的 `overrides` 条目同时满足 `allow_cross_product: true` **且** `reason` 非空。
+
+> 注意：关键名是 `allow_cross_product`（plan 文本里出现过的 `allow_cross_project` 是笔误，代码只认 `allow_cross_product`）。
+
+**级别**：error。**计数键**：`override_impact`。
+
+---
+
+## 13. 检查 24：私有能力跨产品引用
+
+**私有能力**：出现在某产品有效词表里、但**不在基线词表**里的 id（即这个产品自己新增的能力）。
+
+**规则**：私有能力只允许被**声明它的产品**的 playbook / signals 引用。别的产品的 entry / techs 引用它 → **error**，报错位置是被引用方之外的那个「引用方」：
+
+- `<referencing_product>/playbook.yaml`：`引用了产品 X 的私有能力 cid`。
+
+**与加载器的分工**：加载器会跳过**引用方**的产品包；校验器只报错，不执行跳过（校验器不改数据）。
+
+**有效词表怎么算**：基线全集 ∪ 该产品覆盖文件里的私有 id ∪ 显式覆盖 id；没有覆盖文件的产品＝基线全集（此时它不可能新增私有能力）。
+
+**级别**：error。**计数键**：`private_cap_shared`。
+
+**产品级 signals 的 `product` 回落**：`<product>/signals.yaml` 里的 `techs[].product` 省略时按所属产品补齐（与 Go 侧 `if t.Product == "" { t.Product = product }` 一致），基线 `signals.yaml` 没有归属产品、仍必须显式写。补齐后的归属同时进入检查 23 的影响面，否则这批 `grants` 会让门禁静默失效。
+
+**`implies` 环只报一次**：分层模式会把基线词表与各产品有效词表合成一张图再查一次，基线自身的环已由 `check_capabilities` 报过，合表那一次按「环的节点集合」去重，只报基线图里没有的新环（覆盖新增边引入的环照报）。
+
+**分层模式下检查 1–21 的落地**（R2b）：按产品各跑一遍，能力存在性用该产品的有效词表；跨产品交叉检查（CVE 的 `playbook_entry` 是否存在、CVE 产品一致性）逐产品成立。检查 14 用「运行时的全局词表」＝基线 ∪ 各产品有效词表；`implies` 环在合表后只查一次，避免同一个基线问题按产品数重复报 N 次。
