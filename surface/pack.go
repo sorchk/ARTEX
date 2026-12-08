@@ -229,6 +229,15 @@ type Pack struct {
 	Entries      []Entry
 	Vulns        []Vuln
 
+	// ProductCapabilities is the effective capability table of one product,
+	// merged from its <product>/capabilities.yaml override file. A product
+	// with no override file has no key here: readers fall back to the
+	// baseline Capabilities.
+	ProductCapabilities map[string]map[string]Capability
+	// Overridden maps a baseline capability id to the products that override
+	// it, so the page can say "此能力被 N 个产品覆盖".
+	Overridden map[string][]string
+
 	// capabilityOrder keeps a stable iteration order for capability ids.
 	capabilityOrder []string
 }
@@ -237,6 +246,23 @@ type Pack struct {
 func (p *Pack) Capability(id string) (Capability, bool) {
 	c, ok := p.Capabilities[id]
 	return c, ok
+}
+
+// CapabilityFor returns the capability with the given id as seen by one
+// product: the product's effective table first, the baseline second.
+//
+// A product without an override file has no entry in ProductCapabilities, so
+// the lookup simply falls through to the baseline. The fallback also covers a
+// product whose effective table is missing the id: the effective table is the
+// full baseline plus private and overridden entries, so a miss means the id is
+// unknown to this pack either way.
+func (p *Pack) CapabilityFor(product, id string) (Capability, bool) {
+	if table, ok := p.ProductCapabilities[product]; ok {
+		if c, ok := table[id]; ok {
+			return c, true
+		}
+	}
+	return p.Capability(id)
 }
 
 // EntryByID finds a surface by its entry id.
@@ -481,7 +507,12 @@ func Load(dir string) (*Pack, error) {
 	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
 		return nil, fmt.Errorf("surface: 知识包目录不存在: %s", dir)
 	}
-	p := &Pack{Dir: dir, Capabilities: map[string]Capability{}}
+	p := &Pack{
+		Dir:                 dir,
+		Capabilities:        map[string]Capability{},
+		ProductCapabilities: map[string]map[string]Capability{},
+		Overridden:          map[string][]string{},
+	}
 
 	p.Layout = detectLayout(dir)
 	var err error
