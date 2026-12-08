@@ -816,6 +816,7 @@ CREATE TABLE IF NOT EXISTS agents (
     max_turns         INTEGER NOT NULL DEFAULT 0,
     run_seconds       INTEGER NOT NULL DEFAULT 1200,
     web_search        BOOLEAN NOT NULL DEFAULT false,
+    no_shell          BOOLEAN NOT NULL DEFAULT false,
     interactive_shell BOOLEAN NOT NULL DEFAULT false,
     wrapup_prompt     TEXT NOT NULL DEFAULT '',
     wrapup_max_turns  INTEGER NOT NULL DEFAULT 0,
@@ -836,6 +837,9 @@ ALTER TABLE agents ADD COLUMN IF NOT EXISTS trigger_max_parallel INTEGER NOT NUL
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS llm_profile_id BIGINT REFERENCES llm_profiles(id) ON DELETE SET NULL;
 -- run_seconds 单次 run 墙钟默认 600→1200:只改列默认(影响将来新插入的行),不动旧库存量行。
 ALTER TABLE agents ALTER COLUMN run_seconds SET DEFAULT 1200;
+-- no_shell:该 agent 不执行任何命令(只读/写作型 agent,如知识包作者)。
+-- 加列迁移(已发版,旧库升级补列;新库 CREATE 已含)。默认值 false=旧 agent 行为不变。
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS no_shell BOOLEAN NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS idx_agents_llm_profile ON agents(llm_profile_id) WHERE llm_profile_id IS NOT NULL;
 DROP TRIGGER IF EXISTS trg_agents_upd ON agents;
 CREATE TRIGGER trg_agents_upd BEFORE UPDATE ON agents

@@ -177,6 +177,8 @@ type builtinAgent struct {
 	key, name, role, desc string
 	vars                  []promptVar
 	interactiveShell      bool // 建行时的默认交互式 shell 开关；ON CONFLICT 不覆盖用户后续手动开关
+	webSearch             bool // 建行时的默认联网检索开关；ON CONFLICT 不覆盖用户后续手动开关
+	noShell               bool // 建行时的默认「不执行任何命令」开关；ON CONFLICT 不覆盖用户后续手动开关
 	runSeconds            *int // 建行时的单次 run 墙钟上限(秒)；nil=用种子默认(1200)，0=不限时
 }
 
@@ -193,26 +195,34 @@ var builtinAgents = []builtinAgent{
 		{"EngagementDescription", "任务描述（测试对象/背景）", "测试 example.com 站点", "exploration"},
 		// Now 是全局 runtime 变量(见 server.globalPromptVars),不再在各 agent 目录里
 		// 重复定义,否则 withGlobalVars 追加时会与全局项撞名。
-	}, false, nil},
+	}, false, false, false, nil},
 	{"planner", "规划", "planner", "读取态势、判定目标，只在确有未覆盖的新方向时补充探索意图（每任务一个规划循环）。", []promptVar{
 		{"Goal", "任务总目标", "拿下 example.com 的管理员权限", "exploration"},
 		{"AssetSummary", "资产计数/类型分布摘要(可选)", "domain:3 ip:5 site:2", "distilled"},
-	}, false, nil},
+	}, false, false, false, nil},
 	{"mainagent", "主", "main", "人机接口：观察进展，把人的意图落成 hint 或高优先级意图。", []promptVar{
 		{"Goal", "当前任务目标", "拿下 example.com 的管理员权限", "exploration"},
 		{"AssetSummary", "开局态势摘要(可选)", "domain:3 ip:5", "distilled"},
 		{"FindingsSummary", "已确认漏洞摘要(可选)", "high:1 medium:2", "distilled"},
-	}, false, nil},
+	}, false, false, false, nil},
 	{"worker", "执行", "worker", "领取一条意图执行，把发现的事实/漏洞写回知识图谱后停止。", []promptVar{
 		{"ProxyAddr", "记录代理地址(驱动 if 双文案)", "127.0.0.1:8080", "runtime"},
 		{"WorkerName", "worker 自我标识(可选)", "worker-1", "runtime"},
-	}, false, nil},
+	}, false, false, false, nil},
 	// Auto:内置「平台操作」agent。不参与渗透编排循环,经对话页驱动,用工具操作平台。
-	{"auto", "Auto", "assistant", "平台操作助手：用工具管理任务(建/看/暂停/给提示)与资产，并可创建/修改 skill、自定义工具、MCP。", nil, false, nil},
+	{"auto", "Auto", "assistant", "平台操作助手：用工具管理任务(建/看/暂停/给提示)与资产，并可创建/修改 skill、自定义工具、MCP。", nil, false, false, false, nil},
 	// Asset mapper: read-only assistant used by the topology canvas and asset views.
-	{"asset_mapper", "资产梳理", "assistant", "资产梳理助手：汇总公网、边界与内网资产关系，基于真实资产数据解释入站路径，不凭空推断连接。", nil, false, nil},
+	{"asset_mapper", "资产梳理", "assistant", "资产梳理助手：汇总公网、边界与内网资产关系，基于真实资产数据解释入站路径，不凭空推断连接。", nil, false, false, false, nil},
 	// 渗透测试:内置「独立渗透」agent。经对话页驱动,一人从侦察到收尾走完整条渗透链,自己规划自己执行自己验证。默认开启交互式 shell。
-	{"pentest", "渗透测试", "assistant", "独立渗透 agent：一人从侦察→找攻击面→深入利用→验证→收尾走完整条链，自己规划、自己执行、自己对抗式验证。", nil, true, intp(0)},
+	{"pentest", "渗透测试", "assistant", "独立渗透 agent：一人从侦察→找攻击面→深入利用→验证→收尾走完整条链，自己规划、自己执行、自己对抗式验证。", nil, true, false, false, intp(0)},
+	// 知识包作者:内置「知识包写作」agent。联网检索产品漏洞与利用面信息,把结论写成
+	// 知识包草稿;**不执行任何命令**(noShell=true),只写文件/知识包。
+	{
+		key: "knowledge_author", name: "知识包作者", role: "assistant",
+		desc:      "联网检索产品漏洞与利用面信息，把结论写成知识包草稿；不执行任何命令。",
+		webSearch: true,
+		noShell:   true,
+	},
 }
 
 // seedBuiltins inserts the fixed built-in agents and their variable catalog (idempotent).
@@ -220,10 +230,10 @@ func (d *DB) seedBuiltins() error {
 	for _, a := range builtinAgents {
 		var agentID int64
 		err := d.QueryRow(`
-INSERT INTO agents(key, name, description, role, builtin, enabled, interactive_shell, run_seconds)
-VALUES ($1, $2, NULLIF($3,''), $4, true, true, $5, COALESCE($6, 1200))
+INSERT INTO agents(key, name, description, role, builtin, enabled, web_search, no_shell, interactive_shell, run_seconds)
+VALUES ($1, $2, NULLIF($3,''), $4, true, true, $5, $6, $7, COALESCE($8, 1200))
 ON CONFLICT (key) DO UPDATE SET name = EXCLUDED.name, description = EXCLUDED.description
-RETURNING id`, a.key, a.name, a.desc, a.role, a.interactiveShell, a.runSeconds).Scan(&agentID)
+RETURNING id`, a.key, a.name, a.desc, a.role, a.webSearch, a.noShell, a.interactiveShell, a.runSeconds).Scan(&agentID)
 		if err != nil {
 			return fmt.Errorf("agent %s: %w", a.key, err)
 		}
@@ -253,6 +263,16 @@ ON CONFLICT (agent_id, var_name) DO UPDATE
 			return fmt.Errorf("seed interactive_shell defaults: %w", err)
 		}
 		_ = d.SetSetting("interactive_shell_default_v1", "true")
+	}
+	// Default-on no_shell + web_search for the knowledge pack author — ONCE.
+	// 知识包作者只做「联网检索 + 写知识包草稿」,绝不执行命令(见 agents.no_shell)。
+	// 只命中 key='knowledge_author' 一行,不能误伤其它 agent;ON CONFLICT 分支同样
+	// 不回写 flag,用户后续在 UI 上的手动调整不会被种子覆盖。
+	if v, _, _ := d.GetSetting("knowledge_author_flags_v1"); v != "true" {
+		if _, err := d.Exec(`UPDATE agents SET no_shell=true, web_search=true WHERE key='knowledge_author'`); err != nil {
+			return fmt.Errorf("seed knowledge_author flags: %w", err)
+		}
+		_ = d.SetSetting("knowledge_author_flags_v1", "true")
 	}
 	// Seed the built-in browser (Playwright) MCP once — enabled by default for
 	// report reproduction screenshots, using Playwright's bundled Chromium rather

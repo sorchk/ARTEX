@@ -286,27 +286,63 @@ func (s *Server) pgCreateAgent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, agentDTO(a))
 }
 
-// pgUpdateAgent updates a custom agent's name/description (built-in agents rejected).
+// pgUpdateAgent updates a custom agent's name/description (built-in agents rejected)
+// and toggles the no_shell runtime flag.
+//
+// no_shell 是 agent 的运行旗标而非身份字段,内置 agent 也允许改(knowledge_author
+// 默认 no_shell=true,用户可能想临时放开);名称/描述仍然只允许自定义 agent 改。
+// Name/Description 用指针:区分「没带这个字段」和「带了空串」——内置 agent 只带
+// no_shell 的 PATCH 不该被当成改名请求拒掉。
 func (s *Server) pgUpdateAgent(w http.ResponseWriter, r *http.Request) {
 	pg, a, ok := s.agentByKey(w, r)
 	if !ok {
 		return
 	}
-	if a.Builtin {
-		writeErr(w, 400, "内置 agent 不可修改名称/描述")
-		return
+	var req struct {
+		Name        *string `json:"name"`
+		Description *string `json:"description"`
+		NoShell     *bool   `json:"no_shell"`
 	}
-	var req struct{ Name, Description string }
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	req.Name = strings.TrimSpace(req.Name)
-	if req.Name == "" {
+	if a.Builtin {
+		// 内置 agent:只接受 no_shell;带 name/description 依旧拒绝。
+		if req.Name != nil || req.Description != nil {
+			writeErr(w, 400, "内置 agent 不可修改名称/描述")
+			return
+		}
+		if req.NoShell == nil {
+			writeErr(w, 400, "内置 agent 不可修改名称/描述")
+			return
+		}
+		if err := pg.SetAgentNoShell(a.Key, *req.NoShell); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
+		return
+	}
+	name := ""
+	if req.Name != nil {
+		name = strings.TrimSpace(*req.Name)
+	}
+	if name == "" {
 		writeErr(w, 400, "名称不能为空")
 		return
 	}
-	if err := pg.UpdateAgentMeta(a.Key, req.Name, req.Description); err != nil {
+	desc := ""
+	if req.Description != nil {
+		desc = *req.Description
+	}
+	if req.NoShell != nil {
+		if err := pg.SetAgentNoShell(a.Key, *req.NoShell); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if err := pg.UpdateAgentMeta(a.Key, name, desc); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -368,6 +404,7 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 		MaxTurns         *int  `json:"max_turns"`
 		RunSeconds       *int  `json:"run_seconds"`
 		WebSearch        *bool `json:"web_search"`
+		NoShell          *bool `json:"no_shell"`
 		InteractiveShell *bool `json:"interactive_shell"`
 		// llm_profile_id 三态:字段缺省=不动;显式 null=解绑(跟随任务/全局);数字=绑定该 profile。
 		LLMProfileID json.RawMessage `json:"llm_profile_id"`
@@ -425,6 +462,12 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.WebSearch != nil {
 		if err := pg.SetAgentWebSearch(a.Key, *req.WebSearch); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.NoShell != nil {
+		if err := pg.SetAgentNoShell(a.Key, *req.NoShell); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
