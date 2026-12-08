@@ -101,8 +101,36 @@ func (p *Pack) noteLayoutIssues(dir string) {
 	}
 }
 
-// strayProductDirs 返回一级子目录里"像产品目录但没有 playbook.yaml"的目录名
-// （升序）。"." 开头的草稿区、以及老布局的 playbooks/ 与 vulns/ 容器不算。
+// packContainerDirs 是知识包里「不是产品」的容器目录名白名单。
+//
+// 分层布局把包根的每一个非 "." 开头一级目录都当产品，于是知识包里这些容器
+// 目录会被误当成缺 playbook.yaml 的产品目录、记一条 product_load_failed
+// issue，把整个知识包在页面上标红。config.KnowledgeDir() 默认就指向仓库里
+// 这个 knowledge/vuln，所以这是真实加载路径上的问题，不是假想问题。
+//
+// 白名单是白名单，不是「只认含 playbook.yaml 的目录」那种宽松做法：白名单外
+// 的目录缺 playbook.yaml 照样要报 product_load_failed——「产品目录丢了
+// playbook.yaml」必须显式炸出来，不能变成静默丢包。
+//
+//   - playbooks/ vulns/：老布局的两个容器目录
+//   - tests/ examples/：校验器与示例的存放处
+//   - __pycache__：Python 跑过之后留下的字节码目录
+var packContainerDirs = map[string]bool{
+	"playbooks":   true,
+	"vulns":       true,
+	"tests":       true,
+	"examples":    true,
+	"__pycache__": true,
+}
+
+// isPackContainerDir 报告目录名是否属于容器目录白名单。
+func isPackContainerDir(name string) bool {
+	return packContainerDirs[name]
+}
+
+// strayProductDirs 返回一级子目录里「像产品目录但没有 playbook.yaml」的目录名
+// （升序）。"." 开头的草稿区、以及容器目录白名单（playbooks/、vulns/、
+// tests/、examples/、__pycache__/）都不算。
 func strayProductDirs(dir string) []string {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -114,7 +142,7 @@ func strayProductDirs(dir string) []string {
 		if !e.IsDir() || strings.HasPrefix(name, ".") {
 			continue
 		}
-		if name == "playbooks" || name == "vulns" {
+		if isPackContainerDir(name) {
 			continue
 		}
 		if !holdsProductFile(filepath.Join(dir, name)) {
@@ -193,6 +221,9 @@ func (p *Pack) loadLayered(dir string) error {
 		name := e.Name()
 		if !e.IsDir() || strings.HasPrefix(name, ".") {
 			continue // 非目录（如 README.md）与草稿区都不是产品
+		}
+		if isPackContainerDir(name) {
+			continue // 容器目录（tests/、examples/、__pycache__ 等）不是产品
 		}
 		products = append(products, name)
 	}

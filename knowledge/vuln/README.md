@@ -10,22 +10,31 @@
 
 ```
 knowledge/vuln/
-├── capabilities.yaml       # 能力词表：能力的定义（名词）
-├── signals.yaml            # 判定规则：从事实文本识别能力与产品指纹（谓词）
-├── vulns/
-│   ├── sample.jsonl        # 已知漏洞离线快照：产品+版本 → CVE（h2 / log4j2 / struts2 / tomcat）
-│   └── bladex.jsonl        # 同上（bladex / springblade）
-├── playbooks/
-│   ├── h2.yaml             # 一个产品一个文件，内含多个利用面(entry)
-│   ├── log4j.yaml
-│   └── bladex.yaml
+├── capabilities.yaml       # 根层基线词表：能力的定义（名词）
+├── signals.yaml            # 根层基线词表：从事实文本识别能力与产品指纹（谓词）
+├── bladex/                 # 一个产品一个目录
+│   ├── playbook.yaml       #   必需：该产品的利用面(entry)清单
+│   └── vulns.jsonl         #   可选：该产品的已知漏洞离线快照
+├── h2/
+│   ├── playbook.yaml
+│   └── vulns.jsonl
+├── log4j2/                 # 目录名 == playbook 里的 product 字段值
+│   ├── playbook.yaml
+│   └── vulns.jsonl
+├── struts2/                # 只有 CVE、没有利用面 → stub playbook（entries: []）
+│   ├── playbook.yaml
+│   └── vulns.jsonl
+├── tomcat/                 # 同上
+│   ├── playbook.yaml
+│   └── vulns.jsonl
 ├── examples/
 │   └── walkthrough.md      # 端到端演算：一个 H2 任务怎么走完的
+├── tests/                  # 校验器与迁移等价性的单元测试
 ├── CHECKS.md               # 校验项契约：判定口径的唯一定义
 └── validate.py             # 内部一致性校验器（21 项）
 ```
 
-当前规模（`python3 knowledge/vuln/validate.py` 的输出为准）：**能力 53 条 / playbook 3 个 / 利用面 24 个**（h2 3 条、log4j2 3 条、bladex 18 条）。
+当前规模（`python3 knowledge/vuln/validate.py` 的输出为准）：**能力 53 条 / playbook 5 个 / 利用面 25 个**（bladex 19 条、h2 3 条、log4j2 3 条；struts2 与 tomcat 只有已知漏洞记录、暂无利用面）。
 
 配套阅读顺序：先看 `README.md`（规范），再看 `examples/walkthrough.md`（演算）。
 
@@ -67,6 +76,69 @@ worker 探索 ──► 事实(fact) ──► [signals 判定] ──► 能力
 - 全部文件损坏 → 视为空包，任务继续跑。
 
 所以这个目录可以随时增删，不会有「半装状态」。
+
+---
+
+## 0.5 目录布局：分层布局与老布局
+
+### 分层布局（当前）
+
+包的根层放**基线词表**，每个产品一个**产品目录**：
+
+```
+knowledge/vuln/
+├── capabilities.yaml          # 根层基线：能力词表
+├── signals.yaml               # 根层基线：判定规则
+├── <产品>/
+│   ├── playbook.yaml          # 必需：该产品的利用面清单
+│   ├── vulns.jsonl            # 可选：该产品的已知漏洞快照
+│   ├── capabilities.yaml      # 可选：覆盖根层基线能力词表
+│   └── signals.yaml           # 可选：覆盖根层基线判定规则
+├── .drafts/                   # 点开头的目录一律不参与加载（草稿区）
+├── tests/                     # 包根允许存在的非产品容器目录
+└── examples/
+```
+
+**目录名 == playbook 里的 `product` 字段值**（大小写敏感，不做归一化）。加载器用目录名当产品键，所以两者不一致会让利用面归属与覆盖文件查找错位。老包里 `playbooks/log4j.yaml` 的 `product` 是 `log4j2`，迁过来目录就得叫 `log4j2/`。
+
+产品目录里的 `capabilities.yaml` / `signals.yaml` 是**对根层基线的覆盖**：文件里出现的条目替换基线里的同 id 条目，基线里没有的 id 视为该产品的私有能力。覆盖必须声明（校验项 22–24，详见 `CHECKS.md`）。
+
+### 包根允许存在的非产品容器目录
+
+分层加载器把包根的**每一个**非 `.` 开头一级目录都当产品目录，所以包根允许存在几个**确知不是产品**的容器目录，加载器按白名单跳过它们：
+
+| 目录 | 用途 |
+|---|---|
+| `playbooks/`、`vulns/` | 老布局的两个容器目录（迁移前的残留，迁移后应当被删掉） |
+| `tests/` | 校验器与迁移等价性的单元测试 |
+| `examples/` | 端到端演算文档 |
+| `__pycache__/` | Python 跑过之后留下的字节码目录 |
+
+白名单是白名单，不是「只认含 `playbook.yaml` 的目录」那种宽松做法：**白名单外的目录缺 `playbook.yaml` 照样报 `product_load_failed`** —— 「产品目录丢了 playbook.yaml」必须显式炸出来，不能变成静默丢包。
+
+### 老布局（仍然受支持）
+
+```
+knowledge/vuln/
+├── capabilities.yaml
+├── signals.yaml
+├── playbooks/<任意名>.yaml
+└── vulns/<任意名>.jsonl
+```
+
+老布局**仍然能被加载**（`surface.Load()` 会嗅探布局），只是产品归属按 playbook 的 `product` 字段走、CVE 不按产品拆分。新增数据一律用分层布局；老布局只作为兼容读取路径存在。
+
+### 迁移
+
+从老布局迁到分层布局用：
+
+```bash
+bash scripts/migrate_knowledge_layout.sh knowledge/vuln
+```
+
+归位规则按**文件内容里的 `product` 字段**，不按文件名：`playbooks/<任意名>.yaml` → `<product>/playbook.yaml`；`vulns/<任意名>.jsonl` 按每条记录的 `product` 字段拆进各产品的 `vulns.jsonl`；只有 CVE 记录、没有 playbook 的产品会补一份 `entries: []` 的 stub playbook（不编造利用面）。
+
+脚本是幂等的：已经是分层布局时打印「跳过」并以 0 退出；目标文件已存在且内容与迁移结果不一致时报冲突并以非 0 退出，**绝不覆盖**。
 
 ---
 
@@ -224,7 +296,7 @@ Go RE2 没有环视，所以「控制台**不**可访问」里的 `可访问` �
 
 ---
 
-## 3. vulns/sample.jsonl — 已知漏洞离线快照
+## 3. `<产品>/vulns.jsonl` — 已知漏洞离线快照
 
 回答「这个产品+版本有没有已知漏洞」。格式是一行一条 JSON：
 
@@ -305,24 +377,24 @@ CVE-2021-5638（Struts2 OGNL）、CVE-2019-0232（Tomcat Ghostcat）在样例里
 
 运行时零网络、零外部进程、零 MCP。知识包整个目录可以离线分发、可以塞进容器镜像、可以审计。
 
-代价是 CVE 覆盖面依赖人工维护快照。需要更广覆盖时，把 NVD/OSV 的导出结果按同样格式追加进 `vulns/` 即可，格式不变。
+代价是 CVE 覆盖面依赖人工维护快照。需要更广覆盖时，把 NVD/OSV 的导出结果按同样格式追加进对应产品的 `vulns.jsonl` 即可，格式不变。
 
 ---
 
-## 4. playbooks/*.yaml — 利用面
+## 4. `<产品>/playbook.yaml` — 利用面
 
-回答「怎么打、需要什么前置、测成之后给什么」。一个产品一个文件，内含多个 entry。
+回答「怎么打、需要什么前置、测成之后给什么」。一个产品一个目录，目录里的 `playbook.yaml` 内含多个 entry。
 
 ### entry 字段速查
 
 ```yaml
-product: h2                      # 产品标识，与 vulns/*.jsonl 的 product 对应
+product: h2                      # 产品标识，与同目录 vulns.jsonl 的 product 对应
 product_aliases: [h2database]   # 指纹别名
 entries:
   - entry: sql_alias_exec        # 产品内唯一，用作 surface_id
     name: H2 CREATE ALIAS 执行系统命令
     surface: rce                 # rce|sqli|file_read|file_write|auth_bypass|info_leak|deser|dos|ssrf|other
-    cves: [CVE-2018-10054]       # 只引用编号；区间在 vulns/*.jsonl 里，不在这里重复
+    cves: [CVE-2018-10054]       # 只引用编号；区间在同目录 vulns.jsonl 里，不在这里重复
     severity_hint: critical
     unknown_version_policy: probe   # 版本未知时：probe(仍探测并标注) | skip
     requires:
@@ -357,7 +429,7 @@ entries:
 
 | | surface 区间 | CVE 区间 |
 |---|---|---|
-| 位置 | `entry.requires.version.ranges` | `vulns/*.jsonl` 每条记录自己的 `affected_versions` |
+| 位置 | `entry.requires.version.ranges` | `<产品>/vulns.jsonl` 每条记录自己的 `affected_versions` |
 | 含义 | 这个**利用面**在哪些版本存在 | 这个**编号**在哪些版本被认定受影响 |
 | 谁用 | 候选排队（要不要测） | 报告归因（写不写这个 CVE 号） |
 | 例子 | H2 的 `INIT=RUNSCRIPT` 特性 ≥1.4.197 一直存在 | CVE-2022-23221 只覆盖 `<2.0.206` 与 `>=2.1.0 <2.1.210` |
@@ -571,7 +643,7 @@ fact（自由文本）
 env ARTEX_KNOWLEDGE_DIR  >  config.json 的 knowledge_dir  >  BaseDir()/knowledge/vuln
 ```
 
-这里的目录是**知识包根目录**（vuln 层本身），不是 `knowledge` 父目录：该目录下直接放着 `capabilities.yaml`、`signals.yaml`、`playbooks/`、`vulns/`，由 `surface.Load(dir)` 直接读取。指到父层会导致读取 `capabilities.yaml` 失败而整体静默失效。
+这里的目录是**知识包根目录**（vuln 层本身），不是 `knowledge` 父目录：该目录下直接放着 `capabilities.yaml`、`signals.yaml` 与各产品目录，由 `surface.Load(dir)` 直接读取。指到父层会导致读取 `capabilities.yaml` 失败而整体静默失效。
 
 **与 `SkillDir()` 的一处刻意差异：不调用 `MkdirAll`。** `SkillDir()` 会主动建目录，因为 skills 缺失意味着功能不可用。knowledge 缺失只意味着「没有增强」，所以保持缺失，让「未安装」和「装了但空」在日志里是同一件事。
 
@@ -632,7 +704,7 @@ python3 knowledge/vuln/validate.py --dir knowledge/vuln
 9. `requires.version` 必须存在（product + 非空 ranges），每条 range 可解析；entry 级 `affected_versions` 若存在则告警「已废弃」
 10. **signals.yaml**：引用的 cap 存在、scope 合法、match/exclude 正则可编译
 11. **signals.yaml**：techs 的 grants 同样校验
-12. **vulns/*.jsonl**：每行合法 JSON、必填字段齐、affected_versions 可解析、CVE 不重复登记
+12. **`<产品>/vulns.jsonl`**：每行合法 JSON、必填字段齐、affected_versions 可解析、CVE 不重复登记
 13. **交叉引用**：vulns 里的 `playbook_entry`（字符串或字符串数组）若非空，必须在对应产品的 playbook 里存在；playbook entry 引用的每个 CVE 必须在 vulns 里登记，且 product 一致；该 CVE 的 `affected_versions` 与 entry 的 `requires.version.ranges` 必须**有交集**——没交集说明区间写错，或这个 CVE 根本不属于这个利用面
 
 第 13 项里的「区间交集」是这套校验里最有价值的一条：它把「CVE 挂错利用面」这种人工维护错误变成机器可发现的错误。早期样例里 `sql_alias_exec` 挂着 CVE-2022-45868（H2 Console 口令问题）就是这么被抓出来的。
@@ -671,8 +743,8 @@ python3 knowledge/vuln/validate.py --dir knowledge/vuln
 
 1. **认产品** → 在 `signals.yaml` 的 `techs` 里加指纹规则（name_patterns / version_patterns）。
 2. **认能力** → 在 `signals.yaml` 的 `caps` 里加判定规则；如果词表里没有对应能力，先在 `capabilities.yaml` 加。
-3. **写利用面** → 在 `playbooks/` 下建 `<产品>.yaml`，每个利用面一个 entry。
-4. **登记漏洞** → 在 `vulns/` 的 jsonl 里追加该产品的 CVE 记录，`playbook_entry` 指向 entry id；还没写利用面的先填 `null`；一个 CVE 对应多条利用面时写成字符串数组。
+3. **写利用面** → 在包根建 `<产品>/` 目录，里面放 `playbook.yaml`，每个利用面一个 entry（目录名 == `product` 字段值）。
+4. **登记漏洞** → 在同一个 `<产品>/` 目录里建 `vulns.jsonl`，追加该产品的 CVE 记录，`playbook_entry` 指向 entry id；还没写利用面的先填 `null`；一个 CVE 对应多条利用面时写成字符串数组。
 5. **校验** → `python3 knowledge/vuln/validate.py --dir knowledge/vuln`。
 
 五步都是纯数据操作，不碰代码。**让 AI 写知识包时用 `skills/vuln-knowledge-authoring/SKILL.md`** —— 它把上面这些规矩写成硬约束（含机器查不出的语义坑），避免「校验能过但落不了能力」。

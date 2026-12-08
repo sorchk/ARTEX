@@ -1,0 +1,1 @@
+{"cve":"CVE-2019-0232","product":"tomcat","aliases":["apache tomcat"],"affected_versions":[">=7.0.0 <7.0.94",">=8.5.0 <8.5.40",">=9.0.1 <9.0.18"],"severity":"critical","surface":"rce","summary":"Tomcat AJP Ghostcat 文件包含与代码执行（Windows + enableCmdLineArguments 默认开启）","refs":["https://nvd.nist.gov/vuln/detail/CVE-2019-0232"],"playbook_entry":null}

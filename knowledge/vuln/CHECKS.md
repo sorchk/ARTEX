@@ -303,6 +303,19 @@ crypto.hash_crackable → 哈希 / hash / md5 / sha1
 
 **布局前提**：一级子目录里存在 `playbook.yaml` → 该目录是一个产品，走分层布局；老布局（`playbooks/*.yaml`）不跑本检查。点开头的目录（如草稿区 `.drafts/`）永远不是产品。
 
+**包根的非产品容器目录**：包根允许存在几个**确知不是产品**的容器目录，加载器按白名单跳过它们，不把它们当产品目录：
+
+| 目录 | 用途 |
+|---|---|
+| `playbooks/`、`vulns/` | 老布局的两个容器目录（迁移前的残留，迁移后应当被删掉） |
+| `tests/` | 校验器与迁移等价性的单元测试 |
+| `examples/` | 端到端演算文档 |
+| `__pycache__/` | Python 跑过之后留下的字节码目录 |
+
+校验器侧本来就只认「含 `playbook.yaml` 的一级子目录」（`_product_dirs`），所以容器目录天然不参与检查；**Go 加载器侧**是把包根的每个非 `.` 开头一级目录都当产品目录，所以需要这份白名单（`surface/packlayer.go` 的 `packContainerDirs`）。
+
+白名单是白名单，不是「只认含 `playbook.yaml` 的目录」那种宽松做法：**白名单外的目录缺 `playbook.yaml` 照样报 `product_load_failed`** ——「产品目录丢了 playbook.yaml」必须显式炸出来，不能变成静默丢包。
+
 **覆盖文件**：`<pack_root>/<product>/capabilities.yaml`，形如
 
 ```yaml
