@@ -44,7 +44,7 @@ CHECKS.md，再改本实现与数据。
         区间含非数字后缀 [warn]
     21. probe_group 引用必须存在                                              [error]
 
-分层布局（`<product>/playbook.yaml` 存在即启用）另有 3 项，只在分层模式下运行：
+分层布局（`<product>/playbook.yaml` 存在即启用）另有 4 项，只在分层模式下运行：
     22. 覆盖声明缺失：产品覆盖文件里与基线不同的条目必须在 overrides 里声明 id +
         非空 reason；未声明＝手滑漂移，报错并拒绝该产品包                    [error]
     23. 覆盖影响面：被覆盖的能力若被声明方以外的产品引用（entry.requires/grants、
@@ -52,7 +52,9 @@ CHECKS.md，再改本实现与数据。
         true 且 reason 非空才放行                                          [error]
     24. 私有能力跨产品引用：产品私有能力（基线没有的 id）只允许被声明它的产品引用
                                                                           [error]
-老布局（`--layout legacy`）不跑 22–24，输出与引入分层支持之前逐字节一致。
+    25. 产品身份唯一口径：产品目录名必须与 playbook 的 product 字段完全一致
+        （大小写敏感、不归一化），不一致＝报错并拒绝该产品包              [error]
+老布局（`--layout legacy`）不跑 22–25，输出与引入分层支持之前逐字节一致。
 
 退出码: 0 = 全通过；1 = 有错误（--strict 时有警告也算）；2 = 用法/环境问题。
 """
@@ -73,6 +75,25 @@ except ImportError:  # pragma: no cover
     sys.exit(2)
 
 VALID_SCOPES = {"asset", "host", "network", "origin"}
+
+# 容器目录白名单：知识包里「装东西」而不是「装产品」的一级目录名。
+#
+# 这份名单必须与 Go 侧 surface/packlayer.go 的 packContainerDirs 同名同内容
+# （两种语言没法共享代码，靠 knowledge/vuln/tests/test_layered_layout.py 里
+# 的跨语言比对测试锁住一致）。
+#
+# 漏掉它的后果：容器目录里的 playbook.yaml / capabilities.yaml 会被当成产品，
+# 于是老布局包被误判成分层包（老布局的 playbooks/*.yaml 全部不可见），或者
+# 容器目录里的覆盖文件把真实产品打成跨产品冲突并连带作废它的利用面。
+PACK_CONTAINER_DIRS = frozenset(
+    {"playbooks", "vulns", "tests", "examples", "__pycache__"}
+)
+
+
+def is_pack_container_dir(name: str) -> bool:
+    """报告目录名是否属于容器目录白名单（不是产品）。"""
+    return name in PACK_CONTAINER_DIRS
+
 VALID_SURFACES = {
     "rce",
     "sqli",
@@ -302,13 +323,27 @@ def check_clause(cl, where: str, caps: dict, rep: Report) -> None:
             )
 
 
-def check_playbook(path: Path, caps: dict, rep: Report) -> None:
+def check_playbook(
+    path: Path, caps: dict, rep: Report, dir_name: str | None = None
+) -> None:
+    """校验一个 playbook 文件。
+
+    dir_name 给出时（分层布局下＝产品目录名）额外强制硬纪律「目录名 == playbook
+    的 product 字段值」（大小写敏感、不归一化）：不一致时利用面归属、覆盖文件
+    查找、CVE 归属会各按各的口径走，必须显式报错而不是各说各话。
+    """
     data = load_yaml(path, rep)
     if not data:
         return
     product = data.get("product")
     if not product:
         rep.error(_where(path), "缺少 product")
+    elif dir_name is not None and str(product) != dir_name:
+        rep.error(
+            _where(path),
+            f"product 字段 {product!r} 与产品目录名 {dir_name!r} 不一致"
+            "（目录名必须与 playbook 的 product 字段完全一致，大小写敏感、不归一化）",
+        )
     entries = data.get("entries") or []
     if not isinstance(entries, list):
         rep.error(_where(path), "entries 必须是列表")
@@ -1512,7 +1547,9 @@ class _PackRootMissing(Exception):
 def sniff_layout(root: Path) -> str:
     """布局嗅探（R2d）：任一非点开头的一级子目录含 playbook.yaml → layered。
 
-    点开头的目录（如草稿区 .drafts/）永远不是产品。
+    点开头的目录（如草稿区 .drafts/）永远不是产品；容器目录（playbooks/ vulns/
+    tests/ examples/ __pycache__/，见 PACK_CONTAINER_DIRS）同样不是产品——容器里
+    的 playbook.yaml 不代表这个包是分层布局。
     """
     try:
         entries = sorted(root.iterdir())
@@ -1521,13 +1558,15 @@ def sniff_layout(root: Path) -> str:
     for entry in entries:
         if not entry.is_dir() or entry.name.startswith("."):
             continue
+        if is_pack_container_dir(entry.name):
+            continue
         if (entry / "playbook.yaml").exists():
             return "layered"
     return "legacy"
 
 
 def _product_dirs(root: Path) -> list[str]:
-    """分层布局下的产品目录名（跳过点开头目录，排序保证输出稳定）。"""
+    """分层布局下的产品目录名（跳过点开头目录与容器目录，排序保证输出稳定）。"""
     try:
         entries = sorted(root.iterdir())
     except OSError:
@@ -1537,6 +1576,7 @@ def _product_dirs(root: Path) -> list[str]:
         for entry in entries
         if entry.is_dir()
         and not entry.name.startswith(".")
+        and not is_pack_container_dir(entry.name)
         and (entry / "playbook.yaml").exists()
     ]
 
@@ -2145,7 +2185,7 @@ def _validate_layered(root: Path, base_root: Path, strict: bool = False) -> Repo
             caps_for_product = dict(base_caps)
 
         pb_path = prod_dir / "playbook.yaml"
-        check_playbook(pb_path, caps_for_product, rep)
+        check_playbook(pb_path, caps_for_product, rep, dir_name=prod_dir.name)
         pb_data = _read_yaml_quiet(pb_path)
         if pb_data:
             _register_playbook(product, pb_data)

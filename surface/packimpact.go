@@ -260,7 +260,10 @@ func (p *Pack) applyProductVocabularies(root string) error {
 		return nil
 	}
 
-	skipped := map[string]bool{}
+	// 跳过集合先播种：加载期已经被判作废的产品包（product_load_failed，
+	// 例如产品目录名与 playbook 的 product 字段不一致）整体作废——它的词表
+	// 也不能进包，否则作废的包仍在影响别人。
+	skipped := p.skippedProducts()
 	vocabs := make([]*productVocabulary, 0, len(products))
 	for _, product := range products {
 		// 文件不存在＝该产品继承基线：不合并、不记录，读方一律回落基线表。
@@ -513,7 +516,10 @@ func withoutSkippedVulns(vulns []Vuln, skipped map[string]bool) []Vuln {
 }
 
 // productDirNames 返回 root 下的一级产品目录名（升序）。"." 开头的目录是
-// 草稿区（.drafts/），不是产品，一律跳过。
+// 草稿区（.drafts/），不是产品，一律跳过；容器目录（playbooks/ vulns/ tests/
+// examples/ __pycache__/，见 packlayer.go 的 packContainerDirs）同样不是产品：
+// 容器目录里的 capabilities.yaml 若被当成产品覆盖文件，就能把合法产品包打成
+// 跨产品冲突并连带作废它的利用面。
 func productDirNames(root string) ([]string, error) {
 	entries, err := os.ReadDir(root)
 	if err != nil {
@@ -523,6 +529,9 @@ func productDirNames(root string) ([]string, error) {
 	for _, e := range entries {
 		name := e.Name()
 		if !e.IsDir() || strings.HasPrefix(name, ".") {
+			continue
+		}
+		if isPackContainerDir(name) {
 			continue
 		}
 		names = append(names, name)

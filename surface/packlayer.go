@@ -288,9 +288,20 @@ func (p *Pack) loadProduct(root, product string) {
 		fail(playbookRef, err)
 		return
 	}
-	if pb.Product == "" {
-		pb.Product = product
+	// 产品身份只有一个口径：产品目录名。
+	//
+	// playbook 的 product 字段必须与目录名完全一致（大小写敏感、不归一化）。
+	// 不一致时三处归属会各走各的：利用面按 playbook 字段归属、覆盖文件按目录名
+	// 查找、CVE 按 jsonl 字段归属——被判作废的产品的利用面撤都撤不掉（issue 记
+	// 的是目录名，过滤用的是 playbook 字段）。所以这里显式炸出来：整个产品包
+	// 判为加载失败（product_load_failed），其余产品不受影响。
+	if pb.Product != "" && pb.Product != product {
+		fail(playbookRef, fmt.Errorf(
+			"surface: %s 的 product 字段 %q 与产品目录名 %q 不一致（目录名必须与 playbook 的 product 字段完全一致，大小写敏感、不归一化）",
+			playbookPath, pb.Product, product))
+		return
 	}
+	pb.Product = product
 	for i := range pb.Entries {
 		e := pb.Entries[i]
 		if e.Entry == "" {
@@ -310,6 +321,13 @@ func (p *Pack) loadProduct(root, product string) {
 	if fileExists(vulnsPath) {
 		if err := p.loadVulnFile(vulnsPath); err != nil {
 			fail(product+"/vulns.jsonl", err)
+			return
+		}
+		// CVE 也按产品目录名归属：分层布局里产品身份就是目录名，vulns.jsonl
+		// 里的 product 字段不参与归属判断（口径不统一的话，被判作废的产品的
+		// CVE 同样撤不掉）。
+		for i := vulnsBefore; i < len(p.Vulns); i++ {
+			p.Vulns[i].Product = product
 		}
 	}
 }

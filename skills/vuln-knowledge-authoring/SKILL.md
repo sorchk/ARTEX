@@ -39,8 +39,10 @@ whenToUse: 需要改动 knowledge/vuln/ 下任何数据文件时；需要新增�
    - `knowledge/vuln/<产品>/capabilities.yaml`（该产品对根层基线词表的覆盖，**可选**）
    - `knowledge/vuln/<产品>/signals.yaml`（该产品对根层基线判定规则的覆盖，**可选**）
 
-   `<产品>` 是产品目录名，**必须等于 playbook 里的 `product` 字段值**（大小写敏感）。
-   加载器用目录名当产品键，两者不一致会让利用面归属与覆盖文件查找错位。
+   `<产品>` 是产品目录名，**必须等于 playbook 里的 `product` 字段值**（大小写敏感，不归一化）。
+   加载器用目录名当产品键，两者不一致会让利用面归属与覆盖文件查找错位；
+   而且**不一致会被直接拒绝**：Go 加载器记一条 `product_load_failed` 并跳过整个产品包，
+   Python 校验器报 ERROR「product 字段 … 与产品目录名 … 不一致」。两边口径一致，不许蒙混。
 
    其余一律不动：**Go 代码**（`agent/`、`server/` 等）、`knowledge/vuln/validate.py`、
    `knowledge/vuln/CHECKS.md`、`knowledge/vuln/README.md`、`knowledge/vuln/DESIGN*.md`、
@@ -144,13 +146,14 @@ knowledge/vuln/
 **四条硬纪律**：
 
 1. **目录名 == playbook 的 `product` 字段值**（大小写敏感，不归一化）。加载器拿目录名当产品键，
-   两者不一致会让利用面归属与覆盖文件查找错位。
+   两者不一致会让利用面归属与覆盖文件查找错位；**不一致会被拒绝**（加载器记
+   `product_load_failed` 跳过整个产品包，校验器报 ERROR），不许靠「反正能加载」蒙混。
 2. **产品目录里 `playbook.yaml` 必需**；`vulns.jsonl` 缺失＝该产品没有 CVE，不是错误。
 3. **不要新建 `playbooks/`、`vulns/`**（老布局容器）。加载器按白名单跳过它们，
    里面写的东西**既不加载也不报错** —— 静默丢失。
 4. **产品目录里的 `capabilities.yaml` / `signals.yaml` 是「覆盖」，不是「另起一套」**：
    文件里出现的条目替换基线里的同 id 条目；基线里没有的 id = 该产品的**私有能力**；
-   文件里没提到的基线能力**照常继承**。覆盖必须声明（校验项 22–24，见 §0.2 与 `CHECKS.md` §11–13）。
+   文件里没提到的基线能力**照常继承**。覆盖必须声明（校验项 22–24，见 `CHECKS.md` §11–13）。
 
 **覆盖声明的最小写法**：
 

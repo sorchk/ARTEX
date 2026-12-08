@@ -21,14 +21,15 @@
 | 20 | 区间重叠与开闭区间混用 | error / warn | playbooks × vulns |
 | 21 | `probe_group` 引用必须存在 | error | playbooks |
 
-分层布局（`<product>/playbook.yaml` 存在即自动启用，判定规则见 §11）另有 **3 项**（编号 22–24），
-只在分层模式下生效。老布局（`--layout legacy`）**不跑**这三项，输出与引入分层支持之前逐字节一致。
+分层布局（`<product>/playbook.yaml` 存在即自动启用，判定规则见 §11）另有 **4 项**（编号 22–25），
+只在分层模式下生效。老布局（`--layout legacy`）**不跑**这四项，输出与引入分层支持之前逐字节一致。
 
 | 编号 | 检查 | 级别 | 数据来源 |
 |---|---|---|---|
 | 22 | 覆盖声明缺失（改基线已有条目必须在 `overrides` 里声明） | error | `<product>/capabilities.yaml` × 根基线词表 |
 | 23 | 覆盖影响面（被覆盖能力被声明方以外的产品引用） | error | 覆盖文件 × 各产品 playbook / signals |
 | 24 | 私有能力跨产品引用 | error | 各产品有效词表 × 各产品 playbook / signals |
+| 25 | 产品身份唯一口径（产品目录名 == playbook 的 `product` 字段） | error | `<product>/playbook.yaml` × 产品目录名 |
 
 `--strict` 把 warn 升级为 error。**阶段 0 验收线是「零 error」**，warn 允许存在但每条都要有解释。
 
@@ -312,7 +313,13 @@ crypto.hash_crackable → 哈希 / hash / md5 / sha1
 | `examples/` | 端到端演算文档 |
 | `__pycache__/` | Python 跑过之后留下的字节码目录 |
 
-校验器侧本来就只认「含 `playbook.yaml` 的一级子目录」（`_product_dirs`），所以容器目录天然不参与检查；**Go 加载器侧**是把包根的每个非 `.` 开头一级目录都当产品目录，所以需要这份白名单（`surface/packlayer.go` 的 `packContainerDirs`）。
+校验器侧与加载器侧**共用同一份容器白名单**：Go 在 `surface/packlayer.go` 的 `packContainerDirs`，
+Python 在 `validate.py` 的 `PACK_CONTAINER_DIRS`（两份名单内容必须一致，
+`knowledge/vuln/tests/test_layered_layout.py` 有交叉校验）。加载器侧的**产品目录枚举**
+（`surface/packimpact.go` 的 `productDirNames`）同样按白名单跳过容器目录，所以容器目录里的
+覆盖文件既不参与覆盖检查，也不会把合法产品包打成跨产品冲突（`override_cross_product`）。
+校验器侧的产品目录枚举（`validate.py` 的 `_product_dirs`）也跳过容器目录，
+所以容器目录里的 `playbook.yaml` 不会被当成产品。
 
 白名单是白名单，不是「只认含 `playbook.yaml` 的目录」那种宽松做法：**白名单外的目录缺 `playbook.yaml` 照样报 `product_load_failed`** ——「产品目录丢了 playbook.yaml」必须显式炸出来，不能变成静默丢包。
 
@@ -399,3 +406,26 @@ capabilities:
 **`implies` 环只报一次**：分层模式会把基线词表与各产品有效词表合成一张图再查一次，基线自身的环已由 `check_capabilities` 报过，合表那一次按「环的节点集合」去重，只报基线图里没有的新环（覆盖新增边引入的环照报）。
 
 **分层模式下检查 1–21 的落地**（R2b）：按产品各跑一遍，能力存在性用该产品的有效词表；跨产品交叉检查（CVE 的 `playbook_entry` 是否存在、CVE 产品一致性）逐产品成立。检查 14 用「运行时的全局词表」＝基线 ∪ 各产品有效词表；`implies` 环在合表后只查一次，避免同一个基线问题按产品数重复报 N 次。
+
+---
+
+## 14. 检查 25：产品身份唯一口径
+
+**规则**：分层布局里，产品身份**只有一个口径：产品目录名**。`<product>/playbook.yaml` 的
+`product` 字段必须与目录名**完全一致**（大小写敏感、不归一化）。不一致 → **error**。
+
+**为什么必须一致**：加载器用目录名当产品键（覆盖文件查找、被作废产品的利用面撤销、
+CVE 归属都按目录名走）；playbook 字段若与目录名不同，两套口径会对不上，
+出现「被判作废的产品包的利用面还留在包里」「CVE 记在 A 产品、利用面挂在 B 产品」这类错位。
+
+**两边的落地**（口径必须一致）：
+
+| 侧 | 行为 |
+|---|---|
+| Go 加载器（`surface/packlayer.go`） | 目录名与 `product` 字段不一致 → 记一条 `product_load_failed` issue（`Product`＝目录名），**整个产品包不加载**（利用面与 CVE 都不进包） |
+| Python 校验器（`validate.py` 的 `check_playbook`） | 目录名与 `product` 字段不一致 → **error**（报错位置 `<product>/playbook.yaml`），文案含两个值 |
+
+**老布局**（`playbooks/*.yaml`）没有目录名可比，**不跑本检查**：`product` 字段非空即可
+（老布局里 `product` 就是产品键本身）。
+
+**级别**：error。**计数键**：Go 侧计入 `product_load_failed`；Python 侧计入 `rep.errors`。
