@@ -84,6 +84,16 @@ type Summary struct {
 	// NA lists the surfaces ruled out (version out of range or an explicit
 	// exclusion). They are not final: a new version fact can revive them.
 	NA []string
+	// MissingCaps is the union of the capabilities that every parked
+	// evaluation asked for, taken over all (entry, scope) pairs — not only
+	// over the pairs that made it into Parked.
+	//
+	// It exists because Parked is a *display* list: it is aggregated per
+	// entry and truncated to summaryMaxParked, so reading the missing
+	// capabilities off it would shrink the vocabulary the worker is
+	// allowed to assert. The union is kept separately so that vocabulary
+	// stays as large as it was before the aggregation.
+	MissingCaps []string
 }
 
 // summaryLimits bound the volume of the situational text. A task can hold
@@ -96,11 +106,28 @@ const (
 	summaryMaxGrant  = 30
 )
 
+// parkedPick is the parked record of one entry: the scope the entry is
+// parked on, and what is missing there.
+type parkedPick struct {
+	entry          Entry
+	scope          AssetScope
+	missing        []MissingNeed
+	versionUnknown bool
+}
+
 // Summarize builds the situational summary of a task.
 //
 // armed comes from Select (probe-group de-duplication and the per-asset /
 // overall budget already applied there); parked is collected separately
 // because the planner's job is to close those gaps.
+//
+// parked is aggregated per entry, not per (entry, scope): a surface parked
+// on three assets is one gap the planner has to close, not three. Listing
+// it per pair tripled the planner prompt on a real task (69KB against 17KB)
+// without telling the planner anything new. The record keeps the scope with
+// the fewest missing capabilities — the asset closest to unlocking the
+// surface — and ties are broken by the smallest asset id so the output is
+// stable across runs.
 func (p *Pack) Summarize(caps *CapSet, notes map[CapabilityKey]string, versions map[string][]VersionEvidence, scopes []AssetScope, budgetPerAsset, budgetTotal int) *Summary {
 	s := &Summary{}
 	if caps != nil {
@@ -142,33 +169,59 @@ func (p *Pack) Summarize(caps *CapSet, notes map[CapabilityKey]string, versions 
 
 	// Parked and ruled-out surfaces.
 	naSeen := map[string]bool{}
+	// An entry that is armed can be attacked right now: the planner does
+	// not need to be told what is missing for it, listing it a second time
+	// is pure noise. The comparison is on the entry id alone — the same
+	// surface on another asset is the same surface.
+	//
+	// The set is collected over the whole evaluation and not just read off
+	// the armed list: that list is truncated to summaryMaxArmed, so a
+	// surface that is armed but ranked out of the top would come back as
+	// "parked" and contradict the very line that says it is playable.
+	armedEntries := map[string]bool{}
+	for _, a := range s.Armed {
+		armedEntries[a.Entry] = true
+	}
+	// Parked is aggregated per entry. The order of the picks follows the
+	// pack order so the planner always sees the same list for the same task.
+	parkedByEntry := map[string]*parkedPick{}
+	missingUnion := map[string]bool{}
 	for _, e := range p.Entries {
 		for _, sc := range scopes {
 			v := p.EvalEntry(e, sc, caps, versions)
 			switch v.Verdict {
+			case VerdictArmed:
+				armedEntries[e.Entry] = true
 			case VerdictParked:
-				if len(s.Parked) >= summaryMaxParked {
-					continue
+				// The union of everything the parked evaluations asked for
+				// is kept apart from the display list: it is the worker's
+				// vocabulary, and the display list is truncated.
+				for _, mk := range v.Missing {
+					missingUnion[mk.Cap] = true
 				}
-				ps := ParkedSurface{
-					Entry:          e.Entry,
-					Name:           e.Name,
-					Surface:        e.Surface,
-					CVEs:           e.CVEs,
-					AssetID:        sc.AssetID,
-					HostID:         sc.HostID,
-					VersionUnknown: v.VersionUnknown,
-				}
+				pick := parkedPick{entry: e, scope: sc, versionUnknown: v.VersionUnknown}
+				// The same capability can be asked for twice in one
+				// evaluation (an all_of clause and an any_of branch of the
+				// same entry). It is one gap, so it is listed once.
+				seenNeed := map[string]bool{}
 				for _, mk := range v.Missing {
 					brief := p.Brief(mk.Cap)
-					ps.Missing = append(ps.Missing, MissingNeed{
+					key := mk.Cap + "@" + mk.Scope
+					if seenNeed[key] {
+						continue
+					}
+					seenNeed[key] = true
+					pick.missing = append(pick.missing, MissingNeed{
 						Cap:   mk.Cap,
 						Scope: mk.Scope,
 						Name:  brief.Name,
 						How:   brief.How,
 					})
 				}
-				s.Parked = append(s.Parked, ps)
+				cur, ok := parkedByEntry[e.Entry]
+				if !ok || betterPick(pick, *cur) {
+					parkedByEntry[e.Entry] = &pick
+				}
 			case VerdictNA:
 				if naSeen[e.Entry] || len(s.NA) >= summaryMaxNA {
 					continue
@@ -178,12 +231,73 @@ func (p *Pack) Summarize(caps *CapSet, notes map[CapabilityKey]string, versions 
 			}
 		}
 	}
+	for _, e := range p.Entries {
+		pick, ok := parkedByEntry[e.Entry]
+		if !ok || armedEntries[e.Entry] {
+			continue
+		}
+		if len(s.Parked) >= summaryMaxParked {
+			break
+		}
+		s.Parked = append(s.Parked, ParkedSurface{
+			Entry:          pick.entry.Entry,
+			Name:           pick.entry.Name,
+			Surface:        pick.entry.Surface,
+			CVEs:           pick.entry.CVEs,
+			AssetID:        pick.scope.AssetID,
+			HostID:         pick.scope.HostID,
+			Missing:        pick.missing,
+			VersionUnknown: pick.versionUnknown,
+		})
+	}
+	s.MissingCaps = sortedKeys(missingUnion)
 	return s
+}
+
+// betterPick reports whether a is the better representative of a parked
+// entry than b.
+//
+// Fewer missing capabilities wins: that scope is the closest to unlocking
+// the surface, so it is the one worth telling the planner about. A tie goes
+// to the smaller asset id, which keeps the rendered text identical across
+// runs even when the scopes are equivalent.
+func betterPick(a, b parkedPick) bool {
+	if len(a.missing) != len(b.missing) {
+		return len(a.missing) < len(b.missing)
+	}
+	if a.scope.AssetID != b.scope.AssetID {
+		return a.scope.AssetID < b.scope.AssetID
+	}
+	return a.scope.HostID < b.scope.HostID
+}
+
+// sortedKeys returns the keys of a set in ascending order.
+func sortedKeys(set map[string]bool) []string {
+	if len(set) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // RelevantCaps returns the capabilities the task should care about: the ones
 // it already holds plus the ones the surfaces around it need. It is the
 // vocabulary a worker may assert in a fact.
+//
+// The missing half is read from Summary.MissingCaps — the union over every
+// parked evaluation — instead of from the parked list. The parked list is
+// aggregated per entry and truncated, so reading the gaps off it would hand
+// the worker a smaller vocabulary than before. MissingCaps holds the whole
+// union, so the set of capabilities is exactly the one the parked list used
+// to yield.
+//
+// The parked list is still read as well: a Summary that was not produced by
+// Summarize (a hand-built one in a test, say) has no MissingCaps, and the
+// gaps it carries must not be dropped from the vocabulary.
 func (p *Pack) RelevantCaps(s *Summary) []CapabilityBrief {
 	seen := map[string]bool{}
 	var out []CapabilityBrief
@@ -196,6 +310,9 @@ func (p *Pack) RelevantCaps(s *Summary) []CapabilityBrief {
 	}
 	for _, g := range s.Granted {
 		add(g.Cap)
+	}
+	for _, cap := range s.MissingCaps {
+		add(cap)
 	}
 	for _, ps := range s.Parked {
 		for _, m := range ps.Missing {
