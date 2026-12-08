@@ -355,8 +355,36 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 				}
 			}
 		}
+		// no_shell: the agent is barred from executing any command — drop Bash and
+		// the interactive shell five-pack. Runs AFTER the interactive_shell branch
+		// so the shell_* tools injected there are removed too, and after the
+		// shell-hint notes (which hang off Bash's description) so nothing is left
+		// pointing at a tool that no longer exists. A DB read failure is fail-open:
+		// keep the tool set rather than silently disarming the agent.
+		if a, err := pg.GetAgentByKey(agentKey); err == nil && a != nil && a.NoShell {
+			out = filterNoShellTools(out)
+		}
 		return out
 	}
+}
+
+// filterNoShellTools drops every command-executing tool from the set: Bash plus
+// the interactive shell session five-pack (shell_open/send/read/close/list).
+// Used for agents flagged agents.no_shell=true.
+func filterNoShellTools(tools []actool.CoreTool) []actool.CoreTool {
+	blocked := agent.NoShellToolNames()
+	set := make(map[string]bool, len(blocked))
+	for _, n := range blocked {
+		set[n] = true
+	}
+	out := make([]actool.CoreTool, 0, len(tools))
+	for _, t := range tools {
+		if set[t.Name()] {
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
 }
 
 func contains(ss []string, v string) bool {

@@ -97,22 +97,109 @@ func chatSystem(agentKey, dataDir, workDir string) string {
 // DefaultAssistantPrompt.
 type chatVars struct{ DataDir, Now string }
 
+// NoShellToolNames lists every tool that can execute a command or drive an
+// interactive shell session. An agent flagged no_shell must never see them:
+// the server drops them from the tool list at assembly time, and the same list
+// is handed to norma as DisallowedTools as the hard runtime backstop — norma's
+// permission Stage 1 deny rule beats every mode, including bypass.
+//
+// The list is derived from norma's tool registry: Bash comes from
+// actool.DefaultTools(), the five shell_* tools from actool.ShellSessionTools().
+func NoShellToolNames() []string {
+	return []string{"Bash", "shell_open", "shell_send", "shell_read", "shell_close", "shell_list"}
+}
+
+// chatOptsInput carries everything buildChatOptions needs to assemble
+// agentcore.Options. A struct (instead of a dozen positional args) keeps the
+// call site readable and lets tests build the options directly.
+type chatOptsInput struct {
+	agentKey       string
+	sessionID      string
+	maxDuration    time.Duration
+	webSearch      bool          // this agent's own web-search flag
+	ws             WebSearchOpts // global backend/keys (Enabled gated by webSearch)
+	noShell        bool          // agent is barred from executing any command
+	system         []string      // rendered system prompt blocks
+	boundary       int           // dynamic-boundary marker position
+	tools          []actool.CoreTool
+	def            DeferredInfo // deferred (schema-withheld) MCP wiring
+	webFetchProxy  string
+	bashEnv        []string
+	sessionWorkDir string
+}
+
+// buildChatOptions assembles the runtime options for one chat turn. It is the
+// single place where the agent's flags (web search / no shell) turn into
+// agentcore options, so the gate is testable without running a live model.
+//
+// noShell=true adds the command-executing tools to DisallowedTools — the
+// runtime backstop for agents that must never run a command.
+func (c *ChatAgent) buildChatOptions(in chatOptsInput) agentcore.Options {
+	// gate the global web-search opts by this agent's own flag.
+	ws := in.ws
+	if !in.webSearch {
+		ws.Enabled = false
+	}
+	opts := agentcore.Options{
+		Provider:        c.prov,
+		SystemPrompt:    in.system,
+		DynamicBoundary: in.boundary,
+		Tools:           append(in.tools, deepSeekTools(ws)...),
+		DeferredTools:   in.def.Deferred,
+		UnlockSet:       in.def.Unlock,
+		PermissionMode:  permission.ModeBypass,
+		EnableWebFetch:  true, // 走记录代理留痕；载入代理 CA 验证 MITM 重签的 HTTPS 证书
+		WebFetchProxy:   in.webFetchProxy,
+		WebFetchCACert:  c.proxyCACert,
+		// WebSearchProxy 是独立出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
+		EnableWebSearch:    ws.Enabled && ws.Backend != "deepseek",
+		WebSearchBackend:   ws.Backend,
+		BraveSearchAPIKey:  ws.BraveKey,
+		TavilySearchAPIKey: ws.TavilyKey,
+		WebSearchProxy:     ws.Proxy,
+		BashEnv:            in.bashEnv, // Bash 子命令默认走代理+信任 CA
+		WorkingDir:         in.sessionWorkDir,
+		MaxDuration:        in.maxDuration,
+		Compaction:         compactionConfig(c.window),
+		Todos:              actool.NewTodoStore(),
+		// large tool output spills to cmd-output/ under the session dir.
+		// 截断上限用 SDK 默认(tool.Capture 的 30000 字符)。
+		ToolOutputDir: filepath.Join(in.sessionWorkDir, "cmd-output"),
+		// 命中预算(步数)→ SDK 跑收尾:输出一句总结。Prompt 与收尾轮数按本 agent key 后台可编辑
+		// (自定义 agent 各自一份;留空/0 用通用默认:10 轮)。
+		Settlement:   wrapupSettlement(in.agentKey, nil),
+		NonStreaming: c.nonStreaming(), // 该 profile 选非流式时走 Provider.Complete
+		MaxTokens:    c.maxTokens(),    // 0 = 不发上限,由服务端默认值决定
+	}
+	if in.noShell {
+		// 兜底层：即便别的路径又把命令工具塞了进来，norma 的 permission Stage 1
+		// deny 规则也绝对优先于 ModeBypass —— 这里硬拒。
+		opts.DisallowedTools = NoShellToolNames()
+	}
+	if c.guard != nil {
+		opts.Hooks = c.guard.Hooks()
+	}
+	if c.tx != nil { // persist raw human↔AI conversation; one accumulating file per thread
+		opts.Transcript = c.tx
+		opts.SessionID = in.sessionID
+	}
+	// 实验功能:开启后由 noa 接管上下文压缩(归档集中在 <workDir>/noa/<SessionID> 下,持久)。
+	enableNoa(&opts, c.noaEnabledFn, c.workDir, "chat-"+in.sessionID, noaWarn("chat-"+in.sessionID))
+	return opts
+}
+
 // Chat runs ONE turn of a conversation with the agent identified by agentKey,
 // resuming prior history keyed by sessionID. maxTurns is the per-turn agent step
 // budget (0 = unlimited). maxDuration is the wall-clock run budget per turn
 // (0 = unlimited); the timer resets each time Chat is called, so a new user
 // message always starts a fresh countdown. webSearch gates network search for
 // THIS agent (the global backend/key still come from the chat agent's config,
-// but each agent decides on/off). emit receives each execution step (thinking /
-// tool_use / tool_result / text / result), tagged with the agent key as the
-// worker lane.
-func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message string, maxTurns int, maxDuration time.Duration, webSearch bool, emit func(db.Activity)) (string, error) {
-	// gate the global web-search opts by this agent's own flag.
-	ws := c.webSearch
-	if !webSearch {
-		ws.Enabled = false
-	}
-
+// but each agent decides on/off). noShell bars the agent from executing any
+// command: the command-executing tools are denied at runtime (DisallowedTools),
+// on top of the server dropping them from the tool list. emit receives each
+// execution step (thinking / tool_use / tool_result / text / result), tagged
+// with the agent key as the worker lane.
+func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message string, maxTurns int, maxDuration time.Duration, webSearch bool, noShell bool, emit func(db.Activity)) (string, error) {
 	sbMgr := sandbox.Default()
 	sandboxActive := sbMgr != nil && sbMgr.Enabled()
 	sbTarget := sandbox.Target{Scope: sandbox.ScopeSession, OwnerID: sessionID}
@@ -171,46 +258,21 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 			bashEnv = sbMgr.ProxyEnv(proxyAddr != "")
 		}
 	}
-	opts := agentcore.Options{
-		Provider:        c.prov,
-		SystemPrompt:    system,
-		DynamicBoundary: boundary,
-		Tools:           append(tools, deepSeekTools(ws)...),
-		DeferredTools:   def.Deferred,
-		UnlockSet:       def.Unlock,
-		PermissionMode:  permission.ModeBypass,
-		EnableWebFetch:  true, // 走记录代理留痕；载入代理 CA 验证 MITM 重签的 HTTPS 证书
-		WebFetchProxy:   webFetchProxy,
-		WebFetchCACert:  c.proxyCACert,
-		// WebSearchProxy 是独立出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
-		EnableWebSearch:    ws.Enabled && ws.Backend != "deepseek",
-		WebSearchBackend:   ws.Backend,
-		BraveSearchAPIKey:  ws.BraveKey,
-		TavilySearchAPIKey: ws.TavilyKey,
-		WebSearchProxy:     ws.Proxy,
-		BashEnv:            bashEnv, // Bash 子命令默认走代理+信任 CA
-		WorkingDir:         sessionWorkDir,
-		MaxDuration:        maxDuration,
-		Compaction:         compactionConfig(c.window),
-		Todos:              actool.NewTodoStore(),
-		// large tool output spills to cmd-output/ under the session dir.
-		// 截断上限用 SDK 默认(tool.Capture 的 30000 字符)。
-		ToolOutputDir: filepath.Join(sessionWorkDir, "cmd-output"),
-		// 命中预算(步数)→ SDK 跑收尾:输出一句总结。Prompt 与收尾轮数按本 agent key 后台可编辑
-		// (自定义 agent 各自一份;留空/0 用通用默认:10 轮)。
-		Settlement:   wrapupSettlement(agentKey, nil),
-		NonStreaming: c.nonStreaming(), // 该 profile 选非流式时走 Provider.Complete
-		MaxTokens:    c.maxTokens(),    // 0 = 不发上限,由服务端默认值决定
-	}
-	if c.guard != nil {
-		opts.Hooks = c.guard.Hooks()
-	}
-	if c.tx != nil { // persist raw human↔AI conversation; one accumulating file per thread
-		opts.Transcript = c.tx
-		opts.SessionID = sessionID
-	}
-	// 实验功能:开启后由 noa 接管上下文压缩(归档集中在 <workDir>/noa/<SessionID> 下,持久)。
-	enableNoa(&opts, c.noaEnabledFn, c.workDir, "chat-"+sessionID, noaWarn("chat-"+sessionID))
+	opts := c.buildChatOptions(chatOptsInput{
+		agentKey:       agentKey,
+		sessionID:      sessionID,
+		maxDuration:    maxDuration,
+		webSearch:      webSearch,
+		ws:             c.webSearch,
+		noShell:        noShell,
+		system:         system,
+		boundary:       boundary,
+		tools:          tools,
+		def:            def,
+		webFetchProxy:  webFetchProxy,
+		bashEnv:        bashEnv,
+		sessionWorkDir: sessionWorkDir,
+	})
 	ctx = attachSideCapture(ctx, &opts)
 	s := newAgentSession(opts)
 	defer s.Close()
