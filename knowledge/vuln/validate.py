@@ -2,7 +2,12 @@
 """校验 knowledge/vuln 知识包的内部一致性。
 
 用法:
-    python3 knowledge/vuln/validate.py [--dir knowledge/vuln] [--strict]
+    python3 knowledge/vuln/validate.py [--dir knowledge/vuln] [--base DIR]
+                                       [--layout auto|legacy|layered] [--strict]
+
+    --dir     知识包根目录（分层布局下＝各产品目录的父目录）
+    --base    基线词表所在目录（capabilities.yaml / signals.yaml）；默认同 --dir
+    --layout  auto＝按目录嗅探（一级子目录里有 playbook.yaml 即分层）；默认 auto
 
 判定口径的唯一定义在同目录的 CHECKS.md；本文件是它的实现。口径变更先改
 CHECKS.md，再改本实现与数据。
@@ -38,6 +43,16 @@ CHECKS.md，再改本实现与数据。
         <X 与 <=X [warn]；20c 同 product 多 entry 区间重叠 [warn]；
         区间含非数字后缀 [warn]
     21. probe_group 引用必须存在                                              [error]
+
+分层布局（`<product>/playbook.yaml` 存在即启用）另有 3 项，只在分层模式下运行：
+    22. 覆盖声明缺失：产品覆盖文件里与基线不同的条目必须在 overrides 里声明 id +
+        非空 reason；未声明＝手滑漂移，报错并拒绝该产品包                    [error]
+    23. 覆盖影响面：被覆盖的能力若被声明方以外的产品引用（entry.requires/grants、
+        implies 链、granted_by→signal、techs.grants），必须 allow_cross_product:
+        true 且 reason 非空才放行                                          [error]
+    24. 私有能力跨产品引用：产品私有能力（基线没有的 id）只允许被声明它的产品引用
+                                                                          [error]
+老布局（`--layout legacy`）不跑 22–24，输出与引入分层支持之前逐字节一致。
 
 退出码: 0 = 全通过；1 = 有错误（--strict 时有警告也算）；2 = 用法/环境问题。
 """
@@ -94,6 +109,14 @@ NEW_CHECK_COUNTERS = (
     "probe_group_broken",  # 21 probe_group 失效
 )
 
+# 分层布局新增（22–24）的计数键。老布局下恒为 0，也不进老布局的汇总行
+# （R2c：`--layout legacy` 的输出必须与加入分层支持之前逐字节一致）。
+LAYERED_CHECK_COUNTERS = (
+    "override_undeclared",  # 22 覆盖声明缺失
+    "override_impact",  # 23 覆盖影响面
+    "private_cap_shared",  # 24 私有能力跨产品引用
+)
+
 
 class Report:
     def __init__(self, strict: bool = False) -> None:
@@ -102,7 +125,11 @@ class Report:
         self.strict = strict
         # 新增检查的命中计数：只统计「命中条数」，与 errors/warnings 的级别无关，
         # 用于汇总行输出，供数据侧（并行流）核对修到哪一步。
-        self.counts: dict[str, int] = dict.fromkeys(NEW_CHECK_COUNTERS, 0)
+        self.counts: dict[str, int] = dict.fromkeys(
+            NEW_CHECK_COUNTERS + LAYERED_CHECK_COUNTERS, 0
+        )
+        # 汇总行的规模统计（分层模式下按产品累加，老布局下与以前一致）。
+        self.totals: dict[str, int] = {"caps": 0, "playbooks": 0, "entries": 0}
 
     def error(self, where: str, msg: str) -> None:
         self.errors.append(f"{where}: {msg}")
@@ -1404,22 +1431,440 @@ def check_vulns(vuln_dir: Path, rep: Report) -> tuple[dict[str, set[str]], set[s
     return entries_by_product, all_products, cve_index
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--dir", default="knowledge/vuln")
-    ap.add_argument("--strict", action="store_true", help="把 warning 也当错误")
-    args = ap.parse_args()
+# =====================================================================
+# 分层布局：根基线词表 + 每产品一个目录 + 可选的产品覆盖文件（检查 22–24）
+#
+# 语义以 Go 侧（surface/packmerge.go、packimpact.go、packsignal.go）为准：
+#   * 能力定义在运行时是全局查表，无法只对一个产品生效；
+#   * 因此允许覆盖，但「改基线条目」必须在 overrides 里声明（未声明＝手滑漂移），
+#     且被覆盖的能力若被别的产品引用（影响面），必须显式 allow_cross_product 放行；
+#   * 产品私有能力（基线没有的新 id）允许，但只允许被声明它的产品引用。
+#
+# 校验器只报错，不执行「跳过该产品包」这个动作（那是加载器/聚合器的职责，R28）。
+# =====================================================================
 
-    base = Path(args.dir)
-    cap_path = base / "capabilities.yaml"
+# 检查 23/24 需要的跨产品视野；由 _validate_layered 在校验期间绑定。
+# 未绑定时 check_overrides 直接返回：单函数调用没有跨产品视野，不该瞎报。
+_LAYERED_CONTEXT: dict | None = None
+
+
+class _PackRootMissing(Exception):
+    """老布局下缺少 capabilities.yaml（保持历史退出码 2 的行为）。"""
+
+
+def sniff_layout(root: Path) -> str:
+    """布局嗅探（R2d）：任一非点开头的一级子目录含 playbook.yaml → layered。
+
+    点开头的目录（如草稿区 .drafts/）永远不是产品。
+    """
+    try:
+        entries = sorted(root.iterdir())
+    except OSError:
+        return "legacy"
+    for entry in entries:
+        if not entry.is_dir() or entry.name.startswith("."):
+            continue
+        if (entry / "playbook.yaml").exists():
+            return "layered"
+    return "legacy"
+
+
+def _product_dirs(root: Path) -> list[str]:
+    """分层布局下的产品目录名（跳过点开头目录，排序保证输出稳定）。"""
+    try:
+        entries = sorted(root.iterdir())
+    except OSError:
+        return []
+    return [
+        entry.name
+        for entry in entries
+        if entry.is_dir()
+        and not entry.name.startswith(".")
+        and (entry / "playbook.yaml").exists()
+    ]
+
+
+def _read_yaml_quiet(path: Path) -> dict:
+    """读 yaml；坏文件返回 {}（错误已由 check_* 报过，这里不再重复报）。"""
+    if not path.exists():
+        return {}
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _str_set(values) -> set[str]:
+    """把 yaml 里的字符串列表读成集合（去首尾空格，忽略空串与重复项）。"""
+    if not isinstance(values, (list, tuple)):
+        return set()
+    return {str(v).strip() for v in values if str(v).strip()}
+
+
+def _as_bool(value) -> bool:
+    return value is True or str(value).strip().lower() in {"true", "yes", "on", "1"}
+
+
+def capability_content_equal(a: dict, b: dict) -> bool:
+    """逐字段比对两条能力定义，口径与 Go 侧 capabilityContentEqual 一致（R25）。
+
+    9 个字段：id/name/category/negative/deprecated 精确比；granted_by/grants 去空白后
+    比；scopes/implies 按集合比（顺序无关、重复不计）。所以 scopes 纯换序不算漂移。
+    """
+    a = a if isinstance(a, dict) else {}
+    b = b if isinstance(b, dict) else {}
+    for field in ("id", "name", "category"):
+        if str(a.get(field) or "") != str(b.get(field) or ""):
+            return False
+    for field in ("negative", "deprecated"):
+        if _as_bool(a.get(field)) != _as_bool(b.get(field)):
+            return False
+    for field in ("granted_by", "grants"):
+        if str(a.get(field) or "").strip() != str(b.get(field) or "").strip():
+            return False
+    return _str_set(a.get("scopes")) == _str_set(b.get("scopes")) and _str_set(
+        a.get("implies")
+    ) == _str_set(b.get("implies"))
+
+
+def _valid_decls(raw_decls) -> dict[str, dict]:
+    """只取 id 与 reason 都非空的声明（不报错：错误由 merge_capabilities 统一报）。"""
+    out: dict[str, dict] = {}
+    if not isinstance(raw_decls, list):
+        return out
+    for raw in raw_decls:
+        if not isinstance(raw, dict):
+            continue
+        cid = str(raw.get("id") or "").strip()
+        if not cid or not str(raw.get("reason") or "").strip():
+            continue
+        out[cid] = raw
+    return out
+
+
+def _read_override_decls(
+    raw_decls: list, product: str, rep: Report
+) -> tuple[dict[str, dict], set[str]]:
+    """解析 overrides 声明：只有 id 非空且 reason 非空的声明才算「声明过」。
+
+    返回 (有效声明 id -> 声明体, 因 reason 为空被作废的 id 集合)。被作废的 id 记在
+    rejected 里，避免它的漂移条目再报一条同类错误（同一个根因只报一次）。
+    """
+    declared: dict[str, dict] = {}
+    rejected: set[str] = set()
+    where_file = f"{product}/capabilities.yaml"
+    for idx, raw in enumerate(raw_decls):
+        where = f"{where_file}:overrides[{idx}]"
+        if not isinstance(raw, dict):
+            rep.error(where, "覆盖声明必须是 mapping（{id, reason}）")
+            continue
+        cid = str(raw.get("id") or "").strip()
+        if not cid:
+            rep.error(where, "覆盖声明缺少 id，视为无效声明")
+            continue
+        if not str(raw.get("reason") or "").strip():
+            rep.error(where, f"覆盖声明 {cid} 缺少 reason（非空说明文字是声明的必要条件），视为未在 overrides 中声明")
+            rep.count("override_undeclared")
+            rejected.add(cid)
+            continue
+        declared[cid] = raw
+    return declared, rejected
+
+
+def merge_capabilities(
+    base: dict, product: str, over: dict, rep: Report
+) -> tuple[dict, bool]:
+    """合并一个产品的覆盖文件，返回 (有效能力表, 该产品包是否可以继续)。
+
+    六状态判定顺序（与 Go 侧 mergeCapabilityOverrides 一致，顺序本身是语义）：
+
+      1. 基线没有的 id           → 产品私有能力，直接进有效表（不需要声明）
+      2. 与基线逐字段相同        → 等同继承（不需要声明，不算漂移）
+      3. 不同且已在 overrides 声明 → 显式覆盖，用产品版本
+      4. 不同且未声明            → 未声明漂移：error + 该产品包不可继续
+      5. 声明了但文件里没条目    → error + 该产品包不可继续
+
+    有效表 = 基线全集 + 产品私有 id + 显式覆盖 id；继承语义下没写覆盖文件的产品
+    直接用整份基线（见 product_effective_table）。返回 ({}, False) 表示该产品包必须
+    被拒绝（此时没有有效表可言，与 Go 侧返回 nil 同义）。
+    """
+    where_file = f"{product}/capabilities.yaml"
+    try:
+        raw_caps = over.get("capabilities")
+        raw_decls = over.get("overrides")
+        if raw_caps is not None and not isinstance(raw_caps, list):
+            rep.error(where_file, "capabilities 必须是列表")
+            return {}, False
+        if raw_decls is not None and not isinstance(raw_decls, list):
+            rep.error(where_file, "overrides 必须是列表（[{id, reason}]）")
+            return {}, False
+
+        declared, rejected = _read_override_decls(raw_decls or [], product, rep)
+        effective: dict[str, dict] = dict(base)
+        ok = True
+        file_ids: set[str] = set()
+        for idx, raw in enumerate(raw_caps or []):
+            where = f"{where_file}:capabilities[{idx}]"
+            if not isinstance(raw, dict):
+                rep.error(where, "能力条目必须是 mapping")
+                ok = False
+                continue
+            cid = str(raw.get("id") or "").strip()
+            if not cid:
+                rep.error(where, "能力条目缺少 id")
+                ok = False
+                continue
+            file_ids.add(cid)
+            base_cap = base.get(cid)
+            if base_cap is None:
+                effective[cid] = raw  # 1 产品私有能力
+            elif capability_content_equal(base_cap, raw):
+                effective[cid] = base_cap  # 2 等同继承（用基线定义）
+            elif cid in declared:
+                effective[cid] = raw  # 3 显式覆盖
+            else:  # 4 未声明漂移
+                if cid not in rejected:
+                    rep.error(
+                        where,
+                        f"覆盖条目 {cid} 与基线不同却未在 overrides 中声明；"
+                        "改动基线已有条目必须在 overrides 里声明 id + 非空 reason（否则等于手滑漂移）",
+                    )
+                    rep.count("override_undeclared")
+                ok = False
+
+        for cid in sorted(declared):  # 5 声明缺失
+            if cid not in file_ids:
+                rep.error(
+                    f"{where_file}:overrides",
+                    f"overrides 声明了 {cid}，但文件里没有该条目（声明与条目必须一一对应）",
+                )
+                rep.count("override_undeclared")
+                ok = False
+    except Exception as exc:  # noqa: BLE001
+        rep.error(f"{where_file}:merge_capabilities", f"合并执行异常: {exc}")
+        return {}, False
+
+    if not ok:
+        return {}, False
+    return effective, True
+
+
+def product_effective_table(
+    base: dict, product: str, over_path: Path, rep: Report
+) -> tuple[dict, bool]:
+    """算出某产品的有效能力表。
+
+    覆盖文件不存在 ＝ 整份继承基线（R2f：此时不适用检查 22–24，有效表就是基线）。
+    """
+    if not over_path.exists():
+        return dict(base), True
+    return merge_capabilities(base, product, load_yaml(over_path, rep), rep)
+
+
+def check_effective_capabilities(
+    base: dict, effective: dict, product: str, rep: Report
+) -> None:
+    """检查产品层新增/改写的能力（检查 1/3/4 在分层布局下的落地）。
+
+    基线条目已由 check_capabilities 查过，这里只查本产品带来的差异 —— 否则同一个
+    基线问题会按产品数重复报 N 次。
+    """
+    where_file = f"{product}/capabilities.yaml"
+    try:
+        for cid in sorted(effective):
+            cap = effective[cid]
+            if not isinstance(cap, dict):
+                rep.error(f"{where_file}#{cid}", "能力条目必须是 mapping")
+                continue
+            if cid in base and capability_content_equal(base[cid], cap):
+                continue  # 原样继承的基线条目，不在本产品里重复校验
+            where = f"{where_file}#{cid}"
+            if not ID_RE.match(cid):
+                rep.error(where, f"能力 id 格式非法: {cid!r}（应为 domain.lowercase）")
+            scopes = cap.get("scopes")
+            if not isinstance(scopes, list) or not scopes:
+                rep.error(where, "scopes 必须是非空列表")
+            else:
+                for scope in scopes:
+                    if scope not in VALID_SCOPES:
+                        rep.error(where, f"scope 取值非法: {scope!r}（允许 {sorted(VALID_SCOPES)}）")
+            if not str(cap.get("granted_by") or "").strip():
+                rep.warn(where, "能力没有写 granted_by（判定依据），后续 fact 无法落回能力")
+            for implied in sorted(_str_set(cap.get("implies"))):
+                if implied not in effective:
+                    rep.error(where, f"implies 指向不存在的能力: {implied}")
+    except Exception as exc:  # noqa: BLE001
+        rep.error(f"{where_file}:check_effective_capabilities", f"检查执行异常: {exc}")
+
+
+def _mentions_identifier(text: str, ident: str) -> bool:
+    """ident 是否作为独立标识出现在 text 里（sig_a 不应匹配到 sig_ab）。"""
+    if not ident:
+        return False
+    pattern = r"(?<![0-9A-Za-z_])" + re.escape(ident) + r"(?![0-9A-Za-z_])"
+    return re.search(pattern, text) is not None
+
+
+def _def_refs(cid: str, cap: dict, sig_rules: dict[str, str]) -> set[str]:
+    """能力定义里的出边：implies + granted_by 里点到的那条 signal 授予的能力。"""
+    refs = _str_set(cap.get("implies"))
+    granted_by = str(cap.get("granted_by") or "")
+    for sig_id, target in sig_rules.items():
+        if target == cid:
+            continue
+        if _mentions_identifier(granted_by, sig_id):
+            refs.add(target)
+    return refs
+
+
+def _capability_closure(
+    cap_id: str, tables: list[dict], sig_rules: dict[str, str]
+) -> set[str]:
+    """cap_id 的上游闭包：它自己 + 所有（传递地）能推出它的能力。
+
+    与 Go 侧 capabilityClosure 同义：改一个能力定义会连带影响所有更强的上游能力，
+    于是引用这些上游能力的产品也在影响面里。
+    """
+    reverse: dict[str, set[str]] = {}
+    for table in tables:
+        for cid, cap in table.items():
+            if not isinstance(cap, dict):
+                continue
+            for target in _def_refs(cid, cap, sig_rules):
+                reverse.setdefault(target, set()).add(cid)
+    seen: set[str] = set()
+    stack = [cap_id]
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        stack.extend(sorted(reverse.get(cur, ())))
+    return seen
+
+
+def _playbook_cap_refs(pb: dict) -> set[str]:
+    """一个 playbook 直接引用到的能力 id（entry.requires 三处 + entry.grants）。"""
+    refs: set[str] = set()
+    for entry in pb.get("entries") or []:
+        if not isinstance(entry, dict):
+            continue
+        requires = entry.get("requires")
+        if isinstance(requires, dict):
+            for clause, _where in _iter_clauses(requires, "requires"):
+                if isinstance(clause, dict) and clause.get("cap"):
+                    refs.add(str(clause["cap"]))
+        for grant in entry.get("grants") or []:
+            if isinstance(grant, dict) and grant.get("cap"):
+                refs.add(str(grant["cap"]))
+    return refs
+
+
+def _tech_cap_refs(sig: dict) -> dict[str, set[str]]:
+    """techs 规则按其 product 归属，返回 product -> 被授予（＝被引用）的能力 id。"""
+    out: dict[str, set[str]] = {}
+    for tech in sig.get("techs") or []:
+        if not isinstance(tech, dict):
+            continue
+        product = str(tech.get("product") or "").strip()
+        for grant in tech.get("grants") or []:
+            if isinstance(grant, dict) and grant.get("cap"):
+                out.setdefault(product, set()).add(str(grant["cap"]))
+    return out
+
+
+def _changed_override_entries(base: dict, over: dict) -> dict[str, dict]:
+    """本产品真的改写了的基线能力 id -> 覆盖体（与基线逐字段相同的不算）。"""
+    changed: dict[str, dict] = {}
+    for raw in over.get("capabilities") or []:
+        if not isinstance(raw, dict):
+            continue
+        cid = str(raw.get("id") or "").strip()
+        if not cid or cid not in base:
+            continue
+        if capability_content_equal(base[cid], raw):
+            continue
+        changed[cid] = raw
+    return changed
+
+
+def check_overrides(base: dict, product: str, over: dict, rep: Report) -> None:
+    """检查 23 覆盖影响面 / 24 私有能力跨产品引用（检查 22 由 merge_capabilities 报）。
+
+    over 是该产品的覆盖文件内容（没有覆盖文件时传 {}）。检查 23 只对「本产品真的
+    改写了的基线能力」生效；检查 24 对引用方生效 —— 引用方可能根本没有覆盖文件，
+    所以每个产品都要调一次。跨产品视野来自 _validate_layered 绑定的
+    _LAYERED_CONTEXT；未绑定时直接返回。
+    """
+    ctx = _LAYERED_CONTEXT
+    if ctx is None:
+        return
+    try:
+        tables: dict[str, dict] = ctx["tables"]
+        refs: dict[str, set[str]] = ctx["refs"]
+        tech_refs: dict[str, set[str]] = ctx.get("tech_refs") or {}
+        sig_rules: dict[str, str] = ctx["sig_rules"]
+        all_tables = list(tables.values())
+
+        def _refs_of(prod: str) -> set[str]:
+            return (refs.get(prod) or set()) | (tech_refs.get(prod) or set())
+
+        # 23 覆盖影响面：被覆盖的能力出现在声明方以外的产品引用里 → 必须显式放行
+        declared = _valid_decls(over.get("overrides"))
+        for cid in sorted(_changed_override_entries(base, over)):
+            closure = _capability_closure(cid, all_tables, sig_rules)
+            others = sorted(
+                p for p in set(refs) | set(tech_refs) if p != product and (_refs_of(p) & closure)
+            )
+            if not others:
+                continue
+            decl = declared.get(cid) or {}
+            if _as_bool(decl.get("allow_cross_product")) and str(decl.get("reason") or "").strip():
+                continue
+            rep.error(
+                f"{product}/capabilities.yaml:overrides",
+                f"覆盖能力 {cid} 会影响产品 {', '.join(others)} 对它的引用"
+                "（能力定义是全局查表，改一处对所有产品生效）；确认要覆盖必须在 overrides 里"
+                f"为 {cid} 显式声明 allow_cross_product: true 且 reason 非空",
+            )
+            rep.count("override_impact")
+
+        # 24 私有能力跨产品引用：私有能力只允许被声明它的产品引用
+        declarers: dict[str, list[str]] = {}
+        for p, table in tables.items():
+            for cid in table:
+                if cid not in base:
+                    declarers.setdefault(cid, []).append(p)
+        mine = _refs_of(product)
+        for cid in sorted(declarers):
+            owners = sorted(declarers[cid])
+            if product in owners or cid not in mine:
+                continue
+            where = (
+                f"{product}/playbook.yaml"
+                if cid in (refs.get(product) or set())
+                else f"{product}/signals.yaml"
+            )
+            rep.error(
+                where,
+                f"引用了产品 {', '.join(owners)} 的私有能力 {cid}；私有能力只允许被声明它的产品引用",
+            )
+            rep.count("private_cap_shared")
+    except Exception as exc:  # noqa: BLE001
+        rep.error(f"{product}:check_overrides", f"检查执行异常: {exc}")
+
+
+def _validate_legacy(root: Path, strict: bool = False) -> Report:
+    """老布局（单包）校验：行为与加入分层支持之前逐字节一致（R2c）。"""
+    cap_path = root / "capabilities.yaml"
     if not cap_path.exists():
-        print(f"找不到 {cap_path}", file=sys.stderr)
-        return 2
+        raise _PackRootMissing(f"找不到 {cap_path}")
 
-    rep = Report(strict=args.strict)
+    rep = Report(strict=strict)
     caps = check_capabilities(cap_path, rep)
 
-    pb_dir = base / "playbooks"
+    pb_dir = root / "playbooks"
     playbook_paths = sorted(pb_dir.glob("*.yaml")) + sorted(pb_dir.glob("*.yml"))
     if not playbook_paths:
         rep.warn(str(pb_dir), "没有找到任何 playbook")
@@ -1446,11 +1891,47 @@ def main() -> int:
                 if isinstance(e, dict) and e.get("entry"):
                     pb_entry_info[(prod, str(e["entry"]))] = e
 
-    sig_path = base / "signals.yaml"
+    sig_path = root / "signals.yaml"
     sig_products = check_signals(sig_path, caps, rep)
-    vuln_entries, vuln_products, cve_index = check_vulns(base / "vulns", rep)
+    vuln_entries, vuln_products, cve_index = check_vulns(root / "vulns", rep)
 
-    # 交叉引用：vulns 里声明的 playbook_entry 必须真实存在
+    _check_cross_references(pb_entries, pb_entry_info, vuln_entries, cve_index, rep)
+
+    # 有指纹规则但没有漏洞记录的产品
+    for product in sorted(sig_products - vuln_products):
+        rep.warn("signals", f"产品 {product!r} 有指纹规则但 vulns 里没有它的漏洞记录")
+
+    # ---- 新增检查 14–21（口径见 CHECKS.md）----
+    sig_data = _load_yaml_or_empty(sig_path, rep)
+    check_grant_sources(cap_path, caps, sig_data, playbook_objs, rep)  # 14
+    check_entry_preconditions(playbook_objs, sig_data, rep)  # 15
+    check_exclude_present(sig_path, sig_data, rep)  # 16
+    check_negative_guard(sig_path, sig_data, rep)  # 17
+    check_version_pattern(sig_path, sig_data, rep)  # 18
+    check_grants_support(playbook_objs, rep)  # 19
+    check_version_ranges(playbook_objs, cve_index, rep)  # 20
+    check_probe_group(playbook_objs, rep)  # 21
+
+    total_entries = 0
+    for data in playbook_objs:
+        total_entries += len(data.get("entries") or [])
+    rep.totals = {
+        "caps": len(caps),
+        "playbooks": len(playbook_paths),
+        "entries": total_entries,
+    }
+    return rep
+
+
+def _check_cross_references(
+    pb_entries: dict[str, set[str]],
+    pb_entry_info: dict[tuple[str, str], dict],
+    vuln_entries: dict[str, set[str]],
+    cve_index: dict,
+    rep: Report,
+) -> None:
+    """检查 13 的交叉引用部分（老布局与分层布局共用；分层下天然按产品生效）。"""
+    # vulns 里声明的 playbook_entry 必须真实存在
     for product, entries in vuln_entries.items():
         known = pb_entries.get(product)
         if known is None:
@@ -1465,11 +1946,11 @@ def main() -> int:
                 f"产品 {product!r} 的 playbook_entry {entry!r} 在 playbook 文件中不存在",
             )
 
-    # 交叉引用：playbook entry 引用的 CVE 必须在 vulns 里登记，且产品一致
+    # playbook entry 引用的 CVE 必须在 vulns 里登记，且产品一致
     for (product, eid), entry in sorted(pb_entry_info.items()):
         requires = entry.get("requires")
         if not isinstance(requires, dict):
-            requires = {}  # 形态错误已由 check_playbook 报过，这里不让它把校验器带崩
+            requires = {}  # 形态错误已由 check_playbook 报过，这里不让校验器带崩
         ver_block = requires.get("version")
         surface_ranges = (
             ver_block.get("ranges") if isinstance(ver_block, dict) else None
@@ -1497,33 +1978,196 @@ def main() -> int:
                     f"{surface_ranges} 无交集（区间写错，或该 CVE 与本利用面无关）",
                 )
 
-    # 有指纹规则但没有漏洞记录的产品
+
+def _validate_layered(root: Path, base_root: Path, strict: bool = False) -> Report:
+    """分层布局的整包校验。
+
+    R2b：检查 1–21 按产品跑，能力存在性用该产品的有效词表；跨产品交叉检查
+    （CVE 的 playbook_entry 是否存在、CVE 产品一致性）逐产品成立。
+    R2e：根目录缺 capabilities.yaml / signals.yaml 不算错，视为空基线。
+    """
+    global _LAYERED_CONTEXT
+    rep = Report(strict=strict)
+
+    base_cap_path = base_root / "capabilities.yaml"
+    base_caps = check_capabilities(base_cap_path, rep) if base_cap_path.exists() else {}
+
+    products = _product_dirs(root)
+    if not products:
+        rep.warn(str(root), "没有找到任何产品目录（子目录里有 playbook.yaml 才算产品）")
+
+    tables: dict[str, dict] = {}
+    merged_ok: set[str] = set()
+    # 每个产品直接引用到的能力 id：playbook 侧（entry.requires/grants）与技术指纹侧
+    # （techs.grants）。分开存是为了检查 24 能把错误定位到具体文件。
+    refs: dict[str, set[str]] = {product: set() for product in products}
+    tech_refs: dict[str, set[str]] = {product: set() for product in products}
+    playbook_objs: list[dict] = []
+    pb_entries: dict[str, set[str]] = {}
+    pb_entry_info: dict[tuple[str, str], dict] = {}
+    sig_files: list[tuple[Path, dict]] = []
+    sig_products: set[str] = set()
+    vuln_entries: dict[str, set[str]] = {}
+    vuln_products: set[str] = set()
+    cve_index: dict = {}
+    total_entries = 0
+
+    def _register_playbook(product: str, data: dict) -> None:
+        nonlocal total_entries
+        playbook_objs.append(data)
+        total_entries += len(data.get("entries") or [])
+        inner = data.get("product") or product
+        pb_entries.setdefault(inner, set())
+        for entry in data.get("entries") or []:
+            if isinstance(entry, dict) and entry.get("entry"):
+                pb_entries[inner].add(str(entry["entry"]))
+                pb_entry_info[(inner, str(entry["entry"]))] = entry
+        refs[product] |= _playbook_cap_refs(data)
+
+    def _register_signals(path: Path, caps: dict) -> None:
+        nonlocal sig_products
+        if not path.exists():
+            return
+        sig_products |= check_signals(path, caps, rep)
+        data = _read_yaml_quiet(path)
+        if data:
+            sig_files.append((path, data))
+            for product, caps_ref in _tech_cap_refs(data).items():
+                if product in tech_refs:
+                    tech_refs[product] |= caps_ref
+
+    # 基线 signals.yaml：无产品维度，被所有产品共同消费（R2e：缺失不算错）
+    _register_signals(base_root / "signals.yaml", base_caps)
+
+    for product in products:
+        prod_dir = root / product
+        effective, ok = product_effective_table(
+            base_caps, product, prod_dir / "capabilities.yaml", rep
+        )
+        if ok:
+            check_effective_capabilities(base_caps, effective, product, rep)
+            tables[product] = effective
+            merged_ok.add(product)
+            caps_for_product = effective
+        else:
+            # 合并失败已经报过致命错误；后续检查退回基线词表，避免一条错炸出一屏
+            # 「引用了词表中不存在的能力」这种连锁误报。
+            tables[product] = dict(base_caps)
+            caps_for_product = dict(base_caps)
+
+        pb_path = prod_dir / "playbook.yaml"
+        check_playbook(pb_path, caps_for_product, rep)
+        pb_data = _read_yaml_quiet(pb_path)
+        if pb_data:
+            _register_playbook(product, pb_data)
+
+        _register_signals(prod_dir / "signals.yaml", caps_for_product)
+
+        if sorted(prod_dir.glob("*.jsonl")):
+            entries, products_seen, cve_map = check_vulns(prod_dir, rep)
+            for prod, ids in entries.items():
+                vuln_entries.setdefault(prod, set()).update(ids)
+            vuln_products |= products_seen
+            cve_index.update(cve_map)
+        else:
+            rep.warn(product, "产品目录里没有 vulns.jsonl（将无法做已知漏洞召回）")
+
+    _check_cross_references(pb_entries, pb_entry_info, vuln_entries, cve_index, rep)
+
     for product in sorted(sig_products - vuln_products):
         rep.warn("signals", f"产品 {product!r} 有指纹规则但 vulns 里没有它的漏洞记录")
 
-    # ---- 新增检查 14–21（口径见 CHECKS.md）----
-    sig_data = _load_yaml_or_empty(sig_path, rep)
-    check_grant_sources(cap_path, caps, sig_data, playbook_objs, rep)  # 14
-    check_entry_preconditions(playbook_objs, sig_data, rep)  # 15
-    check_exclude_present(sig_path, sig_data, rep)  # 16
-    check_negative_guard(sig_path, sig_data, rep)  # 17
-    check_version_pattern(sig_path, sig_data, rep)  # 18
+    # ---- 检查 14–21：运行时全局词表＝基线 ∪ 各产品有效词表（覆盖/私有都生效）----
+    merged_sig = {"techs": [], "caps": []}
+    for _path, data in sig_files:
+        merged_sig["techs"].extend(data.get("techs") or [])
+        merged_sig["caps"].extend(data.get("caps") or [])
+    global_caps = dict(base_caps)
+    for table in tables.values():
+        global_caps.update(table)
+
+    check_grant_sources(base_cap_path, global_caps, merged_sig, playbook_objs, rep)  # 14
+    check_entry_preconditions(playbook_objs, merged_sig, rep)  # 15
+    for path, data in sig_files:
+        check_exclude_present(path, data, rep)  # 16
+        check_negative_guard(path, data, rep)  # 17
+        check_version_pattern(path, data, rep)  # 18
     check_grants_support(playbook_objs, rep)  # 19
     check_version_ranges(playbook_objs, cve_index, rep)  # 20
     check_probe_group(playbook_objs, rep)  # 21
 
+    # implies 环在合表后一次性查（按产品重复查会把基线问题重复报 N 次）
+    _detect_cycle(
+        {
+            cid: sorted(_str_set(cap.get("implies")))
+            for cid, cap in global_caps.items()
+            if isinstance(cap, dict)
+        },
+        rep,
+        base_cap_path.name,
+    )
+
+    # ---- 检查 22–24：覆盖声明 / 影响面 / 私有能力跨产品 ----
+    sig_rules: dict[str, str] = {}
+    for sig in merged_sig["caps"]:
+        if isinstance(sig, dict) and sig.get("id") and sig.get("cap"):
+            sig_rules[str(sig["id"])] = str(sig["cap"])
+    _LAYERED_CONTEXT = {
+        "tables": tables,
+        "refs": refs,
+        "tech_refs": tech_refs,
+        "sig_rules": sig_rules,
+    }
+    try:
+        for product in products:
+            over_path = root / product / "capabilities.yaml"
+            # 合并已被拒绝的产品包不再跑 23：22 已经报过根因，别在同一个文件上叠错。
+            over = (
+                _read_yaml_quiet(over_path)
+                if product in merged_ok and over_path.exists()
+                else {}
+            )
+            check_overrides(base_caps, product, over, rep)
+    finally:
+        _LAYERED_CONTEXT = None
+
+    rep.totals = {
+        "caps": len(global_caps),
+        "playbooks": len(products),
+        "entries": total_entries,
+    }
+    return rep
+
+
+def validate_pack(
+    root: Path,
+    base_root: Path | None = None,
+    layout: str = "auto",
+    strict: bool = False,
+) -> Report:
+    """校验整个知识包。
+
+    layout="auto" 时按 sniff_layout 嗅探；"layered" 走分层校验（1–21 按产品 +
+    22–24 跨产品）；"legacy" 走老单包校验（输出与历史一致）。base_root 默认同 root。
+    """
+    root = Path(root)
+    base_root = Path(base_root) if base_root else root
+    mode = sniff_layout(root) if layout == "auto" else layout
+    if mode == "layered":
+        return _validate_layered(root, base_root, strict=strict)
+    return _validate_legacy(root, strict=strict)
+
+
+def _print_report(rep: Report, layered: bool) -> None:
+    """打印报告。layered=False 时的输出与加入分层支持之前逐字节一致（R2c）。"""
     for w in rep.warnings:
         print(f"WARN  {w}")
     for e in rep.errors:
         print(f"ERROR {e}")
 
-    total_caps = len(caps)
-    total_entries = 0
-    for data in playbook_objs:
-        total_entries += len(data.get("entries") or [])
-
+    t = rep.totals
     print(
-        f"\n能力 {total_caps} 条 / playbook {len(playbook_paths)} 个 / 利用面 {total_entries} 个 / "
+        f"\n能力 {t['caps']} 条 / playbook {t['playbooks']} 个 / 利用面 {t['entries']} 个 / "
         f"错误 {len(rep.errors)} / 警告 {len(rep.warnings)}"
     )
     c = rep.counts
@@ -1534,6 +2178,11 @@ def main() -> int:
         f"grants 无支撑 {c['grant_unsupported']} 条 / 区间问题 {c['range_problem']} 条 / "
         f"probe_group 失效 {c['probe_group_broken']} 条"
     )
+    if layered:
+        print(
+            f"覆盖未声明 {c['override_undeclared']} 条 / 覆盖影响面 {c['override_impact']} 条 / "
+            f"私有能力跨产品 {c['private_cap_shared']} 条"
+        )
     if c["precond_cycle"] == 0:
         print(
             "提示：检查 15 只能抓「直接循环」（唯一授予来源是自身 grants）；"
@@ -1541,6 +2190,37 @@ def main() -> int:
             "bladex_jwt_signkey_forge 之于 auth.jwt_sign_key）机器检不出，"
             "需靠 SKILL 的禁止清单约束。"
         )
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dir", default="knowledge/vuln")
+    ap.add_argument(
+        "--base",
+        default=None,
+        help="基线词表所在目录（capabilities.yaml / signals.yaml 在这里）；默认与 --dir 相同",
+    )
+    ap.add_argument(
+        "--layout",
+        choices=("auto", "legacy", "layered"),
+        default="auto",
+        help="布局：auto＝嗅探（一级子目录里有 playbook.yaml 即分层）；legacy＝单包老布局",
+    )
+    ap.add_argument("--strict", action="store_true", help="把 warning 也当错误")
+    args = ap.parse_args()
+
+    root = Path(args.dir)
+    base_dir = Path(args.base) if args.base else root
+    mode = sniff_layout(root) if args.layout == "auto" else args.layout
+
+    try:
+        rep = validate_pack(root, base_root=base_dir, layout=mode, strict=args.strict)
+    except _PackRootMissing as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    _print_report(rep, layered=(mode == "layered"))
+
     if rep.errors:
         return 1
     if args.strict and rep.warnings:
