@@ -249,7 +249,7 @@ func TestArmedPayloadWithRealPackEntry(t *testing.T) {
 // asset store the function must do nothing at all — no intent, no error, and
 // no database access (it returns before touching the store).
 func TestBuildArmedIntentsIsNoopWithoutKnowledge(t *testing.T) {
-	n, err := buildArmedIntents(1, nil, nil, nil, []surface.Candidate{testCandidate("h2", "entry_a", 1)})
+	n, err := buildArmedIntents(1, nil, nil, nil, []surface.Candidate{testCandidate("h2", "entry_a", 1)}, surfaceSchedulingPolicy{})
 	if err != nil {
 		t.Fatalf("must not fail without the knowledge switch: %v", err)
 	}

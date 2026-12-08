@@ -397,7 +397,26 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if cands, ok := knowledgeArmedCandidates(taskID, as, ts); ok && len(cands) > 0 {
 		pack, packOK := loadKnowledgePack()
 		if packOK {
-			if n, err := buildArmedIntents(taskID, as, ts, pack, cands); err != nil {
+			// 重试策略（设计稿 §2.6「重试」）：测败的利用面要先进冷却，
+			// 冷却期满且能力集/版本证据变了才允许重排。
+			//
+			// 当前轮次 = 已记录的最高轮次 + 1（轮次由数据库按 MAX(round)+1
+			// 赋值，本轮还没落库，所以要 +1）。取不到就置 0：轮次不明时
+			// 不做冷却判定，宁可多排一次也不让整轮规划失败。
+			//
+			// 指纹走 evaluateKnowledge 的 5s 缓存，同一轮里不会多读数据库。
+			pol := surfaceSchedulingPolicy{CooldownRounds: surfaceRetryCooldownRounds}
+			if as != nil {
+				if last, err := as.LatestKnowledgeRound(taskID); err != nil {
+					log.Printf("[knowledge] 读取当前轮次失败 task=%d，本轮不做冷却判定: %v", taskID, err)
+				} else {
+					pol.NowRound = last + 1
+				}
+			}
+			if fp, fpOK := knowledgeCapabilityFingerprint(taskID, as, ts); fpOK {
+				pol.Fingerprint = fp
+			}
+			if n, err := buildArmedIntents(taskID, as, ts, pack, cands, pol); err != nil {
 				log.Printf("[knowledge] 利用面意图排程失败 task=%d: %v", taskID, err)
 			} else if n > 0 {
 				surfaceNote = fmt.Sprintf("【知识包排程】本轮自动排入 %d 条可执行利用面意图（按知识包判定的前置能力已满足），这些意图已在探索图里，不要重复创建同类意图。", n)
@@ -479,8 +498,8 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		WebSearchProxy:     p.webSearch.Proxy,
 		BashEnv:            proxyEnv(webFetchProxy, p.proxyCACert), // Bash 子命令默认走代理+信任 CA
 		WorkingDir:         taskDir,                                // 本任务工作目录 <workDir>/tasks/<taskID>
-		MaxTurns:           p.maxTurns, // 0 = unlimited (configurable in agent management)
-		MaxDuration:        maxDur,     // 0=不限;有 deadline 时=距 deadline 剩余
+		MaxTurns:           p.maxTurns,                             // 0 = unlimited (configurable in agent management)
+		MaxDuration:        maxDur,                                 // 0=不限;有 deadline 时=距 deadline 剩余
 		Compaction:         compactionConfig(p.compactionWindow()),
 		// 跨唤醒共享的规划待办：让串行链在多轮之间保留（session 是新的，store 不是）。
 		Todos: p.todoFor(ts.ID()),

@@ -62,6 +62,35 @@ VALUES ($1,
 	return err
 }
 
+// LatestKnowledgeRound returns the highest round number already recorded for
+// a task. A task without any recorded round returns 0.
+//
+// The retry policy needs to know which round it is in: the round a surface
+// was attempted in is stored on the intent, and the cooldown is counted in
+// rounds. RecordKnowledgeRoundMetrics assigns the round number in the
+// database (MAX(round)+1), so the round that is about to be scheduled is
+// LatestKnowledgeRound+1.
+func (d *DB) LatestKnowledgeRound(taskID int64) (int, error) {
+	if taskID <= 0 {
+		return 0, fmt.Errorf("latest knowledge round: invalid task id %d", taskID)
+	}
+	var round int
+	err := d.QueryRow(`SELECT COALESCE(MAX(round),0) FROM knowledge_round_metrics WHERE task_id=$1`, taskID).Scan(&round)
+	if err != nil {
+		return 0, err
+	}
+	return round, nil
+}
+
+// LatestKnowledgeRound returns the task's latest measured round, from the
+// asset store's perspective.
+func (s *AssetStore) LatestKnowledgeRound(taskID int64) (int, error) {
+	if s == nil || s.db == nil {
+		return 0, fmt.Errorf("latest knowledge round: no database")
+	}
+	return s.db.LatestKnowledgeRound(taskID)
+}
+
 // ListKnowledgeRoundMetrics returns a task's rounds, newest first.
 func (d *DB) ListKnowledgeRoundMetrics(taskID int64, limit int) ([]KnowledgeRoundMetrics, error) {
 	if limit <= 0 {

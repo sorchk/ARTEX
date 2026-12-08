@@ -438,6 +438,102 @@ func knowledgeCapabilityHints(taskID int64, as *db.AssetStore, ts *db.Exploratio
 	return state.Pack.RenderCapabilityHints(state.Pack.RelevantCaps(state.Summary))
 }
 
+// ---------------------------------------------------------------------------
+// 指纹（重试策略）
+// ---------------------------------------------------------------------------
+
+// knowledgeFingerprint digests the two things that feed the exploit-surface
+// verdict: the capability set and the version evidence.
+//
+// The retry policy of the design doc (knowledge/vuln/DESIGN-v2.md §2.6)
+// allows a failed surface to be scheduled again only when the capability set
+// or the version evidence changed. "Changed" has to be decided from the
+// picture, not from a counter, so the picture is reduced to one digest:
+//
+//	capabilities: "cap|scope|scope_ref" per granted instance, in the stable
+//	              order CapSet.Keys() produces;
+//	versions:     "product|version|raw_quote|source_fact_id" per evidence
+//	              row, products sorted, rows inside a product sorted.
+//
+// Both parts are concatenated and hashed with sha256. The result is stable
+// for the same picture and changes as soon as one capability is added, one
+// is dropped, or one version string changes — which is exactly the "did
+// anything change" question the scheduler asks.
+//
+// An empty result (nil input) is the empty string: the caller treats an
+// unknown fingerprint as "cannot compare", which allows the retry.
+func knowledgeFingerprint(res *surface.EvalResult) string {
+	if res == nil {
+		return ""
+	}
+	h := sha256.New()
+	// The capability set.
+	if res.Caps != nil {
+		for _, k := range res.Caps.Keys() {
+			h.Write([]byte(fmt.Sprintf("%s|%s|%d", k.Cap, k.Scope, k.ScopeRef)))
+			h.Write([]byte{'\n'})
+		}
+	}
+	// The version evidence: products sorted, rows inside a product sorted.
+	for _, product := range sortedVersionProducts(res.Versions) {
+		rows := append([]surface.VersionEvidence(nil), res.Versions[product]...)
+		sort.SliceStable(rows, func(i, j int) bool {
+			if rows[i].Version != rows[j].Version {
+				return rows[i].Version < rows[j].Version
+			}
+			if rows[i].RawQuote != rows[j].RawQuote {
+				return rows[i].RawQuote < rows[j].RawQuote
+			}
+			return rows[i].SourceFact < rows[j].SourceFact
+		})
+		for _, ev := range rows {
+			name := ev.Product
+			if name == "" {
+				name = product
+			}
+			h.Write([]byte(fmt.Sprintf("%s|%s|%s|%d", name, ev.Version, ev.RawQuote, ev.SourceFact)))
+			h.Write([]byte{'\n'})
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// sortedVersionProducts returns the product names of the version evidence
+// in a stable order. The map iteration order is random in Go, so the order
+// has to be fixed before the digest can be compared across rounds.
+func sortedVersionProducts(versions map[string][]surface.VersionEvidence) []string {
+	out := make([]string, 0, len(versions))
+	for product := range versions {
+		out = append(out, product)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// knowledgeCapabilityFingerprint returns the capability/version fingerprint
+// of the task's current picture.
+//
+// It goes through evaluateKnowledge, so it shares the 5s cache with the
+// planner's own evaluation: the planner calls it in the same round and does
+// not pay for a second read of facts, assets, ledger and versions.
+//
+// The second return value is false when the surface layer is off for this
+// task or no pack is available — the caller must then do nothing at all.
+func knowledgeCapabilityFingerprint(taskID int64, as *db.AssetStore, ts *db.ExplorationStore) (string, bool) {
+	if as == nil || !as.VulnKnowledgeEnabled(taskID) {
+		return "", false
+	}
+	state, ok := evaluateKnowledge(taskID, as, ts)
+	if !ok || state == nil || state.Result == nil {
+		return "", false
+	}
+	fp := knowledgeFingerprint(state.Result)
+	if fp == "" {
+		return "", false
+	}
+	return fp, true
+}
+
 // recordKnowledgeVersion stores the product version a fact mentions.
 //
 // A fact is folded into a digest once the graph grows, and the folded text is
