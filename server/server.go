@@ -901,6 +901,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/knowledge/drafts", s.createKnowledgeDraft)
 	mux.HandleFunc("GET /api/knowledge/drafts", s.listKnowledgeDrafts)
 	mux.HandleFunc("POST /api/knowledge/drafts/{id}/discard", s.discardKnowledgeDraft)
+	// 草稿的校验与采纳：校验由服务端跑 validate.py（无 shell 的 agent 拿不到校验能力）。
+	mux.HandleFunc("POST /api/knowledge/drafts/{id}/validate", s.knowledgeDraftValidate)
+	mux.HandleFunc("POST /api/knowledge/drafts/{id}/adopt", s.knowledgeDraftAdopt)
 	// Asset relationships are read directly from the asset store. This action
 	// only runs the topology explanation and produces the asset/network reports.
 	mux.HandleFunc("POST /api/tasks/{id}/topology-mapping", s.taskAssetMapping)

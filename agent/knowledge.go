@@ -390,6 +390,14 @@ func invalidateKnowledgeCache() {
 	knowledgeCacheMu.Unlock()
 }
 
+// InvalidateKnowledgeCache drops the cached knowledge picture. It is the
+// exported entry point for callers outside this package: the server calls it
+// after a draft is adopted, because the pack files changed under us and the
+// next evaluation must not reuse the stale picture.
+func InvalidateKnowledgeCache() {
+	invalidateKnowledgeCache()
+}
+
 // knowledgeArmedCandidates returns the exploit surfaces that can be executed
 // right now: for every asset of the task, the surfaces whose preconditions
 // already hold.
