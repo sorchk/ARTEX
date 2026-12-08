@@ -201,6 +201,21 @@ func (p *Pack) loadLayered(dir string) error {
 		p.loadProduct(dir, product)
 	}
 	p.Products = products
+
+	// 覆盖校验放在最后：影响面与跨产品冲突都要看全体产品的有效词表，边加载
+	// 边判会让结果依赖目录顺序。它从不返回错误，坏包只跳过自身并留 issue。
+	_ = p.applyProductVocabularies(dir)
+
+	// 被判要跳过的产品包整体作废：词表不进包（recordCapabilityOverrides
+	// 已按跳过集合写过），它的利用面与 CVE 也一并撤掉，issue 留在
+	// Pack.Issues 里让页面标红。loadProduct 阶段已回滚的失败产品在这里只是
+	// 再过滤一次（没有残留条目）。
+	skipped := p.skippedProducts()
+	if len(skipped) == 0 {
+		return nil
+	}
+	p.Entries = withoutSkippedEntries(p.Entries, skipped)
+	p.Vulns = withoutSkippedVulns(p.Vulns, skipped)
 	return nil
 }
 
