@@ -1,7 +1,10 @@
 package server
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -13,6 +16,7 @@ import (
 
 	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // 漏洞知识包 Task 10：草稿 HTTP 层。
@@ -27,6 +31,12 @@ import (
 // <PACK_ROOT>/.drafts/<product>，PACK_ROOT 的唯一口径是 config.KnowledgeDir()。
 // 产品名只允许小写字母、数字与 . _ -（且首字符必须是字母或数字），
 // 解析后的绝对路径必须仍落在 <PACK_ROOT>/.drafts 之下，越界一律 400。
+//
+// 两条安全边界（评审 I-1 / I-2 的修复）：
+//   - 并发创建同产品草稿不得因主键冲突而 500：id 带毫秒 + 随机后缀，
+//     插入时还有唯一键冲突重试。
+//   - discard 只能删「恰在 <PACK_ROOT>/.drafts/ 之下、且是单层产品名」的目录；
+//     包外路径、嵌套路径、.drafts 自身、经符号链接指向包外的路径一律拒绝。
 
 const (
 	// draftsDirName 是草稿目录在 PACK_ROOT 下的固定名字。
@@ -34,6 +44,13 @@ const (
 	// draftDefaultLimit / draftMaxLimit 是列表的默认条数与上限。
 	draftDefaultLimit = 50
 	draftMaxLimit     = 200
+	// draftMaxProductLen 是产品名长度上限。产品名会成为一个路径段，
+	// 超长会在建目录时得到 `file name too long`（500）；这里提前拦成 400。
+	draftMaxProductLen = 64
+	// draftMaxBodyBytes 是请求体上限（与仓库其它 handler 的惯例一致）。
+	draftMaxBodyBytes = 8 << 10
+	// draftCreateAttempts 是并发创建时插入主键冲突后的重试次数上限。
+	draftCreateAttempts = 5
 )
 
 // draftProductRe 校验产品名：首字符必须是小写字母或数字，后续可含小写字母、
@@ -49,6 +66,9 @@ var draftProductRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
 func draftDirFor(packRoot, product string) (string, error) {
 	if product == "" {
 		return "", fmt.Errorf("产品名不能为空")
+	}
+	if len(product) > draftMaxProductLen {
+		return "", fmt.Errorf("产品名过长（%d 字符）：最多 %d 字符", len(product), draftMaxProductLen)
 	}
 	if !draftProductRe.MatchString(product) {
 		return "", fmt.Errorf("产品名 %q 非法：只允许小写字母、数字与 . _ -，且首字符不能是 . _ -", product)
@@ -71,25 +91,83 @@ func draftDirFor(packRoot, product string) (string, error) {
 	return dir, nil
 }
 
-// draftIDFor builds the draft id: <product>-<UTC yyyymmddhhmmss>.
+// draftIDSuffix 返回 n 字节的随机十六进制串（用于给草稿 id 加随机后缀）。
 //
-// Same product created twice within the same second would collide on the
-// primary key, so a numeric suffix is appended until the id is free. The
-// result always starts with "<product>-<yyyymmddhhmmss>".
-func draftIDFor(pg *db.DB, product string) (string, error) {
-	base := product + "-" + time.Now().UTC().Format("20060102150405")
-	id := base
-	for i := 2; i < 1000; i++ {
-		_, ok, err := pg.GetKnowledgeDraft(id)
-		if err != nil {
-			return "", err
-		}
-		if !ok {
+// crypto/rand 失败时退化为纳秒时间戳的十六进制：这种极端情况下 id 依然唯一。
+func draftIDSuffix(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 16)
+	}
+	return hex.EncodeToString(b)
+}
+
+// draftIDFor builds the draft id: <product>-<UTC yyyymmddhhmmss><毫秒>-<随机>.
+//
+// 评审 I-1：旧实现用**秒级**时间戳 + 「先查后插」的存在性探测，同一秒内的
+// 并发创建会算出同一个 id，第二个 INSERT 直接撞主键 ⇒ HTTP 500。
+// 现在 id 里带毫秒与 4 位随机后缀，同毫秒的并发几乎不会撞；即便撞了，
+// insertKnowledgeDraftWithRetry 还会换一个全新 id 重试。
+//
+// 形如 weblogic-20261209040213-a7f3：前缀仍是 "<product>-<yyyymmddhhmmss>"，
+// 额外多了毫秒与随机段，任务书「冲突追加 -2/-3」的语义由重试逻辑承担。
+//
+// pg 参数保留是为了与知识包作者工具（knowledge_draft_write）的调用点一致；
+// 本函数不再做存在性探测——那正是 TOCTOU 的来源。
+func draftIDFor(_ *db.DB, product string) (string, error) {
+	now := time.Now().UTC()
+	return fmt.Sprintf("%s-%s%03d-%s",
+		product,
+		now.Format("20060102150405"),
+		now.Nanosecond()/1e6,
+		draftIDSuffix(2),
+	), nil
+}
+
+// isUniqueViolationErr 判断 err 是否是主键/唯一键冲突（PostgreSQL SQLSTATE 23505）。
+//
+// 它用于「并发创建撞主键」的重试判定。注意 db 包里也有一份同名语义的
+// IsUniqueViolation；这里在 server 侧自带一份，避免 HTTP 层依赖 db 包的
+// 新增导出（下一轮可以把两份收敛成一处）。
+func isUniqueViolationErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == "23505"
+	}
+	return strings.Contains(err.Error(), "duplicate key value")
+}
+
+// insertKnowledgeDraftWithRetry inserts one draft row and returns the id that
+// was actually stored.
+//
+// 评审 I-1：草稿 id 的生成与 INSERT 之间天然存在竞态——两个并发写入者可能
+// 挑到同一个 id。这里在**唯一键冲突**时换一个**全新**的随机 id 重试，
+// 最多 draftCreateAttempts（5）次；其它错误（例如 CHECK 约束失败）直接返回。
+// 全部重试都冲突才返回错误（⇒ HTTP 500），正常并发下不会走到这里。
+func insertKnowledgeDraftWithRetry(pg *db.DB, dr db.KnowledgeDraft) (string, error) {
+	id := dr.ID
+	for attempt := 1; attempt <= draftCreateAttempts; attempt++ {
+		err := pg.CreateKnowledgeDraft(dr)
+		if err == nil {
 			return id, nil
 		}
-		id = fmt.Sprintf("%s-%d", base, i)
+		if !isUniqueViolationErr(err) {
+			return "", err
+		}
+		next, genErr := draftIDFor(pg, dr.Product)
+		if genErr != nil {
+			return "", genErr
+		}
+		if attempt > 1 {
+			next = fmt.Sprintf("%s-%d", next, attempt)
+		}
+		dr.ID = next
+		id = next
 	}
-	return "", fmt.Errorf("无法为产品 %q 生成唯一草稿 id", product)
+	return "", fmt.Errorf("草稿 id %q 连续冲突，无法插入", dr.ID)
 }
 
 // createKnowledgeDraft handles POST /api/knowledge/drafts.
@@ -101,6 +179,8 @@ func (s *Server) createKnowledgeDraft(w http.ResponseWriter, r *http.Request) {
 	if pg == nil {
 		return
 	}
+	// 请求体上限：与仓库其它 handler 一致，避免超大 body 被整体读进内存。
+	r.Body = http.MaxBytesReader(w, r.Body, draftMaxBodyBytes)
 	var in struct {
 		Product        string `json:"product"`
 		ConversationID string `json:"conversation_id"`
@@ -128,17 +208,20 @@ func (s *Server) createKnowledgeDraft(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "生成草稿 id 失败: "+err.Error())
 		return
 	}
-	if err := pg.CreateKnowledgeDraft(db.KnowledgeDraft{
+	// 插入时若撞主键（并发创建同产品时 id 撞车），换一个全新 id 重试，
+	// 并拿到真正落库的 id。并发下不得因此返回 500。
+	storedID, err := insertKnowledgeDraftWithRetry(pg, db.KnowledgeDraft{
 		ID:             id,
 		Product:        in.Product,
 		ConversationID: in.ConversationID,
 		Status:         "editing",
 		Dir:            dir,
-	}); err != nil {
+	})
+	if err != nil {
 		writeErr(w, 500, "写入草稿失败: "+err.Error())
 		return
 	}
-	stored, ok, err := pg.GetKnowledgeDraft(id)
+	stored, ok, err := pg.GetKnowledgeDraft(storedID)
 	if err != nil {
 		writeErr(w, 500, "读取草稿失败: "+err.Error())
 		return
@@ -151,6 +234,10 @@ func (s *Server) createKnowledgeDraft(w http.ResponseWriter, r *http.Request) {
 }
 
 // listKnowledgeDrafts handles GET /api/knowledge/drafts.
+//
+// limit 语义（评审 M-4，这里写清楚）：
+//   - 未给 limit、limit<=0、limit 不是数字 ⇒ 一律回落到默认 50（不报错）；
+//   - limit>200 ⇒ 钳到 200（server 与 db 两层各钳一次）。
 func (s *Server) listKnowledgeDrafts(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -176,8 +263,94 @@ func (s *Server) listKnowledgeDrafts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, list)
 }
 
+// draftDirOwnership 描述一个草稿目录相对知识包的归属判定结果。
+type draftDirOwnership int
+
+const (
+	// draftDirOwned：目录恰在 <PACK_ROOT>/.drafts/<product> 之下，可以删除。
+	draftDirOwned draftDirOwnership = iota
+	// draftDirOutside：目录不在 .drafts 之下（包外、嵌套多层、指向 .drafts
+	// 自身、或经符号链接指向包外）⇒ 拒绝删除。
+	draftDirOutside
+	// draftDirMissing：目录不存在 ⇒ 没有东西可删（数据库行照常删除）。
+	draftDirMissing
+)
+
+// classifyDraftDir 判定草稿目录是否真的属于本知识包的 .drafts 目录。
+//
+// 评审 I-2：旧实现只判「父目录名叫 .drafts」，于是
+//   - <包外>/.drafts/victim ⇒ 被删（越界）；
+//   - <PACK_ROOT>/.drafts/（尾斜杠）⇒ 整棵 .drafts 树被删（误伤其它产品）。
+//
+// 现在的判定分两步：
+//  1. 词法：相对 <PACK_ROOT>/.drafts 的路径必须**恰好一段**（产品名）：
+//     不能是 "."（指向 .drafts 自身）、不能是 ".."、不能含分隔符（不能嵌套）。
+//  2. 符号链接：解析真实路径后再判一次——.drafts 本身必须仍在包根之下，
+//     产品目录必须仍在解析后的 .drafts 之下且只有一段。目录不存在 ⇒ missing。
+func classifyDraftDir(packRoot, dir string) (draftDirOwnership, error) {
+	if packRoot == "" {
+		return draftDirOutside, errors.New("未安装知识包")
+	}
+	absRoot, err := filepath.Abs(packRoot)
+	if err != nil {
+		return draftDirOutside, err
+	}
+	absDir, err := filepath.Abs(filepath.Clean(dir))
+	if err != nil {
+		return draftDirOutside, err
+	}
+	draftsRoot := filepath.Join(absRoot, draftsDirName)
+	rel, err := filepath.Rel(draftsRoot, absDir)
+	if err != nil {
+		return draftDirOutside, nil
+	}
+	if rel == "" || rel == "." || rel == ".." ||
+		strings.HasPrefix(rel, ".."+string(filepath.Separator)) ||
+		strings.ContainsRune(rel, filepath.Separator) {
+		return draftDirOutside, nil
+	}
+	// 词法通过：再看目录是否真的存在、以及符号链接是否指向包外。
+	if _, err := os.Lstat(absDir); err != nil {
+		if os.IsNotExist(err) {
+			return draftDirMissing, nil
+		}
+		return draftDirOutside, nil
+	}
+	realPack, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return draftDirOutside, nil
+	}
+	realDrafts, err := filepath.EvalSymlinks(draftsRoot)
+	if err != nil {
+		return draftDirOutside, nil
+	}
+	realDir, err := filepath.EvalSymlinks(absDir)
+	if err != nil {
+		return draftDirOutside, nil
+	}
+	// .drafts 本身不能是通向包外的符号链接。
+	if r, err := filepath.Rel(realPack, realDrafts); err != nil || r != draftsDirName {
+		return draftDirOutside, nil
+	}
+	// 产品目录必须仍在解析后的 .drafts 之下，且只有一段。
+	r, err := filepath.Rel(realDrafts, realDir)
+	if err != nil {
+		return draftDirOutside, nil
+	}
+	if r == "" || r == "." || r == ".." ||
+		strings.HasPrefix(r, ".."+string(filepath.Separator)) ||
+		strings.ContainsRune(r, filepath.Separator) {
+		return draftDirOutside, nil
+	}
+	return draftDirOwned, nil
+}
+
 // discardKnowledgeDraft handles POST /api/knowledge/drafts/{id}/discard:
 // the draft row and its directory are removed.
+//
+// 目录删除只允许发生在 <PACK_ROOT>/.drafts/<product>（单层产品目录）之内；
+// 包外路径、.drafts 自身、嵌套路径、经符号链接指向包外的路径一律拒绝（400），
+// 此时**行与目录都不删**。目录本就不存在时只删行。
 func (s *Server) discardKnowledgeDraft(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -193,10 +366,28 @@ func (s *Server) discardKnowledgeDraft(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "草稿不存在")
 		return
 	}
-	// 只删 .drafts 下的目录：目录的父目录名必须是 .drafts，否则宁可不删。
-	if dr.Dir != "" && filepath.Base(filepath.Dir(dr.Dir)) == draftsDirName {
-		if err := os.RemoveAll(dr.Dir); err != nil {
-			writeErr(w, 500, "删除草稿目录失败: "+err.Error())
+	if dr.Dir != "" {
+		packRoot := config.KnowledgeDir()
+		if packRoot == "" {
+			// 未安装知识包 ⇒ 不得删除任何东西。
+			writeErr(w, 503, "未安装知识包")
+			return
+		}
+		ownership, err := classifyDraftDir(packRoot, dr.Dir)
+		if err != nil {
+			writeErr(w, 500, "校验草稿目录失败: "+err.Error())
+			return
+		}
+		switch ownership {
+		case draftDirOwned:
+			if err := os.RemoveAll(dr.Dir); err != nil {
+				writeErr(w, 500, "删除草稿目录失败: "+err.Error())
+				return
+			}
+		case draftDirMissing:
+			// 目录已经不存在 ⇒ 没有东西可删，行照常删除。
+		default:
+			writeErr(w, 400, "草稿目录不在知识包的 "+draftsDirName+" 之下，拒绝删除")
 			return
 		}
 	}
