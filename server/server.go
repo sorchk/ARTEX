@@ -896,6 +896,11 @@ func (s *Server) Handler() http.Handler {
 	// 漏洞知识包的度量:每轮 armed/parked/n-a 计数、漏判候选与过授候选。
 	mux.HandleFunc("GET /api/tasks/{id}/knowledge/metrics", s.taskKnowledgeMetrics)
 	mux.HandleFunc("GET /api/knowledge/comparison", s.knowledgeToggleComparison)
+	// 知识包草稿：目录固定在 <PACK_ROOT>/.drafts/<product>。
+	// 路由挂在 mux 上但路径是 /api/*，因此同样经过 api := cors(s.requireAuth(mux))，受 JWT 保护。
+	mux.HandleFunc("POST /api/knowledge/drafts", s.createKnowledgeDraft)
+	mux.HandleFunc("GET /api/knowledge/drafts", s.listKnowledgeDrafts)
+	mux.HandleFunc("POST /api/knowledge/drafts/{id}/discard", s.discardKnowledgeDraft)
 	// Asset relationships are read directly from the asset store. This action
 	// only runs the topology explanation and produces the asset/network reports.
 	mux.HandleFunc("POST /api/tasks/{id}/topology-mapping", s.taskAssetMapping)

@@ -1810,3 +1810,20 @@ CREATE TABLE IF NOT EXISTS knowledge_round_metrics (
 );
 CREATE INDEX IF NOT EXISTS idx_krm_task ON knowledge_round_metrics(task_id, round);
 CREATE INDEX IF NOT EXISTS idx_krm_created ON knowledge_round_metrics(created_at DESC);
+
+-- 漏洞知识包 Task 10：草稿表。
+-- 一行 = 一次草稿创建。草稿目录固定在 <PACK_ROOT>/.drafts/<product>，dir 存
+-- 绝对路径（PACK_ROOT 的唯一口径是 config.KnowledgeDir()）。同一产品可以有多行
+-- （重复创建复用同一目录），但每行有自己的 id。status 用 CHECK 约束钉死，
+-- 避免出现 'editing'/'validated'/'adopted'/'discarded' 之外的状态。
+CREATE TABLE IF NOT EXISTS knowledge_drafts (
+    id              TEXT PRIMARY KEY,
+    product         TEXT NOT NULL,
+    conversation_id TEXT,
+    status          TEXT NOT NULL DEFAULT 'editing' CHECK (status IN ('editing','validated','adopted','discarded')),
+    dir             TEXT NOT NULL,
+    validation      TEXT,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_drafts_created ON knowledge_drafts(created_at DESC);
