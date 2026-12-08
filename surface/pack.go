@@ -237,6 +237,10 @@ type Pack struct {
 	// Overridden maps a baseline capability id to the products that override
 	// it, so the page can say "此能力被 N 个产品覆盖".
 	Overridden map[string][]string
+	// OverriddenSignals maps a baseline signal id to the products that override
+	// it, so the page can say "这条判定规则被 N 个产品改过". A product-private
+	// signal is an addition, not an override, and is not listed here.
+	OverriddenSignals map[string][]string
 
 	// capabilityOrder keeps a stable iteration order for capability ids.
 	capabilityOrder []string
@@ -512,6 +516,7 @@ func Load(dir string) (*Pack, error) {
 		Capabilities:        map[string]Capability{},
 		ProductCapabilities: map[string]map[string]Capability{},
 		Overridden:          map[string][]string{},
+		OverriddenSignals:   map[string][]string{},
 	}
 
 	p.Layout = detectLayout(dir)

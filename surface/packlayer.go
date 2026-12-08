@@ -206,6 +206,10 @@ func (p *Pack) loadLayered(dir string) error {
 	// 边判会让结果依赖目录顺序。它从不返回错误，坏包只跳过自身并留 issue。
 	_ = p.applyProductVocabularies(dir)
 
+	// signal / tech 覆盖接在能力覆盖之后：signal 覆盖的放行条件之一是「它授予的
+	// 是声明方的私有能力」，而私有能力是上一步落表之后才看得见的。
+	_ = p.applyProductSignalOverrides(dir)
+
 	// 被判要跳过的产品包整体作废：词表不进包（recordCapabilityOverrides
 	// 已按跳过集合写过），它的利用面与 CVE 也一并撤掉，issue 留在
 	// Pack.Issues 里让页面标红。loadProduct 阶段已回滚的失败产品在这里只是
