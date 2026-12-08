@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 )
 
 // Tool is one row of the built-in tool catalog. key + handler live in code; this
@@ -40,6 +41,52 @@ INSERT INTO tools(key, system, description, schema, agents, enabled)
 VALUES ($1, true, $2, $3, $4, true)
 ON CONFLICT (key) DO NOTHING`, key, desc, schema, agents)
 	return err
+}
+
+// SeedKnowledgeAuthorTools 播种 knowledge_author 专用工具（漏洞知识包草稿读写）。
+//
+// 必须播种（而不是不播种）：agent.ToolResolve 的规则是
+//
+//	工具表有该行   -> 未绑定到本 agent 就丢弃该工具
+//	工具表没有该行 -> 放行给所有 agent
+//
+// 不播种会让 knowledge_pack_read / knowledge_draft_write / knowledge_draft_list
+// 泄漏给所有 agent。绑定只给 knowledge_author（它是无 shell 的写作型 agent）。
+//
+// 三个 key 必须与 server/knowledge_draft_tools.go 注册的工具名完全一致；
+// schema 是模型看到的入参说明（结构只读，描述可在 UI 里改）。
+//
+// 与 SeedTool 一样是**首插入生效**（ON CONFLICT DO NOTHING）：页面上被用户改过的
+// 绑定与说明不会在重启时被种子覆盖。
+func (d *DB) SeedKnowledgeAuthorTools() error {
+	agents := json.RawMessage(`["knowledge_author"]`)
+	seeds := []struct {
+		key    string
+		desc   string
+		schema string
+	}{
+		{
+			key:    "knowledge_pack_read",
+			desc:   "读取知识包基线文件（只读）：词表、示例与格式说明，用于对齐草稿写法。",
+			schema: `{"type":"object","properties":{"path":{"type":"string","description":"相对 PACK_ROOT 的文件路径，例如 references/cve-sources.md"}},"required":["path"]}`,
+		},
+		{
+			key:    "knowledge_draft_write",
+			desc:   "写入漏洞知识包草稿文件（仅限草稿目录白名单文件）。",
+			schema: `{"type":"object","properties":{"product":{"type":"string","description":"产品目录名，例如 weblogic"},"path":{"type":"string","description":"草稿文件名，只允许 playbook.yaml / vulns.jsonl / capabilities.yaml / signals.yaml"},"content":{"type":"string","description":"文件的完整内容"}},"required":["product","path","content"]}`,
+		},
+		{
+			key:    "knowledge_draft_list",
+			desc:   "列出某个产品的草稿文件（文件名与大小），用于查看已写内容。",
+			schema: `{"type":"object","properties":{"product":{"type":"string","description":"产品目录名，例如 weblogic"}},"required":["product"]}`,
+		},
+	}
+	for _, s := range seeds {
+		if err := d.SeedTool(s.key, s.desc, json.RawMessage(s.schema), agents); err != nil {
+			return fmt.Errorf("seed knowledge tool %s: %w", s.key, err)
+		}
+	}
+	return nil
 }
 
 // AddAgentToToolBinding adds an agent key to the given tools' `agents` arrays if

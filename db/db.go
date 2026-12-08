@@ -349,6 +349,8 @@ ON CONFLICT DO NOTHING`, r.kind, r.pattern, r.note); err != nil {
 // that MCP is enabled/configured.
 var builtinSkillVisibility = map[string][]string{
 	"api-recon": {"auto", "pentest", "worker"},
+	// 漏洞知识包写作技能：只给 knowledge_author（无 shell 的写作型 agent）。
+	"vuln-knowledge-authoring": {"knowledge_author"},
 }
 
 // seedBuiltinSkillVisibility binds the shipped built-in skills to their default
