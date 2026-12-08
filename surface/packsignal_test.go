@@ -465,3 +465,388 @@ caps:
 		t.Errorf("OverriddenSignals[\"s1\"] 应为 %v，实际 %v", want, p.OverriddenSignals["s1"])
 	}
 }
+
+// TestSignalOverrideBaselinePrivateCapNeedsAck 覆盖 R23：放行条件 ① 只适用于
+// **新增**的 signal。
+//
+// 基线 signal 被所有产品消费——判定侧对全体事实跑同一套规则，命中就授予那个
+// cap，与事实属于哪个产品无关。所以把基线的 s1 从「授予 c1」改成「授予本产品
+// 私有能力 p1」，等于让所有产品的 c1 判定静默失效，只是没人报错：改动的痕迹
+// 只出现在声明方的目录里，现象却出现在别人的判定结果里。基线 signal 因此只能
+// 走条件 ② 显式背书。
+func TestSignalOverrideBaselinePrivateCapNeedsAck(t *testing.T) {
+	// alphaPrivateCap 给 alpha 加一条基线没有的能力 p1。
+	alphaPrivateCap := "version: 1\ncapabilities:\n  - id: p1\n    name: alpha 私有能力\n    scopes: [web]\n"
+	// hijackS1 把基线的 s1 改成授予 p1（match 保持不变，只换 cap）。
+	hijackS1 := `version: 1
+caps:
+  - id: s1
+    cap: p1
+    scope: web
+    match: 'baseline-match'
+    exclude: 'not-found'
+`
+
+	t.Run("改基线的 cap 为私有能力默认拒绝", func(t *testing.T) {
+		root := baseSignalPack(t)
+		writeSignalProducts(t, root, "alpha", "beta")
+		writeFile(t, filepath.Join(root, "alpha", "capabilities.yaml"), alphaPrivateCap)
+		writeFile(t, filepath.Join(root, "alpha", "signals.yaml"), hijackS1)
+
+		p, err := Load(root)
+		if err != nil {
+			t.Fatalf("加载失败: %v", err)
+		}
+
+		issues := issuesOfKind(p, IssueOverrideUndeclared)
+		if len(issues) != 1 {
+			t.Fatalf("改基线 signal 授予私有能力同样是全局改动，应被拒，实际 issue: %+v", p.Issues)
+		}
+		if issues[0].Product != "alpha" || issues[0].Ref != "s1" {
+			t.Errorf("issue 应记在 alpha 的 s1 上，实际 %+v", issues[0])
+		}
+		if !p.skippedProducts()["alpha"] {
+			t.Error("被拒的产品包应整体作废")
+		}
+		// 别人（beta）的判定必须原封不动：s1 仍然授予基线的 c1。
+		s1, ok := signalByID(p, "s1")
+		if !ok || s1.Cap != "c1" {
+			t.Errorf("被拒的改动不该生效，s1 应仍授予 c1，实际 %+v", s1)
+		}
+		if want := []string{"beta"}; !reflect.DeepEqual(entryProducts(p), want) {
+			t.Errorf("应只剩 beta 的利用面 %v，实际 %v", want, entryProducts(p))
+		}
+	})
+
+	t.Run("显式背书后放行", func(t *testing.T) {
+		root := baseSignalPack(t)
+		writeSignalProducts(t, root, "alpha", "beta")
+		writeFile(t, filepath.Join(root, "alpha", "capabilities.yaml"), alphaPrivateCap)
+		writeFile(t, filepath.Join(root, "alpha", "signals.yaml"), `version: 1
+overrides:
+  - id: s1
+    reason: s1 要改成授予 alpha 的 p1，已知会让所有产品不再从这条规则拿到 c1
+    allow_cross_product: true
+caps:
+  - id: s1
+    cap: p1
+    scope: web
+    match: 'baseline-match'
+    exclude: 'not-found'
+`)
+
+		p, err := Load(root)
+		if err != nil {
+			t.Fatalf("加载失败: %v", err)
+		}
+
+		if len(p.Issues) != 0 {
+			t.Errorf("显式背书后不该有 issue，实际 %+v", p.Issues)
+		}
+		s1, ok := signalByID(p, "s1")
+		if !ok || s1.Cap != "p1" {
+			t.Fatalf("显式背书后覆盖应生效，实际 %+v", s1)
+		}
+		if want := []string{"alpha"}; !reflect.DeepEqual(p.OverriddenSignals["s1"], want) {
+			t.Errorf("OverriddenSignals[\"s1\"] 应为 %v，实际 %v", want, p.OverriddenSignals["s1"])
+		}
+	})
+
+	// 根层词表缺失时私有能力最容易「变多」：基线能力表为空，产品带进来的每条
+	// 能力都算私有。这种情况更要靠「基线 signal 不放行」兜住。
+	t.Run("根层能力表缺失也不能靠私有能力放行", func(t *testing.T) {
+		root := baseSignalPack(t)
+		if err := os.Remove(filepath.Join(root, "capabilities.yaml")); err != nil {
+			t.Fatalf("删除根层能力表失败: %v", err)
+		}
+		writeSignalProducts(t, root, "alpha", "beta")
+		writeFile(t, filepath.Join(root, "alpha", "capabilities.yaml"), alphaPrivateCap)
+		writeFile(t, filepath.Join(root, "alpha", "signals.yaml"), hijackS1)
+
+		p, err := Load(root)
+		if err != nil {
+			t.Fatalf("加载失败: %v", err)
+		}
+
+		if issues := issuesOfKind(p, IssueOverrideUndeclared); len(issues) != 1 {
+			t.Fatalf("基线 signal 一律不得靠私有能力放行，实际 issue: %+v", p.Issues)
+		}
+		if !p.skippedProducts()["alpha"] {
+			t.Error("被拒的产品包应整体作废")
+		}
+	})
+}
+
+// TestTechOverrideGrantsGate 覆盖 R24：tech 覆盖带进来的 grants 必须重新过一遍
+// 阶段 3 的两道门禁。
+//
+// 阶段 3（影响面、私有能力跨产品）只看得到它那时候的 p.Entries 与 p.Techs，而
+// tech 覆盖发生在它之后——于是 stage-4 新加的 grant 既能悄悄把本产品拉进别人
+// 覆盖的影响面，也能凭空引用别人的私有能力，全程不报错。重排阶段顺序会成环
+// （阶段 3 要先有私有能力表才能算私有能力），所以在合并 tech 时就地补做检查。
+func TestTechOverrideGrantsGate(t *testing.T) {
+	t.Run("授予别的产品覆盖过的能力被拒", func(t *testing.T) {
+		root := baseSignalPack(t)
+		writeSignalProducts(t, root, "alpha", "beta")
+		// beta 把基线的 c1 改成自己的口径（阶段 3 放行：当时没有任何 entry / tech
+		// 引用 c1，影响面里没有 alpha）。
+		writeFile(t, filepath.Join(root, "beta", "capabilities.yaml"), `version: 1
+overrides:
+  - id: c1
+    reason: beta 需要自己的 c1 口径
+capabilities:
+  - id: c1
+    name: c1 的 beta 口径
+    scopes: [web]
+`)
+		// alpha 的 tech 覆盖开始授予 c1：它的判定从此依赖 beta 覆盖过的能力，
+		// 而阶段 3 算影响面时这条 grant 还不存在。
+		writeFile(t, filepath.Join(root, "alpha", "signals.yaml"), `version: 1
+techs:
+  - product: alpha
+    name_patterns: ['alpha-override']
+    grants:
+      - cap: c1
+        scope: web
+`)
+
+		p, err := Load(root)
+		if err != nil {
+			t.Fatalf("加载失败: %v", err)
+		}
+
+		issues := issuesOfKind(p, IssueOverrideCrossProduct)
+		if len(issues) != 1 {
+			t.Fatalf("tech 覆盖授予别人覆盖过的能力应被拒，实际 issue: %+v", p.Issues)
+		}
+		if issues[0].Product != "alpha" || issues[0].Ref != "c1" {
+			t.Errorf("issue 应记在 alpha 授予的 c1 上，实际 %+v", issues[0])
+		}
+		if !strings.Contains(issues[0].Message, "beta") {
+			t.Errorf("issue 文案应点出覆盖方 beta，实际 %q", issues[0].Message)
+		}
+		// override_cross_product 在 fatalIssueKinds 里：产品包整体作废。
+		if !p.skippedProducts()["alpha"] {
+			t.Error("被拒的产品包应整体作废")
+		}
+		if want := []string{"beta"}; !reflect.DeepEqual(entryProducts(p), want) {
+			t.Errorf("应只剩 beta 的利用面 %v，实际 %v", want, entryProducts(p))
+		}
+		// 一条都不许写回：越界的 tech 规则不能留在表里。
+		if tech, ok := p.tech("alpha"); !ok || !reflect.DeepEqual(tech.NamePatterns, []string{"alpha-baseline"}) {
+			t.Errorf("被拒的 tech 覆盖不该生效，实际 %+v", tech)
+		}
+	})
+
+	t.Run("授予别的产品的私有能力被拒", func(t *testing.T) {
+		root := baseSignalPack(t)
+		writeSignalProducts(t, root, "alpha", "beta")
+		writeFile(t, filepath.Join(root, "beta", "capabilities.yaml"),
+			"version: 1\ncapabilities:\n  - id: p2\n    name: beta 私有能力\n    scopes: [web]\n")
+		writeFile(t, filepath.Join(root, "alpha", "signals.yaml"), `version: 1
+techs:
+  - product: alpha
+    name_patterns: ['alpha-override']
+    grants:
+      - cap: p2
+        scope: web
+`)
+
+		p, err := Load(root)
+		if err != nil {
+			t.Fatalf("加载失败: %v", err)
+		}
+
+		issues := issuesOfKind(p, IssuePrivateCapShared)
+		if len(issues) != 1 {
+			t.Fatalf("tech 覆盖不能引用别人的私有能力，实际 issue: %+v", p.Issues)
+		}
+		if issues[0].Product != "alpha" || issues[0].Ref != "p2" {
+			t.Errorf("issue 应记在 alpha 授予的 p2 上，实际 %+v", issues[0])
+		}
+		if !strings.Contains(issues[0].Message, "beta") {
+			t.Errorf("issue 文案应点出私有能力属主 beta，实际 %q", issues[0].Message)
+		}
+		if !p.skippedProducts()["alpha"] {
+			t.Error("私有能力被跨产品引用应让产品包整体作废")
+		}
+	})
+
+	// 只有「新增」的 grant 才是阶段 3 没看见的部分。基线 tech 本来就授予 c1 时，
+	// 这条耦合影响面门禁早就算过了（它读的就是 p.Techs）：beta 的 c1 覆盖要么因为
+	// 波及 alpha 而被拒，要么带着背书通过。此时 alpha 只是顺手改一下指纹正则、
+	// 沿用原有 grant，不该被同一件事再罚一次。
+	t.Run("沿用基线既有 grant 不算新增耦合", func(t *testing.T) {
+		root := baseSignalPack(t)
+		writeFile(t, filepath.Join(root, "signals.yaml"), `version: 1
+techs:
+  - product: alpha
+    name_patterns: ['alpha-baseline']
+    grants:
+      - cap: c1
+        scope: web
+  - product: beta
+    name_patterns: ['beta-baseline']
+caps:
+  - id: s1
+    cap: c1
+    scope: web
+    match: 'baseline-match'
+    exclude: 'not-found'
+`)
+		writeSignalProducts(t, root, "alpha", "beta")
+		writeFile(t, filepath.Join(root, "beta", "capabilities.yaml"), `version: 1
+overrides:
+  - id: c1
+    reason: beta 需要自己的 c1 口径，已知 alpha 的 tech 也授予它
+    allow_cross_product: true
+capabilities:
+  - id: c1
+    name: c1 的 beta 口径
+    scopes: [web]
+`)
+		writeFile(t, filepath.Join(root, "alpha", "signals.yaml"), `version: 1
+techs:
+  - product: alpha
+    name_patterns: ['alpha-override']
+    grants:
+      - cap: c1
+        scope: web
+`)
+
+		p, err := Load(root)
+		if err != nil {
+			t.Fatalf("加载失败: %v", err)
+		}
+
+		if len(p.Issues) != 0 {
+			t.Errorf("沿用基线已有的 grant 不算新增耦合，不该有 issue，实际 %+v", p.Issues)
+		}
+		tech, ok := p.tech("alpha")
+		if !ok || !reflect.DeepEqual(tech.NamePatterns, []string{"alpha-override"}) {
+			t.Errorf("指纹覆盖应生效，实际 %+v", tech)
+		}
+	})
+
+	t.Run("授予本产品私有能力允许", func(t *testing.T) {
+		root := baseSignalPack(t)
+		writeSignalProducts(t, root, "alpha", "beta")
+		writeFile(t, filepath.Join(root, "alpha", "capabilities.yaml"),
+			"version: 1\ncapabilities:\n  - id: p1\n    name: alpha 私有能力\n    scopes: [web]\n")
+		writeFile(t, filepath.Join(root, "alpha", "signals.yaml"), `version: 1
+techs:
+  - product: alpha
+    name_patterns: ['alpha-override']
+    grants:
+      - cap: p1
+        scope: web
+`)
+
+		p, err := Load(root)
+		if err != nil {
+			t.Fatalf("加载失败: %v", err)
+		}
+
+		if len(p.Issues) != 0 {
+			t.Errorf("tech 授予自己的私有能力是产品级覆盖，不该有 issue，实际 %+v", p.Issues)
+		}
+		if skipped := p.skippedProducts(); len(skipped) != 0 {
+			t.Errorf("不该跳过任何产品，实际 %v", skipped)
+		}
+		tech, ok := p.tech("alpha")
+		if !ok {
+			t.Fatal("alpha 的 tech 应存在")
+		}
+		if len(tech.Grants) != 1 || tech.Grants[0].Cap != "p1" {
+			t.Errorf("tech 覆盖应生效并带上 grant，实际 %+v", tech.Grants)
+		}
+	})
+}
+
+// TestTechOverrideProductMatchCaseInsensitive 覆盖产品名大小写：运行时查 tech
+// 用 strings.EqualFold（eval.go 的 p.tech），加载期若按字面比，基线写
+// `product: Alpha`、目录叫 alpha 时覆盖会被当成「产品私有 tech」追加，而
+// ProductMatch 仍然解析到基线那条——覆盖静默失效，还不报错。
+func TestTechOverrideProductMatchCaseInsensitive(t *testing.T) {
+	// basePackWithMixedCaseTech 把基线 tech 的 product 写成大写开头。
+	basePackWithMixedCaseTech := func(t *testing.T) string {
+		t.Helper()
+		root := baseSignalPack(t)
+		writeFile(t, filepath.Join(root, "signals.yaml"), `version: 1
+techs:
+  - product: Alpha
+    name_patterns: ['alpha-baseline']
+  - product: beta
+    name_patterns: ['beta-baseline']
+caps:
+  - id: s1
+    cap: c1
+    scope: web
+    match: 'baseline-match'
+    exclude: 'not-found'
+`)
+		return root
+	}
+
+	t.Run("基线 product 大小写不同仍按覆盖处理", func(t *testing.T) {
+		root := basePackWithMixedCaseTech(t)
+		writeSignalProducts(t, root, "alpha", "beta")
+		writeFile(t, filepath.Join(root, "alpha", "signals.yaml"), `version: 1
+techs:
+  - product: Alpha
+    name_patterns: ['alpha-override']
+`)
+
+		p, err := Load(root)
+		if err != nil {
+			t.Fatalf("加载失败: %v", err)
+		}
+
+		if len(p.Issues) != 0 {
+			t.Errorf("同产品的大小写差异不算越界，不该有 issue，实际 %+v", p.Issues)
+		}
+		if len(p.Techs) != 2 {
+			t.Fatalf("应替换基线条目而不是追加，实际 %d 条: %+v", len(p.Techs), p.Techs)
+		}
+		if !reflect.DeepEqual(p.Techs[0].NamePatterns, []string{"alpha-override"}) {
+			t.Errorf("alpha 的 tech 应被替换且保持原位置，实际 %+v", p.Techs[0])
+		}
+		// 落表时统一成目录名：跳过集合等下游逻辑按目录名比，两套写法混在表里
+		// 会让被跳过的产品 tech 漏过滤。
+		if p.Techs[0].Product != "alpha" {
+			t.Errorf("tech 的 product 应统一成目录名 alpha，实际 %q", p.Techs[0].Product)
+		}
+		if !p.ProductMatch("alpha", "看到 alpha-override 字样") {
+			t.Error("覆盖后的规则应参与指纹匹配")
+		}
+		if p.ProductMatch("alpha", "看到 alpha-baseline 字样") {
+			t.Error("基线规则已被覆盖，不该再命中")
+		}
+	})
+
+	t.Run("大小写不同也不能改别人的 tech", func(t *testing.T) {
+		root := basePackWithMixedCaseTech(t)
+		writeSignalProducts(t, root, "alpha", "beta")
+		writeFile(t, filepath.Join(root, "alpha", "signals.yaml"), `version: 1
+techs:
+  - product: BETA
+    name_patterns: ['alpha-hijack']
+`)
+
+		p, err := Load(root)
+		if err != nil {
+			t.Fatalf("加载失败: %v", err)
+		}
+
+		issues := issuesOfKind(p, IssueOverrideUndeclared)
+		if len(issues) != 1 {
+			t.Fatalf("大小写不该成为绕过「不许改别人 tech」的口子，实际 issue: %+v", p.Issues)
+		}
+		if issues[0].Product != "alpha" {
+			t.Errorf("issue 应记在声明方 alpha 上，实际 %+v", issues[0])
+		}
+		if p.ProductMatch("beta", "看到 alpha-hijack 字样") {
+			t.Error("越界写入的匹配规则不该生效")
+		}
+	})
+}

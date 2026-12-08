@@ -21,10 +21,15 @@ import (
 //     判定侧对全体事实跑同一套规则。放大一条 match 等于替所有产品放宽判定，
 //     收紧一条等于替所有产品漏判，而改动痕迹只会出现在一个产品的目录里。
 //     所以默认拒绝；放行只有两条路：
-//     ① 这条 signal 授予的是声明方自己的私有能力——别的产品引用不到这个 cap，
-//     改了也波及不到别人；
+//     ① **新增**一条授予声明方私有能力的 signal——新 id 不是任何人的既有判定，
+//     而私有 cap 别的产品引用不到，追加它波及不到别人；
 //     ② 覆盖头显式 allow_cross_product + 非空 reason——人已经知道会波及全局，
 //     并且把为什么写下来了。
+//
+// 条件 ① 不适用于基线 signal：基线规则对全体事实生效（命中就授予那个 cap，与
+// 事实属于哪个产品无关），把它的 cap 改成自己的私有能力，等于让所有产品都不再
+// 从这条规则拿到原来的 cap——改动痕迹只在声明方目录里，现象却在别人的判定结果
+// 里。基线 signal 一律走条件 ②。
 //
 // 拒绝＝整个产品包作废（issue 用 fatalIssueKinds 里的两类）：一条被静默改掉的
 // 全局规则比一个坏产品难查得多——坏产品只是少了一些利用面，坏规则会让所有产品
@@ -94,34 +99,58 @@ func (p *Pack) mergeSignalOverrides(product string, f signalOverrideFile) (issue
 	signals := append([]Signal(nil), p.Signals...)
 	overridden := map[string]bool{}
 
-	// 基线 tech 按 product 索引：覆盖只能落在同产品的那一条上。重复 product 只
+	// 基线 tech 按产品名索引：覆盖只能落在同产品的那一条上。重复 product 只
 	// 认第一条（真实包里一产品一条），后写的覆盖仍然落在同一个位置。
+	//
+	// 键统一小写：运行时查 tech 用 strings.EqualFold（eval.go 的 p.tech），加载
+	// 期若按字面比，基线写 `product: Alpha`、目录叫 alpha 时覆盖会被当成「产品
+	// 私有 tech」追加，而 ProductMatch 仍解析到基线那条——覆盖静默失效且不报错。
 	techIndex := make(map[string]int, len(techs))
 	for i, t := range techs {
-		if _, seen := techIndex[t.Product]; !seen {
-			techIndex[t.Product] = i
+		key := strings.ToLower(t.Product)
+		if _, seen := techIndex[key]; !seen {
+			techIndex[key] = i
+		}
+	}
+	// 基线里本产品 tech 已经授予的能力：这类耦合在阶段 3 就算过了（影响面门禁
+	// 读的就是 p.Techs），覆盖里重复声明它们不是「新增耦合」，不该因此把产品打
+	// 红——否则别人一次带背书的覆盖，会把只是顺手改了下 name_patterns 的产品
+	// 也判死。只有覆盖**新引入**的 grant 才是阶段 3 没看见的那部分。
+	baselineGrants := map[string]bool{}
+	if idx, exists := techIndex[strings.ToLower(product)]; exists {
+		for _, g := range techs[idx].Grants {
+			if g.Cap != "" {
+				baselineGrants[g.Cap] = true
+			}
 		}
 	}
 	for _, t := range f.Techs {
 		if t.Product == "" {
 			t.Product = product // 留空＝本产品，省得每份文件都抄一遍目录名
 		}
-		if t.Product != product {
+		if !strings.EqualFold(t.Product, product) {
 			// 产品不能改别人的 tech：那等于绕过覆盖声明去动别人的判定。
+			// 大小写不算身份差异，否则 `product: BETA` 就是个绕过的口子。
 			issue(IssueOverrideUndeclared, t.Product,
 				"产品 "+product+" 的 signals.yaml 里出现了产品 "+t.Product+
 					" 的 tech 规则：tech 只能由属主产品自己覆盖")
 			continue
 		}
+		// 落表时统一成目录名：跳过集合、ProductCapabilities、Overridden 都按
+		// 目录名建键，混着两种写法会让下游的门禁和过滤对不上。
+		t.Product = product
 		if err := compileTechRule(&t); err != nil {
 			issue(IssueProductLoadFailed, product+"/signals.yaml", err.Error())
 			continue
 		}
-		if idx, exists := techIndex[t.Product]; exists {
+		if !p.checkTechGrants(product, t, baselineGrants, issue) {
+			continue
+		}
+		if idx, exists := techIndex[strings.ToLower(t.Product)]; exists {
 			techs[idx] = t // 替换：保持在基线里的位置
 			continue
 		}
-		techIndex[t.Product] = len(techs)
+		techIndex[strings.ToLower(t.Product)] = len(techs)
 		techs = append(techs, t) // 基线没有该产品的 tech：产品私有规则，追加
 	}
 
@@ -145,9 +174,10 @@ func (p *Pack) mergeSignalOverrides(product string, f signalOverrideFile) (issue
 		case inBase && signalContentEqual(signals[baseIdx], s):
 			// 等同继承：把基线内容抄了一遍但没改，不需要声明也不需要放行。
 			continue
-		case private[s.Cap]:
-			// 放行条件 ①：这条 signal 授予的是声明方自己的私有能力，别人引用
-			// 不到这个 cap，改它波及不到任何别的判定。
+		case !inBase && private[s.Cap]:
+			// 放行条件 ①：新增的 signal 授予的是声明方自己的私有能力。必须是
+			// 新增——基线 signal 被所有产品消费，改它的 cap 就是改别人的判定
+			// （R23），只能走条件 ②。
 		case acked:
 			// 放行条件 ②：覆盖头显式背书了跨产品影响。
 		case !inBase:
@@ -206,6 +236,78 @@ func (p *Pack) mergeSignalOverrides(product string, f signalOverrideFile) (issue
 	p.Signals = signals
 	p.recordSignalOverrides(product, overridden)
 	return issues, true
+}
+
+// checkTechGrants 复核一条待落表的 tech 所授予的能力，返回它能不能进包。
+//
+// 为什么要在阶段 4 再查一遍阶段 3 查过的事：阶段 3 的影响面门禁与私有能力门禁
+// 都只读它那时候的 p.Entries / p.Techs，而 tech 覆盖发生在它之后。于是 stage-4
+// 新加的 grant 有两条侧门——(a) 让本产品开始消费一条已被别人覆盖的能力，影响面
+// 分析没看见这条引用；(b) 直接引用别的产品的私有能力，绕开「私有能力只属于声明
+// 方」的不变量。两条都不留痕迹，只能表现为判定莫名其妙地变了。
+//
+// 不重排阶段顺序来根治：阶段 3 要先有 ProductCapabilities 才能算私有能力，与
+// 阶段 4 互为前提，重排会成环（R24）。
+func (p *Pack) checkTechGrants(product string, t Tech, baselineGrants map[string]bool, issue func(kind, ref, message string)) bool {
+	ok := true
+	for _, g := range t.Grants {
+		if g.Cap == "" || baselineGrants[g.Cap] {
+			continue // 基线已经授予过的能力：耦合在阶段 3 就算过了，不是新增
+		}
+		if other, hit := p.capOverriddenByOthers(g.Cap, product); hit {
+			ok = false
+			issue(IssueOverrideCrossProduct, g.Cap,
+				"产品 "+product+" 的 tech 覆盖授予了能力 "+g.Cap+"，而它已被产品 "+other+
+					" 覆盖：tech 覆盖不能悄悄把本产品拉进别人的覆盖影响面，请改用本产品自己的能力，"+
+					"或让那条覆盖改由基线承载")
+			continue
+		}
+		if owner, hit := p.foreignPrivateCapability(g.Cap, product); hit {
+			ok = false
+			issue(IssuePrivateCapShared, g.Cap,
+				"产品 "+product+" 的 tech 覆盖授予了能力 "+g.Cap+"，而它是产品 "+owner+
+					" 的私有能力：私有能力只属于声明它的产品")
+		}
+	}
+	return ok
+}
+
+// capOverriddenByOthers 报告 capID 是否已被别的产品覆盖，返回其中一个覆盖方。
+//
+// 覆盖的是基线能力就是改了全局口径：本产品的 tech 一旦授予它，本产品的判定就
+// 从此依赖别人的口径，而这条依赖不在阶段 3 的影响面里。
+func (p *Pack) capOverriddenByOthers(capID, product string) (string, bool) {
+	for _, other := range p.Overridden[capID] {
+		if !strings.EqualFold(other, product) {
+			return other, true
+		}
+	}
+	return "", false
+}
+
+// foreignPrivateCapability 报告 capID 是不是别的产品的私有能力（基线没有、只
+// 出现在别的产品的有效表里），返回其中一个属主。
+//
+// 自己也声明了同名私有能力的产品不算越界（与阶段 3 的 sharedPrivateRef 同一条
+// 口径：谁声明了它才是判断依据）。
+func (p *Pack) foreignPrivateCapability(capID, product string) (string, bool) {
+	if _, inBase := p.Capabilities[capID]; inBase {
+		return "", false
+	}
+	others := make([]string, 0, len(p.ProductCapabilities))
+	for other := range p.ProductCapabilities {
+		if strings.EqualFold(other, product) {
+			continue
+		}
+		others = append(others, other)
+	}
+	sort.Strings(others) // 同一份包两次加载报同一个属主，issue 文案稳定
+	for _, other := range others {
+		if _, ok := p.ProductCapabilities[other][capID]; ok {
+			return other, true
+		}
+	}
+	return "", false
 }
 
 // recordSignalOverrides 把「这个产品改过哪几条基线 signal」记进
