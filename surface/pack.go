@@ -1,10 +1,12 @@
 // Package surface loads the ARTEX vuln knowledge pack and turns observed
 // facts into a capability set and a set of armed/parked exploit surfaces.
 //
-// The pack is pure data (knowledge/vuln/*.yaml + vulns/*.jsonl). Nothing in
-// this package talks to the database or to an LLM: it is a deterministic
-// function of (pack, facts, assets, ledger). That keeps the "knowledge pack
-// off" path a no-op — the caller simply never calls in here.
+// The pack is pure data, in one of two layouts: layered (root capabilities.yaml
+// + signals.yaml, one <product>/ directory per product) or legacy
+// (playbooks/*.yaml + vulns/*.jsonl). Nothing in this package talks to the
+// database or to an LLM: it is a deterministic function of (pack, facts,
+// assets, ledger). That keeps the "knowledge pack off" path a no-op — the
+// caller simply never calls in here.
 //
 // Loading is cheap but not free, so callers should reuse a loaded pack. The
 // loader is safe for concurrent use once loaded (all regexes are compiled
@@ -211,7 +213,16 @@ func (v VulnFile) Entries() []string {
 
 // Pack is a loaded knowledge pack.
 type Pack struct {
-	Dir          string
+	Dir string
+	// Layout is the on-disk layout the pack was read from.
+	Layout PackLayout
+	// Products lists the product directories of a layered pack, in ascending
+	// name order. It is empty for a legacy pack.
+	Products []string
+	// Issues records what was skipped or rejected while loading. A bad
+	// product is one issue, never a failed load.
+	Issues []PackIssue
+
 	Capabilities map[string]Capability
 	Techs        []Tech
 	Signals      []Signal
@@ -458,6 +469,11 @@ func compareVersion(a, b [3]int) int {
 // Load reads a knowledge pack from dir. It returns an error when the
 // directory does not exist or the core files are malformed; a caller that
 // gets an error must behave exactly as if no pack were installed.
+//
+// The layout is sniffed: a pack with <product>/playbook.yaml directories is
+// read as layered, anything else as the legacy playbooks/ + vulns/ layout.
+// Both layouts produce the same Pack. A broken product never fails the load:
+// it is skipped and recorded in Pack.Issues.
 func Load(dir string) (*Pack, error) {
 	if dir == "" {
 		return nil, fmt.Errorf("surface: 空的知识包目录")
@@ -467,16 +483,15 @@ func Load(dir string) (*Pack, error) {
 	}
 	p := &Pack{Dir: dir, Capabilities: map[string]Capability{}}
 
-	if err := p.loadCapabilities(filepath.Join(dir, "capabilities.yaml")); err != nil {
-		return nil, err
+	p.Layout = detectLayout(dir)
+	var err error
+	switch p.Layout {
+	case LayoutLayered:
+		err = p.loadLayered(dir)
+	default:
+		err = p.loadLegacy(dir)
 	}
-	if err := p.loadSignals(filepath.Join(dir, "signals.yaml")); err != nil {
-		return nil, err
-	}
-	if err := p.loadPlaybooks(filepath.Join(dir, "playbooks")); err != nil {
-		return nil, err
-	}
-	if err := p.loadVulns(filepath.Join(dir, "vulns")); err != nil {
+	if err != nil {
 		return nil, err
 	}
 	return p, nil
@@ -606,32 +621,41 @@ func (p *Pack) loadVulns(dir string) error {
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		path := filepath.Join(dir, name)
-		raw, err := os.ReadFile(path)
-		if err != nil {
+		if err := p.loadVulnFile(filepath.Join(dir, name)); err != nil {
 			return err
 		}
-		for i, line := range strings.Split(string(raw), "\n") {
-			line = strings.TrimSpace(line)
-			if line == "" {
-				continue
-			}
-			var v VulnFile
-			if err := json.Unmarshal([]byte(line), &v); err != nil {
-				return fmt.Errorf("surface: %s:%d 不是合法 JSON: %w", path, i+1, err)
-			}
-			p.Vulns = append(p.Vulns, Vuln{
-				CVE:              v.CVE,
-				Product:          v.Product,
-				Aliases:          v.Aliases,
-				AffectedVersions: v.AffectedVersions,
-				Severity:         v.Severity,
-				Surface:          v.Surface,
-				Summary:          v.Summary,
-				Refs:             v.Refs,
-				PlaybookEntry:    strings.Join(v.Entries(), ","),
-			})
+	}
+	return nil
+}
+
+// loadVulnFile appends the CVE records of one jsonl file. It is shared by the
+// legacy reader (vulns/*.jsonl) and the layered reader
+// (<product>/vulns.jsonl) so both layouts parse records identically.
+func (p *Pack) loadVulnFile(path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	for i, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
 		}
+		var v VulnFile
+		if err := json.Unmarshal([]byte(line), &v); err != nil {
+			return fmt.Errorf("surface: %s:%d 不是合法 JSON: %w", path, i+1, err)
+		}
+		p.Vulns = append(p.Vulns, Vuln{
+			CVE:              v.CVE,
+			Product:          v.Product,
+			Aliases:          v.Aliases,
+			AffectedVersions: v.AffectedVersions,
+			Severity:         v.Severity,
+			Surface:          v.Surface,
+			Summary:          v.Summary,
+			Refs:             v.Refs,
+			PlaybookEntry:    strings.Join(v.Entries(), ","),
+		})
 	}
 	return nil
 }
