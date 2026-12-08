@@ -83,6 +83,70 @@ func detectLayout(dir string) PackLayout {
 	return LayoutLegacy
 }
 
+// noteLayoutIssues 在嗅探回落成老布局时，把"看着是产品目录、却没有
+// playbook.yaml"的一级子目录记成 IssueLayout。
+//
+// 为什么需要它：分层包里若所有产品都坏掉（没有任何 <product>/playbook.yaml），
+// 嗅探只能回落成老布局，于是加载会"成功"得到一个空包——坏包既没打挂全局，
+// 也没在页面上标红，这正是全局约束要求避免的静默丢包。老布局自己的两个容器
+// 目录 playbooks/ 与 vulns/ 不是产品，不算。
+func (p *Pack) noteLayoutIssues(dir string) {
+	for _, name := range strayProductDirs(dir) {
+		p.Issues = append(p.Issues, PackIssue{
+			Product: name,
+			Kind:    IssueLayout,
+			Ref:     name,
+			Message: "surface: 该目录像是分层布局的产品目录，但缺少 " + name + "/playbook.yaml，未加载到任何利用面",
+		})
+	}
+}
+
+// strayProductDirs 返回一级子目录里"像产品目录但没有 playbook.yaml"的目录名
+// （升序）。"." 开头的草稿区、以及老布局的 playbooks/ 与 vulns/ 容器不算。
+func strayProductDirs(dir string) []string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range entries {
+		name := e.Name()
+		if !e.IsDir() || strings.HasPrefix(name, ".") {
+			continue
+		}
+		if name == "playbooks" || name == "vulns" {
+			continue
+		}
+		if !holdsProductFile(filepath.Join(dir, name)) {
+			continue
+		}
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// holdsProductFile 报告目录里是否有分层布局的产品级文件（playbook.yaml、
+// vulns.jsonl，或产品级覆盖用的 capabilities.yaml / signals.yaml）。
+// 只看扩展名，因为 playbook.yaml 恰恰是"缺了"的那个文件；只有 .md 之类
+// 文档的目录（如老包里的 examples/）不算产品目录。
+func holdsProductFile(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if strings.HasSuffix(name, ".yaml") || strings.HasSuffix(name, ".yml") || strings.HasSuffix(name, ".jsonl") {
+			return true
+		}
+	}
+	return false
+}
+
 // loadLegacy 读老布局。这里是改造前 Load 的四步原样搬迁：行为、
 // 错误文案与 SourceFile 取值都不变。
 func (p *Pack) loadLegacy(dir string) error {
@@ -181,8 +245,13 @@ func (p *Pack) loadProduct(root, product string) {
 		p.Entries = append(p.Entries, e)
 	}
 
-	if err := p.loadVulnFile(filepath.Join(root, product, "vulns.jsonl")); err != nil {
-		fail(product+"/vulns.jsonl", err)
+	// vulns.jsonl 缺失＝该产品没有 CVE，不是错误；存在但读不了或 JSON 坏
+	// 才是产品加载失败。
+	vulnsPath := filepath.Join(root, product, "vulns.jsonl")
+	if fileExists(vulnsPath) {
+		if err := p.loadVulnFile(vulnsPath); err != nil {
+			fail(product+"/vulns.jsonl", err)
+		}
 	}
 }
 

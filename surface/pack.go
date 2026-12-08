@@ -489,6 +489,9 @@ func Load(dir string) (*Pack, error) {
 	case LayoutLayered:
 		err = p.loadLayered(dir)
 	default:
+		// 嗅探回落成老布局：若根下仍有产品形状的目录，说明这可能是一个
+		// 分层包（或全部产品都坏掉的分层包），要标红而不是静默加载成空包。
+		p.noteLayoutIssues(dir)
 		err = p.loadLegacy(dir)
 	}
 	if err != nil {
