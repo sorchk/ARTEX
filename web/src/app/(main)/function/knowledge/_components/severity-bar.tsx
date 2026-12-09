@@ -47,20 +47,34 @@ export interface SeveritySummary {
   hasData: boolean;
 }
 
+// 计数折算：**先判有限性再钳零**。
+//   - `Number.isFinite("3")` 是 false ⇒ 非法类型折算成 0（不会变成 3，也不会产生 NaN）；
+//   - 负数钳到 0 ⇒ 「分母 ≥ 各段之和」成为结构不变量。
+// 后端 `knowledgeSeverityCounts` 只做 `out[key]++`，负数/字符串在现实里不可达；
+// 但渲染层不该依赖上游永远正确——一个负数就能让 total 变负、让 hasData 判错，
+// 或者让宽度算出 -36%。所以在**唯一一处**折算入口上做守门。
+function safeCount(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, value) : 0;
+}
+
 // 严重度分布的纯逻辑，组件与测试共用同一份（避免测试测的是副本）。
 // 不依赖 React / i18n，可以直接按对象断言。
 export function severitySummary(severity: Record<string, number>): SeveritySummary {
+  // 所有值先折算一次，后面 rows / total / unknownCount 都从这份折算结果求和，
+  // 于是 `rows 之和 + unknownCount === total` 恒成立，不需要各自再守门。
+  const counts = new Map(Object.entries(severity).map(([key, value]) => [key, safeCount(value)]));
   const rows: SeverityRow[] = SEVERITY_STYLES.map((level) => ({
     key: level.key,
-    count: severity[level.key] ?? 0,
+    count: counts.get(level.key) ?? 0,
     className: level.className,
     labelKey: level.labelKey,
   }));
-  const unknownKeys = Object.keys(severity).filter((key) => !SEVERITY_LEVELS.includes(key));
   // 分母直接对对象求和，而不是对 rows 求和：词表外的键（后端新增档位、写错的
   // severity_hint）必须计入总数，否则会出现「有数据却报没数据」。
-  const total = Object.values(severity).reduce((sum, value) => sum + (Number.isFinite(value) ? value : 0), 0);
-  const unknownCount = unknownKeys.reduce((sum, key) => sum + (Number.isFinite(severity[key]) ? severity[key] : 0), 0);
+  const total = [...counts.values()].reduce((sum, value) => sum + value, 0);
+  const unknownCount = [...counts.entries()]
+    .filter(([key]) => !SEVERITY_LEVELS.includes(key))
+    .reduce((sum, [, value]) => sum + value, 0);
   return { rows, total, unknownCount, hasData: total > 0 };
 }
 

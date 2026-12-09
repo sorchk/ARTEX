@@ -138,3 +138,49 @@ test("severity summary counts unknown keys on top of known ones", () => {
   assert.equal(summary.total, 5);
   assert.equal(summary.unknownCount, 3);
 });
+
+// 越界输入加固（R32）：后端的 knowledgeSeverityCounts 只做 out[key]++，所以负数
+// 和字符串在现实里不可达。但渲染层不该依赖上游永远正确——一个负数就能让 total
+// 变负、把「有数据」翻成「无数据」，或让宽度算出负百分比。折算口径钉在
+// Number.isFinite + Math.max(0, v) 上，使「分母 ≥ 各段之和」成为结构不变量。
+test("a negative count cannot push the denominator below zero or hide data", () => {
+  const summary = severitySummary({ high: 5, weird: -10 });
+  assert.equal(summary.total, 5);
+  assert.ok(summary.total >= 0, "denominator must never go negative");
+  assert.equal(summary.hasData, true);
+  assert.equal(summary.unknownCount, 0);
+  // 负数不得漏进 rows：high 仍是 5，被钳掉的档是 0。
+  assert.equal(summary.rows.find((row) => row.key === "high").count, 5);
+});
+
+test("a non-numeric count is folded to zero instead of producing NaN", () => {
+  // 非法类型（后端改了序列化 / 脏数据）必须折算成 0：Number.isFinite("3") 是
+  // false，所以是 0 而不是 3，更不是 NaN——NaN 会让 total 比较恒 false、
+  // 宽度渲染成 "NaN%"，整条图静默坏掉。
+  const summary = severitySummary({ high: "3" });
+  assert.equal(summary.total, 0);
+  assert.equal(summary.hasData, false);
+  assert.ok(Number.isFinite(summary.total));
+  for (const row of Array.from(summary.rows)) assert.equal(row.count, 0);
+  assert.equal(summary.unknownCount, 0);
+});
+
+test("the denominator is never smaller than the sum of the rendered rows", () => {
+  // 结构不变量：rows 之和 + unknownCount === total，任何输入组合下都成立。
+  for (const severity of [
+    {},
+    { critical: 9 },
+    { critical: 9, high: 12, medium: 4 },
+    { weird: 9 },
+    { critical: 2, weird: 3 },
+    { high: 5, weird: -10 },
+    { high: "3" },
+    { critical: -1, high: 2, weird: -3 },
+  ]) {
+    const summary = severitySummary(severity);
+    const rowSum = Array.from(summary.rows).reduce((sum, row) => sum + row.count, 0);
+    assert.ok(Number.isFinite(summary.total), JSON.stringify(severity));
+    assert.ok(summary.total >= 0, JSON.stringify(severity));
+    assert.equal(rowSum + summary.unknownCount, summary.total, JSON.stringify(severity));
+  }
+});

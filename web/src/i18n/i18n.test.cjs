@@ -145,6 +145,7 @@ test("migrated pages reference existing keys and contain no hardcoded Chinese di
     "app/(main)/system/settings/_components/update-card.tsx",
     "app/(main)/_components/egress-ip-banner.tsx",
     "app/(main)/function/knowledge/page.tsx",
+    "app/(main)/function/knowledge/_components/knowledge-view.tsx",
     "app/(main)/function/knowledge/_components/stat-tile.tsx",
     "app/(main)/function/knowledge/_components/severity-bar.tsx",
   ];
