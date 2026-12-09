@@ -9,21 +9,21 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Spinner } from "@/components/ui/spinner";
 import { useLiveTranslation } from "@/i18n/use-live-translation";
-import { isKnowledgeNotInstalled, knowledgeError } from "@/lib/knowledge-error";
+import { knowledgeError } from "@/lib/knowledge-error";
 import type { KnowledgeOverview } from "@/lib/types";
 
+import type { KnowledgeLoadError } from "./knowledge-load-error";
 import { SeverityBar } from "./severity-bar";
 import { StatTile } from "./stat-tile";
 
-// 失败快照。**保留原始 error**：
-//   - notInstalled 用原始 error 判（isKnowledgeNotInstalled），不能用映射后的文案反判
-//     —— 那会把「校验器不可用」这类被排除的 503 误升级成「未安装知识包」；
-//   - 文案在**渲染时**才调 knowledgeError，catch 时不固化字符串，语言切换后
-//     错误提示才会跟着换。
-export interface KnowledgeLoadError {
-  err: unknown;
-}
-
+// 失败快照的类型与构造都在 knowledge-load-error.ts（纯函数，可在生产位置被测试
+// 直接钉住）。这里只消费它，不重新定义。
+//
+// `notInstalled` 已经由 toLoadError 基于**原始 error** 判好，view 直接用：
+// 它不重新判一次，也不拿映射后的文案反判——那会把「校验器不可用」这类被排除的
+// 503 误升级成「未安装知识包」。错误**文案**仍然在这里（渲染期）才调
+// knowledgeError，所以语言切换会跟着换。
+//
 // 页面状态 → 渲染的纯函数部分。抽出来是为了让测试能用 props 直接驱动每一个状态：
 // 页面组件的 loading 初值是 true，renderToStaticMarkup 又不跑 useEffect，
 // 整页在测试里只会渲染出标题 + Spinner，统计卡/空态/错误分支全是零覆盖。
@@ -52,8 +52,8 @@ export function KnowledgeView({ overview, loading, error, onRetry }: KnowledgeVi
   const { t: translate } = useLiveTranslation();
 
   // 503「未安装知识包」是明确状态，不能当成「0 个产品」的空数据。
-  // 判据是**原始 error**（见 KnowledgeLoadError 注释）。
-  const notInstalled = error !== null && isKnowledgeNotInstalled(error.err);
+  // 判据由 toLoadError 基于**原始 error** 算好，这里只读，不重判、不看文案。
+  const notInstalled = error?.notInstalled ?? false;
   // 「装了包但一个产品都没有」也要落到空态：api.knowledgeOverview() 永远返回对象，
   // 所以单靠 overview === null 判断的话这条分支永远走不到。
   const isEmptyPack = overview !== null && overview.products_total === 0;

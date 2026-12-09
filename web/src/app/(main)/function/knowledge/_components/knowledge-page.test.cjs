@@ -24,6 +24,18 @@ const { I18nextProvider } = req("react-i18next");
 
 const cache = new Map();
 
+// 模块级替身 / 垫片（见下方「驱动真实 page.tsx」一节）。放在 loader 外面，
+// 是因为 loader 有模块缓存：page.tsx 只会被装载一次，垫片必须是**稳定引用**，
+// 由各用例重置内部状态。
+const moduleStubs = new Map();
+let pageReactShim = null;
+const pageState = {
+  slots: [],
+  cursor: 0,
+  loadCallback: null,
+  api: { knowledgeOverview: () => Promise.reject(new Error("api stub not configured")) },
+};
+
 // 与 screen-pages.test.cjs 同一套转译装载：`@/` → src/，相对路径递归，
 // .css 视为空模块（Node 里没有样式解析器），其余交给真实 node_modules。
 function load(inputFile) {
@@ -48,11 +60,15 @@ function load(inputFile) {
   const custom = (id) =>
     id.endsWith(".css")
       ? {}
-      : id.startsWith("@/")
-        ? load(`${base}/src/${id.slice(2)}`)
-        : id.startsWith(".")
-          ? load(path.resolve(path.dirname(file), id))
-          : req(id);
+      : moduleStubs.has(id)
+        ? moduleStubs.get(id)
+        : id === "react" && pageReactShim && file.endsWith("/knowledge/page.tsx")
+          ? pageReactShim
+          : id.startsWith("@/")
+            ? load(`${base}/src/${id.slice(2)}`)
+            : id.startsWith(".")
+              ? load(path.resolve(path.dirname(file), id))
+              : req(id);
   vm.runInThisContext(`(function(require,module,exports,__filename,__dirname){${compiled}\n})`, {
     filename: file,
   })(custom, mod, mod.exports, file, path.dirname(file));
@@ -62,6 +78,8 @@ function load(inputFile) {
 const { KnowledgeView } = load(path.join(__dirname, "knowledge-view.tsx"));
 const { SeverityBar, severitySummary } = load(path.join(__dirname, "severity-bar.tsx"));
 const { createAppI18n } = load(`${base}/src/i18n/instance.ts`);
+const { knowledgeError } = load(`${base}/src/lib/knowledge-error.ts`);
+const { resources } = load(`${base}/src/i18n/messages.ts`);
 
 const assert = require("node:assert/strict");
 const test = require("node:test");
@@ -142,6 +160,75 @@ async function useLanguage(language) {
   await i18n.changeLanguage(language);
 }
 
+// ───────────────────────── 驱动真实 page.tsx ─────────────────────────
+//
+// M-1 的教训：只测 KnowledgeView 测不到 M2 的**生产位置**——page.tsx 的 catch。
+// 忠实还原「catch 时固化文案」时整套渲染测试仍然全绿，因为固化发生在我们从不
+// 执行的那段代码里。所以这里把真实的 page.tsx 装进来，喂状态、跑它的 load()。
+//
+// 做法：给 page.tsx 单独挂一个 react 垫片，useState 落到可写的槽位数组上
+// （槽位下标就是 page.tsx 里 useState 的声明顺序：0=overview、1=loading、2=error），
+// useCallback 把 load 引用交出来，useEffect 不执行（测试自己决定何时调 load）。
+// 垫片是**渲染期**读 pageState 的，所以装载顺序无关。
+function installPageHarness() {
+  pageReactShim = {
+    ...React,
+    useState(initial) {
+      // 下标游标必须挂在 pageState 上（不能被闭包私有化）：每次渲染前 renderPage()
+      // 会把它归零，否则第二次渲染会从 3 开始，槽位与 page.tsx 的声明顺序错开。
+      const index = pageState.cursor++;
+      if (!(index in pageState.slots)) pageState.slots[index] = initial;
+      return [
+        pageState.slots[index],
+        (next) => {
+          pageState.slots[index] = typeof next === "function" ? next(pageState.slots[index]) : next;
+        },
+      ];
+    },
+    useCallback(fn) {
+      pageState.loadCallback = fn;
+      return fn;
+    },
+    useEffect() {
+      // 不自动跑：测试要显式控制「装载 → 触发 load → 等 promise settle」的时序。
+    },
+  };
+  moduleStubs.set("@/lib/api", { api: { knowledgeOverview: (...args) => pageState.api.knowledgeOverview(...args) } });
+}
+installPageHarness();
+
+const pageUrl = path.join(base, "src/app/(main)/function/knowledge/page.tsx");
+const KnowledgePage = load(pageUrl).default;
+
+// 把页面摆回初始态（loading=true、无数据、无错误），并清掉上一用例残留的失败。
+// 槽位清空后 useState 会重新采用各自的 initial（overview=null、loading=true、error=null）。
+function resetPage() {
+  pageState.slots = [];
+  pageState.cursor = 0;
+  pageState.loadCallback = null;
+}
+// 渲染一次真实 page.tsx：顺带把 load 引用捕获出来（首次渲染时 useCallback 会跑）。
+function renderPage() {
+  pageState.cursor = 0;
+  return renderToStaticMarkup(React.createElement(I18nextProvider, { i18n }, React.createElement(KnowledgePage)));
+}
+// 触发生产位置的 load()，并把 API 结果/错误灌进去。返回 promise 供 await。
+async function runLoad(outcome) {
+  pageState.api = {
+    knowledgeOverview: () => (outcome instanceof Error ? Promise.reject(outcome) : Promise.resolve(outcome)),
+  };
+  renderPage(); // 确保 loadCallback 已捕获（幂等）
+  assert.equal(typeof pageState.loadCallback, "function", "page.tsx must expose load via useCallback");
+  pageState.loadCallback();
+  // flush promise 链（then → catch → finally），setState 是同步写槽位。
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+}
+// 页面当前的 error 槽位（page.tsx 里 useState 的第 3 个：0=overview 1=loading 2=error）。
+function pageErrorSlot() {
+  return pageState.slots[2];
+}
+
 test("a loaded overview renders six stat cards carrying their own values", async () => {
   await useLanguage("en");
   const html = render(KnowledgeView, { overview: overviewFixture(), loading: false, error: null, onRetry: noop });
@@ -168,6 +255,13 @@ test("a loaded overview renders six stat cards carrying their own values", async
   assert.equal(cards[0].hint, "3 of 3 loaded");
   for (const card of cards.slice(1)) assert.equal(card.hint, null, card.label);
 
+  // R34 反向断言：正常态**不该红**。只断言「场景 5 里红」的话，把 tone 写死成
+  // "red" 也全绿——那是「没坏也报警」，同样是错误的渲染口径。产品卡是唯一带
+  // tone 的卡，这里同时钉住数值与提示两处的类名。
+  assert.doesNotMatch(cards[0].valueClass, /text-rose-600/, cards[0].valueClass);
+  assert.doesNotMatch(cards[0].hintClass, /text-rose-600/, cards[0].hintClass);
+  assert.match(cards[0].hintClass, /text-muted-foreground/, cards[0].hintClass);
+
   // 严重度卡与布局徽标同样在正常分支里。
   const text = visible(html);
   assert.match(text, /Severity distribution/);
@@ -193,12 +287,25 @@ test("an overview with zero products renders the empty state and no stat cards",
   assert.doesNotMatch(text, /Knowledge packs/);
 });
 
+// M-1 修法：fixture 必须是**语言相关**的。
+//
+// `boom` 这类未知 500 会让 knowledgeError 走「原文透传」分支（knowledge-error.ts:159
+// 直接 return text），于是「catch 时固化」与「渲染期映射」的输出**完全一样**，
+// 场景 6 就失去了区分力（复审实测：忠实还原 page.tsx catch 仍 20/20 绿）。
+//
+// 空 message 会落到 knowledgeError 的 `auth.backendUnavailable` 分支，返回的是
+// **i18n 资源里的文案**：en「Unable to connect to the backend service」/
+// zh-CN「无法连接到后端服务」。两者不同，且都能用 knowledgeError(err, t) 精确复算。
+function languageDependentError() {
+  return Object.assign(new Error(""), { status: 500 });
+}
+
 test("a not-installed 503 renders the not-installed branch instead of a load failure", async () => {
   await useLanguage("en");
   const html = render(KnowledgeView, {
     overview: null,
     loading: false,
-    error: { err: apiError(503, "未安装知识包") },
+    error: { err: apiError(503, "未安装知识包"), notInstalled: true },
     onRetry: noop,
   });
   const text = visible(html);
@@ -211,13 +318,31 @@ test("a not-installed 503 renders the not-installed branch instead of a load fai
   const validator = render(KnowledgeView, {
     overview: null,
     loading: false,
-    error: { err: apiError(503, "未找到可用的校验器 /packs/x：no python") },
+    error: { err: apiError(503, "未找到可用的校验器 /packs/x：no python"), notInstalled: false },
     onRetry: noop,
   });
   const validatorText = visible(validator);
   assert.match(validatorText, /Could not load the knowledge pack/);
   assert.match(validatorText, /未找到可用的校验器 \/packs\/x：no python/);
   assert.doesNotMatch(validatorText, /Knowledge pack is not installed/);
+
+  // M1′ 回归网：判据必须是**状态码**，不能是「映射后的文案 == 未安装文案」。
+  //
+  // 只测 503 是分不开这两套判据的——knowledgeError 的 503 分支本身就是用
+  // isKnowledgeNotInstalled 写的，两者在 503 上恒等（上一轮就栽在这里：把
+  // notInstalled 改成文案反判仍然全绿）。分歧只在「非 503，但服务端原文恰好等于
+  // 未安装文案」时出现：状态码判据 = 不是未安装（正确），文案判据 = 未安装（错）。
+  const lookalike = render(KnowledgeView, {
+    overview: null,
+    loading: false,
+    // 原文就是 en 的未安装文案，但状态码是 500 —— 与知识包安装状态无关。
+    error: { err: apiError(500, "Knowledge pack is not installed"), notInstalled: false },
+    onRetry: noop,
+  });
+  const lookalikeText = visible(lookalike);
+  assert.match(lookalikeText, /Could not load the knowledge pack/, lookalikeText);
+  assert.doesNotMatch(lookalikeText, /Knowledge pack is not installed$/, lookalikeText);
+  assert.equal(statCards(lookalike).length, 0);
 });
 
 test("other load failures render the failure alert with the server text", async () => {
@@ -225,7 +350,7 @@ test("other load failures render the failure alert with the server text", async 
   const html = render(KnowledgeView, {
     overview: null,
     loading: false,
-    error: { err: apiError(500, "boom") },
+    error: { err: apiError(500, "boom"), notInstalled: false },
     onRetry: noop,
   });
   const text = visible(html);
@@ -263,25 +388,99 @@ test("a fully failed product load keeps the cards, shows zero and flags the prod
 });
 
 test("error text is mapped at render time so a language switch retranslates the same error", async () => {
-  // R25/M2 回归网。整个用例只用**同一个**错误对象：如果页面在 catch 时就把文案
+  // R25/M2 回归网。整个用例只用**同一个** error 对象：如果页面在 catch 时就把文案
   // 固化成字符串，第二次渲染（切语言）不可能变；能变就证明映射发生在渲染期。
-  const error = { err: apiError(500, "boom") };
-  const props = { overview: null, loading: false, error, onRetry: noop };
+  //
+  // fixture 必须语言相关（见 languageDependentError 注释）：用语言无关的原文会让
+  // 「固化」与「渲染期映射」输出一致，这条断言就抓不住任何东西。
+  const err = languageDependentError();
+  const props = { overview: null, loading: false, error: { err, notInstalled: false }, onRetry: noop };
 
   await useLanguage("en");
   const english = visible(render(KnowledgeView, props));
-  assert.match(english, /Could not load the knowledge pack: boom/);
+  // 比对**具体文案**，不是「两者不相等」：期望值由同一个 knowledgeError 在 en 下
+  // 算出（Unable to connect to the backend service）。
+  const englishMessage = knowledgeError(err, i18n.t.bind(i18n));
+  assert.equal(englishMessage, "Unable to connect to the backend service");
+  assert.ok(english.includes(`Could not load the knowledge pack: ${englishMessage}`), english);
 
   await useLanguage("zh-CN");
   const chinese = visible(render(KnowledgeView, props));
-  assert.match(chinese, /加载知识包失败：boom/);
+  const chineseMessage = knowledgeError(err, i18n.t.bind(i18n));
+  assert.equal(chineseMessage, "无法连接到后端服务");
+  assert.ok(chinese.includes(`加载知识包失败：${chineseMessage}`), chinese);
+  // 两种语言下的文案必须真的不同（不是同一个字面量被用了两次）。
+  assert.notEqual(englishMessage, chineseMessage);
   assert.doesNotMatch(chinese, /Could not load/, chinese);
 
   // 未安装分支的标题同样要跟着语言走（它不是 catch 时固化的常量）。
-  const notInstalled = { err: apiError(503, "未安装知识包") };
-  assert.match(visible(render(KnowledgeView, { ...props, error: notInstalled })), /未安装知识包/);
+  const notInstalled = apiError(503, "未安装知识包");
+  const notInstalledProps = { ...props, error: { err: notInstalled, notInstalled: true } };
+  assert.match(visible(render(KnowledgeView, notInstalledProps)), /未安装知识包/);
   await useLanguage("en");
-  assert.match(visible(render(KnowledgeView, { ...props, error: notInstalled })), /Knowledge pack is not installed/);
+  assert.match(visible(render(KnowledgeView, notInstalledProps)), /Knowledge pack is not installed/);
+});
+
+// ───────────── R33：在**真实生产位置**（page.tsx 的 catch）钉住 M2 ─────────────
+//
+// 这一组用例装的是真实 page.tsx，跑的是它自己的 load() 与其 catch。复审的核心
+// 判词是「新测试从不加载 page.tsx ⇒ M2 的唯一生产位置零覆盖」——只测 view 层的话，
+// 把 catch 改回 `setError({ err: { message: knowledgeError(e, liveT), status } })`
+// 依然全绿。下面两条分别从「结构」和「行为」两侧封住这个缺口。
+test("the page keeps the original error object in its catch instead of freezing text", async () => {
+  resetPage();
+  const err = languageDependentError();
+  await runLoad(err);
+
+  // 结构侧：error 槽位必须是 toLoadError 的产物——err 是**传入的同一个引用**。
+  // 一旦 catch 改成存 `{message, status}` 包装对象，这里立刻不等。
+  const slot = pageErrorSlot();
+  assert.ok(slot, "page.tsx must store a load error");
+  assert.equal(slot.err, err, "page.tsx catch must keep the original error object");
+  // 且对象形状里不得出现固化好的文案字段（message/text 都不是我们存的）。
+  assert.deepEqual(Object.keys(slot).sort(), ["err", "notInstalled"]);
+  // notInstalled 基于原始 error 判：普通 500 不是「未安装」。
+  assert.equal(slot.notInstalled, false);
+
+  // 未安装类 503 走同一个函数，notInstalled 变成 true（判据仍是原始 error）。
+  resetPage();
+  const notInstalledErr = apiError(503, "未安装知识包");
+  await runLoad(notInstalledErr);
+  const notInstalledSlot = pageErrorSlot();
+  assert.equal(notInstalledSlot.err, notInstalledErr);
+  assert.equal(notInstalledSlot.notInstalled, true);
+
+  // 被排除的 503（校验器不可用）不能被升级成「未安装」——这是 notInstalled 必须在
+  // 原始 error 上判、不能拿文案反判的原因。
+  resetPage();
+  const validatorErr = apiError(503, "未找到可用的校验器 /packs/x：no python");
+  await runLoad(validatorErr);
+  assert.equal(pageErrorSlot().notInstalled, false);
+});
+
+test("the page renders language-dependent error text from the same error object", async () => {
+  // 行为侧：走真实 page.tsx 的 catch，然后切语言重渲染。文案能变就证明它不是在
+  // catch 里固化的（固化的字符串会原样留在 error 快照里，两次渲染一模一样）。
+  resetPage();
+  const err = languageDependentError();
+  await runLoad(err);
+  assert.equal(pageErrorSlot().err, err);
+
+  await useLanguage("en");
+  const english = visible(renderPage());
+  const englishMessage = knowledgeError(err, i18n.t.bind(i18n));
+  assert.equal(englishMessage, "Unable to connect to the backend service");
+  assert.ok(english.includes(`Could not load the knowledge pack: ${englishMessage}`), english);
+
+  await useLanguage("zh-CN");
+  const chinese = visible(renderPage());
+  const chineseMessage = knowledgeError(err, i18n.t.bind(i18n));
+  assert.equal(chineseMessage, "无法连接到后端服务");
+  assert.ok(chinese.includes(`加载知识包失败：${chineseMessage}`), chinese);
+  assert.notEqual(englishMessage, chineseMessage);
+  assert.doesNotMatch(chinese, /Could not load/, chinese);
+  // 同一个 error 对象、两次渲染，error 槽位的引用没被替换过。
+  assert.equal(pageErrorSlot().err, err);
 });
 
 test("the severity bar renders badges, segments and the shared denominator", async () => {
@@ -367,4 +566,61 @@ test("an empty severity object takes the empty-state branch", async () => {
   assert.match(visible(html), /No exploit surfaces yet/);
   assert.doesNotMatch(html, /flex h-2\.5 w-full overflow-hidden/, html);
   assert.equal(barWidths(html).length, 0);
+});
+
+// ───────────────── R35：labelKey 必须是静态字符串字面量 ─────────────────
+//
+// 为什么运行时断言不够：`labelKey: \`knowledge.severity.${key}\`` 在运行期算出来的键
+// **完全正确**，渲染/徽标/i18n 查表全都通过，34/34 全绿。但静态守门
+// （i18n.test.cjs 里 `ts.isStringLiteral` 那条）只认普通字面量，模板会被静默放过——
+// 于是「删掉某个 knowledge.severity.* 资源」这类错误再也没人报红。
+// 所以这条守卫必须读**源码文本**，直接判定字面量的书写形式。
+test("every severity labelKey is a plain string literal registered in the resources", () => {
+  const source = fs.readFileSync(path.join(__dirname, "severity-bar.tsx"), "utf8");
+  const tree = ts.createSourceFile("severity-bar.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+
+  // 只扫 SEVERITY_STYLES 这张表里的 `labelKey:`。
+  // 组件里还有一处 `labelKey: level.labelKey`（把表里的键原样传给 row），那是直传、
+  // 不是定义，把它算进来会让守卫对着正确的代码报错。
+  const table = tree.statements.find(
+    (node) =>
+      ts.isVariableStatement(node) &&
+      node.declarationList.declarations.some((d) => d.name.getText(tree) === "SEVERITY_STYLES"),
+  );
+  assert.ok(table, "SEVERITY_STYLES declaration not found");
+  const labelKeys = [];
+  const visit = (node) => {
+    if (ts.isPropertyAssignment(node) && node.name.getText(tree) === "labelKey") labelKeys.push(node.initializer);
+    ts.forEachChild(node, visit);
+  };
+  visit(table);
+
+  // 至少 6 个档（critical/high/medium/low/info/unknown）——数量太少说明结构变了，
+  // 这条守卫会空转通过，必须直接失败。
+  assert.equal(labelKeys.length, 6, `expected 6 labelKey entries, found ${labelKeys.length}`);
+
+  const registered = resources.en.translation;
+  for (const initializer of labelKeys) {
+    const text = initializer.getText(tree);
+    // 形式侧：必须是普通字符串字面量。模板字面量（反引号 / ${}）、拼接、变量引用、
+    // 属性访问一律不接受——它们都能在运行期算出正确的键，但静态检查看不见。
+    assert.ok(
+      ts.isStringLiteral(initializer),
+      `labelKey must be a plain string literal (not a template / concat / variable): ${text}`,
+    );
+    // 内容侧：字面量本身必须已注册，否则运行期会打出裸键。
+    assert.ok(registered[initializer.text], `labelKey points at an unregistered i18n key: ${text}`);
+    assert.match(initializer.text, /^knowledge\.severity\./, text);
+  }
+
+  // 六个档都要被覆盖到（缺一档会被 severity-bar.test.cjs 的 level 测试抓到，
+  // 这里再从「字面量集合」侧钉一次，避免 number 与内容脱节）。
+  assert.deepEqual(labelKeys.map((initializer) => initializer.text).sort(), [
+    "knowledge.severity.critical",
+    "knowledge.severity.high",
+    "knowledge.severity.info",
+    "knowledge.severity.low",
+    "knowledge.severity.medium",
+    "knowledge.severity.unknown",
+  ]);
 });
