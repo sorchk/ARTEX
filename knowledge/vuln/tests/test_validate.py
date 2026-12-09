@@ -683,5 +683,204 @@ class FixRound1Test(_TempPack):
         self.assertIn("b.two", cycles[0])
 
 
+# =====================================================================
+# 检查 27/28/29：覆盖文件内部结构、跨产品口径冲突、技术规则越界声明
+#
+# 这三项都是「同一个 id 只能有一个定义」的门禁：加载器（Go）对它们要么容忍、
+# 要么丢弃并跳过整个产品包，校验器必须在作者采纳之前就红。
+# =====================================================================
+
+# beta 对 net.tcp_open 的口径与 alpha（OVERRIDE_TCP_RENAMED_ALLOWED）不同。
+OVERRIDE_TCP_RENAMED_BETA = """\
+version: 1
+overrides:
+  - id: net.tcp_open
+    reason: beta 的端口开放口径不同，且已确认会影响 alpha
+    allow_cross_product: true
+capabilities:
+  - id: net.tcp_open
+    name: 端口开放（beta 口径）
+    category: network
+    scopes: [network]
+    implies: []
+    granted_by: 判定规则：sig_net_tcp_open
+    grants: 端口探测结论
+"""
+
+# 产品目录里的 signals.yaml 写了**别的产品**的 tech，且故意不写 name_patterns：
+# 越界声明必须排在 name_patterns 之前报出来，不能被「缺少 name_patterns」掩盖。
+SIGNALS_TECH_FOREIGN = """\
+version: 1
+techs:
+  - product: beta
+    grants:
+      - cap: net.tcp_open
+        scope: network
+"""
+
+# 同一个 tech，product 写成本产品（合法对照）。
+SIGNALS_TECH_OWN = """\
+version: 1
+techs:
+  - product: alpha
+    name_patterns: ["alpha-extra"]
+    grants:
+      - cap: net.tcp_open
+        scope: network
+"""
+
+
+class OverrideFileStructureTest(unittest.TestCase):
+    """检查 27：同一个覆盖文件里重复写同一个 id。"""
+
+    def setUp(self) -> None:
+        self.rep = validate.Report()
+        self.base = {"net.tcp_open": _cap("net.tcp_open", "端口开放")}
+
+    def test_duplicate_ids_in_one_override_file_rejected(self) -> None:
+        """同一个 id 出现两次 → 一条 error + 该产品包被拒绝。"""
+        over = {
+            "capabilities": [
+                _cap("alpha.dup", "第一次"),
+                _cap("alpha.dup", "第二次"),
+            ]
+        }
+
+        effective, ok = validate.merge_capabilities(self.base, "alpha", over, self.rep)
+
+        self.assertFalse(ok, "重复 id 必须让该产品包被拒绝")
+        self.assertEqual(len(self.rep.errors), 1, self.rep.errors)
+        self.assertIn("出现了多次", self.rep.errors[0])
+        self.assertIn("alpha.dup", self.rep.errors[0])
+        self.assertEqual(self.rep.counts["override_malformed"], 1)
+        self.assertEqual(effective, {})
+
+    def test_distinct_private_ids_pass(self) -> None:
+        """不同 id 的多条私有能力：照常放行（别把门守成见多就红）。"""
+        over = {
+            "capabilities": [
+                _cap("alpha.one", "一"),
+                _cap("alpha.two", "二"),
+            ]
+        }
+
+        effective, ok = validate.merge_capabilities(self.base, "alpha", over, self.rep)
+
+        self.assertTrue(ok, self.rep.errors)
+        self.assertEqual(self.rep.counts["override_malformed"], 0)
+        self.assertIn("alpha.one", effective)
+        self.assertIn("alpha.two", effective)
+
+
+class CrossProductConflictTest(_TempPack):
+    """检查 28：同一 id 被两个产品改成不同内容。"""
+
+    def _build(self, alpha_over: str, beta_over: str) -> Path:
+        self.write("capabilities.yaml", BASE_CAPS)
+        self.write("signals.yaml", BASE_SIGNALS)
+        self.write("alpha/capabilities.yaml", alpha_over)
+        self.write(
+            "alpha/playbook.yaml",
+            _playbook("alpha", "net.tcp_open", "alpha_entry", "CVE-2020-0001"),
+        )
+        self.write("alpha/vulns.jsonl", _vuln("alpha", "CVE-2020-0001", "alpha_entry") + "\n")
+        self.write("beta/capabilities.yaml", beta_over)
+        self.write(
+            "beta/playbook.yaml",
+            _playbook("beta", "net.tcp_open", "beta_entry", "CVE-2020-0002"),
+        )
+        self.write("beta/vulns.jsonl", _vuln("beta", "CVE-2020-0002", "beta_entry") + "\n")
+        return self.root
+
+    def test_conflicting_content_in_two_products_rejected(self) -> None:
+        """两个产品把 net.tcp_open 改成不同内容 → 每个产品各一条 error。"""
+        root = self._build(OVERRIDE_TCP_RENAMED_ALLOWED, OVERRIDE_TCP_RENAMED_BETA)
+
+        rep = validate.validate_pack(root)
+
+        self.assertEqual(rep.counts["override_cross_product"], 2, rep.errors)
+        self.assertTrue(
+            any(e.startswith("alpha/capabilities.yaml#net.tcp_open") for e in rep.errors),
+            rep.errors,
+        )
+        self.assertTrue(
+            any(e.startswith("beta/capabilities.yaml#net.tcp_open") for e in rep.errors),
+            rep.errors,
+        )
+        # allow_cross_product 只豁免检查 23，不能豁免口径冲突
+        self.assertTrue(
+            any("allow_cross_product 也不能豁免" in e for e in rep.errors),
+            rep.errors,
+        )
+        self.assertEqual(rep.counts["override_impact"], 0, "影响面已声明放行，不应再报")
+
+    def test_identical_override_in_two_products_allowed(self) -> None:
+        """两个产品改成完全相同的内容 → 没有二义性，不报。"""
+        root = self._build(OVERRIDE_TCP_RENAMED_ALLOWED, OVERRIDE_TCP_RENAMED_ALLOWED)
+
+        rep = validate.validate_pack(root)
+
+        self.assertEqual(rep.counts["override_cross_product"], 0, rep.errors)
+        self.assertEqual(rep.errors, [])
+
+    def test_single_product_override_not_a_conflict(self) -> None:
+        """只有一个产品改基线条目 → 不算跨产品冲突（检查 23 已放行）。"""
+        self.write("capabilities.yaml", BASE_CAPS)
+        self.write("signals.yaml", BASE_SIGNALS)
+        self.write("alpha/capabilities.yaml", OVERRIDE_TCP_RENAMED_ALLOWED)
+        self.write(
+            "alpha/playbook.yaml",
+            _playbook("alpha", "net.tcp_open", "alpha_entry", "CVE-2020-0001"),
+        )
+        self.write("alpha/vulns.jsonl", _vuln("alpha", "CVE-2020-0001", "alpha_entry") + "\n")
+
+        rep = validate.validate_pack(self.root)
+
+        self.assertEqual(rep.counts["override_cross_product"], 0, rep.errors)
+
+
+class ForeignTechRuleTest(_TempPack):
+    """检查 29：产品目录的 signals.yaml 写了别的产品的 tech。"""
+
+    def _build(self, product_signals: str) -> Path:
+        self.write("capabilities.yaml", BASE_CAPS)
+        self.write("signals.yaml", BASE_SIGNALS)
+        self.write("alpha/signals.yaml", product_signals)
+        self.write(
+            "alpha/playbook.yaml",
+            _playbook("alpha", "net.tcp_open", "alpha_entry", "CVE-2020-0001"),
+        )
+        self.write("alpha/vulns.jsonl", _vuln("alpha", "CVE-2020-0001", "alpha_entry") + "\n")
+        return self.root
+
+    def test_foreign_product_tech_rejected(self) -> None:
+        """alpha/signals.yaml 里写 product: beta → error，且不被 name_patterns 掩盖。"""
+        root = self._build(SIGNALS_TECH_FOREIGN)
+
+        rep = validate.validate_pack(root)
+
+        sig_errors = [e for e in rep.errors if "signals.yaml" in e]
+        self.assertEqual(len(sig_errors), 1, rep.errors)
+        self.assertIn("tech 只能由属主产品自己覆盖", sig_errors[0])
+        self.assertIn("beta", sig_errors[0])
+        self.assertNotIn(
+            "name_patterns",
+            sig_errors[0],
+            "越界声明必须排在字段检查之前，否则真错因被掩盖（fixture 18b 的历史坑）",
+        )
+        self.assertEqual(rep.counts["override_undeclared"], 1)
+
+    def test_own_product_tech_accepted(self) -> None:
+        """product 写成本产品 → 合法，不报越界。"""
+        root = self._build(SIGNALS_TECH_OWN)
+
+        rep = validate.validate_pack(root)
+
+        self.assertFalse(
+            [e for e in rep.errors if "tech 只能由属主产品自己覆盖" in e], rep.errors
+        )
+        self.assertEqual(rep.counts["override_undeclared"], 0, rep.errors)
+
+
 if __name__ == "__main__":
     unittest.main()

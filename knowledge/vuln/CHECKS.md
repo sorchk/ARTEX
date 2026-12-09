@@ -21,8 +21,9 @@
 | 20 | 区间重叠与开闭区间混用 | error / warn | playbooks × vulns |
 | 21 | `probe_group` 引用必须存在 | error | playbooks |
 
-分层布局（`<product>/playbook.yaml` 存在即自动启用，判定规则见 §11）另有 **5 项**（编号 22–26），
-只在分层模式下生效。老布局（`--layout legacy`）**不跑**这五项，输出与引入分层支持之前逐字节一致。
+分层布局（`<product>/playbook.yaml` 存在即自动启用，判定规则见 §11）另有 **8 项**（编号 22–29，
+27–29 是「同一个 id 只能有一个定义」的门禁），只在分层模式下生效。老布局（`--layout legacy`）
+**不跑**这八项，输出与引入分层支持之前逐字节一致。
 
 | 编号 | 检查 | 级别 | 数据来源 |
 |---|---|---|---|
@@ -31,6 +32,9 @@
 | 24 | 私有能力跨产品引用 | error | 各产品有效词表 × 各产品 playbook / signals |
 | 25 | 产品身份唯一口径（产品目录名 == playbook 的 `product` 字段） | error | `<product>/playbook.yaml` × 产品目录名 |
 | 26 | entry 证据字段（`sources`） | error / warn | `<product>/playbook.yaml` 的 `entries[].sources` |
+| 27 | 覆盖文件内部结构（同一文件里重复 id） | error | `<product>/capabilities.yaml` 的 `capabilities[]` |
+| 28 | 跨产品口径冲突（同一 id 被两个产品改成不同内容） | error | 各产品 `capabilities.yaml` × 基线词表 |
+| 29 | 技术规则越界声明（`<product>/signals.yaml` 里写别的产品的 tech） | error | `<product>/signals.yaml` 的 `techs[]` × 目录名 |
 
 `--strict` 把 warn 升级为 error。**阶段 0 验收线是「零 error」**，warn 允许存在但每条都要有解释。
 
@@ -288,7 +292,7 @@ crypto.hash_crackable → 哈希 / hash / md5 / sha1
 ## 10. 校验器实现约定
 
 - 新检查编号 14–21，函数名 `check_grant_sources` / `check_entry_preconditions` / `check_exclude_present` / `check_negative_guard` / `check_version_pattern` / `check_grants_support` / `check_version_ranges` / `check_probe_group`。
-- 分层布局的检查 22–24 由 `merge_capabilities` / `check_overrides` / `product_effective_table` / `validate_pack` 承担（见 §11–§13）。检查 26 由 `check_entry_sources` 承担（见 §15）。
+- 分层布局的检查 22–24 由 `merge_capabilities` / `check_overrides` / `product_effective_table` / `validate_pack` 承担（见 §11–§13）。检查 26 由 `check_entry_sources` 承担（见 §15）。检查 27 由 `merge_capabilities` 承担、检查 28 由 `check_cross_product_conflicts` 承担、检查 29 由 `check_signals` 承担（见 §16–§18）。
 - 每条检查独立函数，统一签名 `(path_or_obj, rep, ...) -> None`，通过 `rep.error(where, msg)` / `rep.warn(where, msg)` 报告。
 - 报错位置（`where`）必须能定位到具体文件与键路径，例如 `signals.yaml:caps[sig_svc_admin_console].exclude`。
   分层模式下 `where` 用相对 PACK_ROOT（或 `--base`）的路径，例如 `alpha/playbook.yaml#entries[0]`、
@@ -297,6 +301,7 @@ crypto.hash_crackable → 哈希 / hash / md5 / sha1
 - 汇总输出末尾追加一行：「授予来源缺失 N 条 / 前置悬空 N 条 / 前置循环（仅直接循环）N 条 / 缺 exclude N 条 / 否定守卫不足 N 条 / 版本正则两段 N 条 / grants 无支撑 N 条 / 区间问题 N 条 / probe_group 失效 N 条」。前置循环计数为 0 时额外打印一条提示，说明检查 15 只能抓直接循环（见 §2 能力边界）。
 - 分层模式在上一行之后再追加一行：「覆盖未声明 N 条 / 覆盖影响面 N 条 / 私有能力跨产品 N 条」。老布局不打印这一行，保证 `--layout legacy` 的输出逐字节不变。
 - 分层模式再追加一行：「证据不足（检查 26） N 条」（见 §15）。老布局不打印这一行。
+- 分层模式的 22–24 汇总行继续往右追加：「覆盖结构无效 N 条 / 跨产品口径冲突 N 条」（检查 27/28，见 §16–§17）；检查 29 沿用 `override_undeclared` 计数键，不单列。
 - `playbook_entry` 必须同时接受字符串与字符串数组（见 §9）。
 - **不改动**既有 13 项检查的语义与编号。
 
@@ -540,3 +545,75 @@ entries:
 **级别**：规则 1–4 为 **error**，规则 5 为 **warn**。
 **计数键**：`missing_evidence` —— **每条 entry 记一次**（一条 entry 里多个字段同时不合规也只记 1），
 用来回答「还差多少条证据没补」。
+
+---
+
+## 16. 检查 27：覆盖文件内部结构（同一文件里重复 id）
+
+**规则**：`<product>/capabilities.yaml` 的 `capabilities[]` 里，同一个 `id` **只能出现一次**。
+出现两次以上 → **error**（报错位置 `<product>/capabilities.yaml:capabilities[i]`，`i` 是重复出现的那一条），
+该产品包被拒绝。
+
+**为什么**：合并是「按出现顺序后者覆盖前者」，重复 id 实际只有最后一条生效。作者以为两条都在
+（比如先写一条 `scopes: [asset]`、再补一条 `scopes: [asset, host]`），采纳后才发现前一条早就没了 ——
+和「手滑漂移」一样属于「静默地变成另一张词表」，必须炸出来。
+
+**已由别处覆盖的两种结构错**（本检查不重复实现，见 §11 的六状态表与 `check_effective_capabilities`）：
+
+| 结构错 | 谁报 |
+|---|---|
+| `capabilities[i]` 缺 `id` | 检查 22 的合并（`能力条目缺少 id`） |
+| id 形状非法（不匹配 `^[a-z][a-z0-9]*\.[a-z0-9_]+$`） | `check_effective_capabilities` 的 `ID_RE` 校验 |
+
+**与加载器的分工**：Go 侧（`surface/packmerge.go` 的 `capabilityOverrideProblems`）对这三种结构错
+报 `override_malformed` issue，但**不改合并结果**（空 id 忽略、重复 id 后者胜、形状非法的条目照收）——
+加载器宁可容忍也不愿意替作者改数据；拦在门口是校验器与写回接口的事（`PUT .../files/capabilities.yaml`
+命中这三类内容直接 400）。
+
+**级别**：error。**计数键**：`override_malformed`。
+
+---
+
+## 17. 检查 28：跨产品口径冲突
+
+**规则**：同一个基线能力 id 被**两个以上产品**改成**不同内容**（逐字段比对口径见 §11）→ 每个冲突产品各报
+**一条 error**，报错位置 `<product>/capabilities.yaml#<id>`。
+
+- 只有一个产品改它 → 不报（正常覆盖，影响面由检查 23 管）。
+- 两个产品改成**完全相同**的内容 → 不报（没有二义性，等于共同口径）。
+- 合并已被拒绝的产品包不参与比较（检查 22 已经报过根因，别在坏包上叠错）。
+
+**为什么**：能力查表是**全局**的，一个 id 只能有一个定义。两个产品给出两种定义时，加载器无法选，
+只能把**这几个产品包一并作废**（Go 侧 `surface/packimpact.go` 的 `skipCrossProductConflicts`）。
+校验器不红的话，作者会拿着绿色报告采纳，然后发现活包里少了几个产品 —— 这正是分层设计要避免的
+「静默丢包」。
+
+**`allow_cross_product` 不能豁免本检查**：那个标志豁免的是检查 23（「我知道这一改会影响别的产品」）。
+这里的处境不是「影响面未知」，而是「同一个 id 有两个定义」，没有任何人能替作者选，
+只能让作者二选一。Go 侧同样**不看**这个标志，两侧口径一致是刻意为之。
+
+**与加载器的关系**：Go 侧报两条 `override_cross_product` issue 并把这两个产品包整体跳过；
+校验器只报错、不改数据。
+
+**级别**：error。**计数键**：`override_cross_product`。
+
+---
+
+## 18. 检查 29：技术规则越界声明
+
+**规则**：`<product>/signals.yaml` 的 `techs[]` 里，`product` 字段省略时按所属产品补齐（见 §13），
+但**显式写成别的产品** → **error**（报错位置 `<product>/signals.yaml#techs[i]`），
+该条 tech 规则被丢弃。
+
+基线 `signals.yaml`（`<pack_root>/signals.yaml`）没有归属产品，本来就是所有产品共用，
+**不跑本检查**：那里写 `product: <某产品>` 是正确写法。
+
+**为什么**：产品目录里的 signals 是「本产品的指纹」，写别人的产品名只有两种可能：抄错了，
+或者想让 A 产品的包去改 B 产品的指纹。两种都必须停下。加载器在编译该条规则**之前**就丢弃它
+（`surface/packsignal.go` 的 `mergeSignalOverrides`），所以两侧都会「这条规则不存在」。
+
+**报错顺序是语义**：本检查必须排在 `name_patterns` 等字段检查**之前**。否则一个「抄错产品名、
+又忘了写 `name_patterns`」的 tech 会被报成「缺少 name_patterns」，真正的错因（越界声明）被掩盖，
+作者照着提示补了 `name_patterns` 还是不生效。评审复现过一个真实 fixture 就是这么被掩盖的。
+
+**级别**：error。**计数键**：`override_undeclared`（与 Go 侧 `IssueOverrideUndeclared` 同名同类）。

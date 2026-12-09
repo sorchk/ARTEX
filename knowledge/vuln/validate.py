@@ -138,10 +138,12 @@ NEW_CHECK_COUNTERS = (
 # 分层布局新增（22–24）的计数键。老布局下恒为 0，也不进老布局的汇总行
 # （R2c：`--layout legacy` 的输出必须与加入分层支持之前逐字节一致）。
 LAYERED_CHECK_COUNTERS = (
-    "override_undeclared",  # 22 覆盖声明缺失
+    "override_undeclared",  # 22 覆盖声明缺失（也是 29 技术规则越界声明）
     "override_impact",  # 23 覆盖影响面
     "private_cap_shared",  # 24 私有能力跨产品引用
     "missing_evidence",  # 26 entry 证据字段（sources）证据不足
+    "override_malformed",  # 27 覆盖文件内部结构（同一文件里重复 id）
+    "override_cross_product",  # 28 跨产品口径冲突
 )
 
 # 检查 26：证据来源类型白名单。必须与 Go 侧 `EntrySource.Kind` 的取值同口径
@@ -489,6 +491,20 @@ def check_signals(
         product = tech.get("product") or default_product
         if not product:
             rep.error(where, "缺少 product")
+            continue
+        # 检查 29：产品目录里的 signals.yaml 只许写自己产品的 tech。这条必须排在
+        # 具体字段检查**之前** —— Go 侧 surface/packsignal.go 在编译规则前就
+        # continue，一个抄错产品名的 tech 在那边只会报「越界声明」；如果这里先报
+        # 「缺少 name_patterns」，真正的错因就被掩盖了（评审在 fixture 18b 撞到过）。
+        if default_product is not None and str(product).strip().lower() != str(
+            default_product
+        ).strip().lower():
+            rep.error(
+                where,
+                f"产品 {default_product} 的 signals.yaml 里出现了产品 {product} 的 tech 规则："
+                "tech 只能由属主产品自己覆盖（加载期会丢弃这条规则）",
+            )
+            rep.count("override_undeclared")
             continue
         products.add(product)
         if not tech.get("name_patterns"):
@@ -1845,6 +1861,18 @@ def merge_capabilities(
                 rep.error(where, "能力条目缺少 id")
                 ok = False
                 continue
+            if cid in file_ids:
+                # 检查 27：同一个覆盖文件里重复写同一个 id。后一条会静默盖掉前一条，
+                # 作者以为两条都在，实际只剩一条 —— 与 Go 侧同义（那边现在是
+                # override_malformed issue，只报告不改合并结果）。
+                rep.error(
+                    where,
+                    f"能力 id {cid} 在同一个覆盖文件里出现了多次；"
+                    "同一个 id 只能有一条定义（后一条会静默盖掉前一条）",
+                )
+                rep.count("override_malformed")
+                ok = False
+                continue
             file_ids.add(cid)
             base_cap = base.get(cid)
             if base_cap is None:
@@ -2031,6 +2059,51 @@ def _changed_override_entries(base: dict, over: dict) -> dict[str, dict]:
             continue
         changed[cid] = raw
     return changed
+
+
+def check_cross_product_conflicts(
+    base: dict, root: Path, products: list[str], merged_ok: set[str], rep: Report
+) -> None:
+    """检查 28：同一个 id 被两个以上产品改成不同内容。
+
+    与 Go 侧 surface/packimpact.go 的 `skipCrossProductConflicts` 同义，也是这条
+    规则唯一的实现口径：一条能力只能有一个定义，改出第二种口径时**这几个产品包
+    在加载期会被一并作废**。校验器不红，作者就会踩着绿色报告采纳，然后发现活包里
+    少了几个产品 —— 那正是 Task 11 要避免的事。
+
+    `allow_cross_product` **不能**豁免这一条：它豁免的是检查 23（覆盖会影响别的
+    产品，我知情），而这里的问题不是「影响面」，是「同一个 id 有两个定义」，没有
+    谁能替作者选，只能让作者二选一。Go 侧同样不看这个标志。
+    """
+    # id -> 产品 -> 覆盖条目（只算「真的改写了基线」的那些，与 Go 侧 changed 同义）
+    by_id: dict[str, dict[str, dict]] = {}
+    for product in products:
+        if product not in merged_ok:
+            continue  # 合并已被拒的产品包不参与：22 已经报过根因
+        over_path = root / product / "capabilities.yaml"
+        if not over_path.exists():
+            continue
+        for cid, entry in _changed_override_entries(
+            base, _read_yaml_quiet(over_path)
+        ).items():
+            by_id.setdefault(cid, {})[product] = entry
+
+    for cid in sorted(by_id):
+        owners = by_id[cid]
+        if len(owners) < 2:
+            continue
+        ordered = sorted(owners)
+        first = owners[ordered[0]]
+        if all(capability_content_equal(first, owners[p]) for p in ordered[1:]):
+            continue
+        for product in ordered:
+            others = "、".join(p for p in ordered if p != product)
+            rep.error(
+                f"{product}/capabilities.yaml#{cid}",
+                f"覆盖 {cid} 与产品 {others} 的覆盖内容不同：同一能力只能有一个口径，"
+                "加载期会把这几份产品包一并作废（allow_cross_product 也不能豁免这一条）",
+            )
+            rep.count("override_cross_product")
 
 
 def check_overrides(base: dict, product: str, over: dict, rep: Report) -> None:
@@ -2400,6 +2473,11 @@ def _validate_layered(root: Path, base_root: Path, strict: bool = False) -> Repo
         _LAYERED_CONTEXT = None
         _WHERE_ROOTS = ()
 
+    # ---- 检查 27/28：覆盖文件的内部结构 与 跨产品口径冲突 ----
+    # 27 的「重复 id」由 merge_capabilities 报（它才看得见文件里的重复）；
+    # 「空 id 条目」「id 形状非法」分别由检查 22 与 check_effective_capabilities 覆盖。
+    check_cross_product_conflicts(base_caps, root, products, merged_ok, rep)
+
     rep.totals = {
         "caps": len(global_caps),
         "playbooks": len(products),
@@ -2450,7 +2528,9 @@ def _print_report(rep: Report, layered: bool) -> None:
     if layered:
         print(
             f"覆盖未声明 {c['override_undeclared']} 条 / 覆盖影响面 {c['override_impact']} 条 / "
-            f"私有能力跨产品 {c['private_cap_shared']} 条"
+            f"私有能力跨产品 {c['private_cap_shared']} 条 / "
+            f"覆盖结构无效 {c['override_malformed']} 条 / "
+            f"跨产品口径冲突 {c['override_cross_product']} 条"
         )
         print(f"证据不足（检查 26） {c['missing_evidence']} 条")
     if c["precond_cycle"] == 0:
