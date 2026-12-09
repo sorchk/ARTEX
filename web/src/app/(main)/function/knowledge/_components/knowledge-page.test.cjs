@@ -34,6 +34,18 @@ const pageState = {
   cursor: 0,
   loadCallback: null,
   api: { knowledgeOverview: () => Promise.reject(new Error("api stub not configured")) },
+  // mode: "manual" = 老用法（测试显式调 loadCallback，useEffect 不执行）；
+  //       "mount"  = 新用法（useEffect 真实执行，由 mountPage 驱动挂载循环）。
+  mode: "manual",
+  // useCallback 的引用缓存（按声明下标）：deps 不变时必须返回同一个引用，否则
+  // useEffect(..., [load]) 会每帧重跑，自动取数的调用次数就不对了。
+  callbacks: [],
+  callbackCursor: 0,
+  // mount 模式下的一次渲染收集到的 effects，以及上一次提交（用于 deps 比较 + cleanup）。
+  pending: [],
+  committed: [],
+  dirty: false,
+  renders: 0,
 };
 
 // 与 screen-pages.test.cjs 同一套转译装载：`@/` → src/，相对路径递归，
@@ -166,10 +178,16 @@ async function useLanguage(language) {
 // 忠实还原「catch 时固化文案」时整套渲染测试仍然全绿，因为固化发生在我们从不
 // 执行的那段代码里。所以这里把真实的 page.tsx 装进来，喂状态、跑它的 load()。
 //
+// 两种驱动模式：
+//   - manual（默认，上一轮的行为）：useEffect 不跑，测试显式调 load 回调。用于
+//     「只关心 catch 产出了什么」的用例，时序完全可控。
+//   - mount（R36）：useEffect **真实执行**（按 deps 语义 + cleanup），配合 mountPage
+//     的挂载循环把「渲染 → 提交 effect → setState 触发重渲染」跑完。自动取数接线
+//     （page.tsx 的 useEffect(() => load(), [load])）只在这条路径上被覆盖。
+//
 // 做法：给 page.tsx 单独挂一个 react 垫片，useState 落到可写的槽位数组上
 // （槽位下标就是 page.tsx 里 useState 的声明顺序：0=overview、1=loading、2=error），
-// useCallback 把 load 引用交出来，useEffect 不执行（测试自己决定何时调 load）。
-// 垫片是**渲染期**读 pageState 的，所以装载顺序无关。
+// useCallback 把 load 引用交出来。垫片是**渲染期**读 pageState 的，所以装载顺序无关。
 function installPageHarness() {
   pageReactShim = {
     ...React,
@@ -182,15 +200,32 @@ function installPageHarness() {
         pageState.slots[index],
         (next) => {
           pageState.slots[index] = typeof next === "function" ? next(pageState.slots[index]) : next;
+          // 真实 React 的 setState 会触发重渲染；垫片没有调度器，只打脏标，由
+          // mountPage 的循环来消费（否则取数完成后的 6 卡永远渲染不出来）。
+          pageState.dirty = true;
         },
       ];
     },
-    useCallback(fn) {
+    useCallback(fn, deps) {
+      // 语义必须与 React 一致：deps 不变就复用上一次的函数**引用**。
+      // 否则每帧都返回新引用 → `useEffect(..., [load])` 每帧都重跑 → 自动取数
+      // 被调用 N 次。垫片若在这里"宽容"（总返回新函数），测出来的接线就是错的。
+      // 下标游标与 useState 同构：每次渲染由 renderPage() 归零。
+      const slot = pageState.callbackCursor++;
+      const previous = pageState.callbacks[slot];
+      if (previous && sameDeps(previous.deps, deps)) return previous.fn;
+      const entry = { fn, deps };
+      pageState.callbacks[slot] = entry;
       pageState.loadCallback = fn;
       return fn;
     },
-    useEffect() {
-      // 不自动跑：测试要显式控制「装载 → 触发 load → 等 promise settle」的时序。
+    useEffect(effect, deps) {
+      // manual 模式：不执行，测试自己决定何时调 load（上一轮的行为，保持兼容）。
+      // mount 模式：把 (effect, deps) 收集起来，交给 mountPage 在提交阶段执行——
+      // 自动取数接线（page.tsx 的 useEffect(() => load(), [load])）只有真跑 effect
+      // 才算被覆盖；垫子空实现的话，删掉那段 useEffect 也全绿（复审 Minor-1）。
+      if (pageState.mode !== "mount") return;
+      pageState.pending.push({ effect, deps });
     },
   };
   moduleStubs.set("@/lib/api", { api: { knowledgeOverview: (...args) => pageState.api.knowledgeOverview(...args) } });
@@ -205,11 +240,14 @@ const KnowledgePage = load(pageUrl).default;
 function resetPage() {
   pageState.slots = [];
   pageState.cursor = 0;
+  pageState.callbacks = [];
+  pageState.callbackCursor = 0;
   pageState.loadCallback = null;
 }
 // 渲染一次真实 page.tsx：顺带把 load 引用捕获出来（首次渲染时 useCallback 会跑）。
 function renderPage() {
   pageState.cursor = 0;
+  pageState.callbackCursor = 0;
   return renderToStaticMarkup(React.createElement(I18nextProvider, { i18n }, React.createElement(KnowledgePage)));
 }
 // 触发生产位置的 load()，并把 API 结果/错误灌进去。返回 promise 供 await。
@@ -227,6 +265,69 @@ async function runLoad(outcome) {
 // 页面当前的 error 槽位（page.tsx 里 useState 的第 3 个：0=overview 1=loading 2=error）。
 function pageErrorSlot() {
   return pageState.slots[2];
+}
+
+// ─────────────── R36：真挂载，让 useEffect 真实执行 ───────────────
+//
+// renderToStaticMarkup 是纯 SSR，不跑 effect；上一轮的垫片又把 useEffect 做成空实现，
+// 于是 page.tsx 的 `useEffect(() => load(), [load])` 这条**自动取数接线**零覆盖
+// （删掉它整套测试仍全绿，复审 Minor-1）。
+//
+// 这里用一个最小的挂载循环补上：每次「渲染 → 收集 effects → 按 deps 语义提交」
+// 是一轮；setState 打脏标后若状态变了就再来一轮。deps 用 Object.is 逐项比较
+// （与 React 的浅比较一致），依赖没变就不重跑 effect——`[load]` 里 load 来自
+// useCallback，是稳定引用，所以正常情况下它全程只跑一次。
+//
+// 不引新依赖：循环、deps 比较、cleanup 都是十几行手写逻辑，渲染仍用已有的
+// react-dom/server（每个"帧"就是把当前槽位渲染成 HTML 字符串）。
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function sameDeps(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  return a.every((value, index) => Object.is(value, b[index]));
+}
+async function mountPage() {
+  pageState.mode = "mount";
+  pageState.pending = [];
+  pageState.committed = [];
+  pageState.dirty = false;
+  pageState.renders = 0;
+  try {
+    // 首帧：渲染并提交 useEffect（生产接线在这里被触发）。
+    let html = renderPage();
+    pageState.renders++;
+    pageState.committed = pageState.pending;
+    pageState.pending = [];
+    for (const entry of pageState.committed) entry.cleanup = entry.effect();
+
+    // 后续帧：等 promise 链 flush，setState 打脏标 → 重渲染 → 重跑变化的 effect。
+    // 上限 6 帧足够走完 load 的 then/finally 与错误分支；超限直接失败，避免死循环。
+    for (let frame = 0; frame < 6; frame++) {
+      await sleep(0);
+      if (!pageState.dirty) break;
+      pageState.dirty = false;
+      html = renderPage();
+      pageState.renders++;
+      const next = pageState.pending;
+      pageState.pending = [];
+      for (let i = 0; i < next.length; i++) {
+        const previous = pageState.committed[i];
+        if (previous && sameDeps(previous.deps, next[i].deps)) {
+          next[i].cleanup = previous.cleanup; // 依赖没变：跳过，沿用上一轮的 cleanup
+          continue;
+        }
+        if (previous?.cleanup) previous.cleanup();
+        next[i].cleanup = next[i].effect();
+      }
+      pageState.committed = next;
+    }
+    return html;
+  } finally {
+    // 卸载：跑所有 cleanup，并把模式还原成 manual，避免影响其它用例。
+    for (const entry of pageState.committed) {
+      if (entry?.cleanup) entry.cleanup();
+    }
+    pageState.mode = "manual";
+  }
 }
 
 test("a loaded overview renders six stat cards carrying their own values", async () => {
@@ -341,7 +442,12 @@ test("a not-installed 503 renders the not-installed branch instead of a load fai
   });
   const lookalikeText = visible(lookalike);
   assert.match(lookalikeText, /Could not load the knowledge pack/, lookalikeText);
-  assert.doesNotMatch(lookalikeText, /Knowledge pack is not installed$/, lookalikeText);
+  // 原来这里有一条 `doesNotMatch(/Knowledge pack is not installed$/)`——对 visible()
+  // 的输出恒真（末尾是 Retry，`$` 锚点永远不落在句末），是空转断言，复审 Minor-3。
+  // 换成真正有负荷的判据：未安装分支独有的说明文案不得出现（它只在那条分支渲染，
+  // 失败分支里没有），以及 destructive 告警的类名必须在。
+  assert.doesNotMatch(lookalikeText, /no knowledge pack directory configured/, lookalikeText);
+  assert.match(lookalike, /text-destructive/);
   assert.equal(statCards(lookalike).length, 0);
 });
 
@@ -481,6 +587,82 @@ test("the page renders language-dependent error text from the same error object"
   assert.doesNotMatch(chinese, /Could not load/, chinese);
   // 同一个 error 对象、两次渲染，error 槽位的引用没被替换过。
   assert.equal(pageErrorSlot().err, err);
+});
+
+test("a lookalike message behind HTTP 500 is not treated as not-installed on the real catch path", async () => {
+  // R37 / 复审 Minor-2：上一轮的 500-lookalike 分歧点是**直接给 KnowledgeView 喂
+  // props** 的，于是把 notInstalled 的判定挪进 page.tsx 的 catch 或 toLoadError 里
+  // 改坏（改成「映射后文案 == 未安装文案」）仍然全绿。
+  //
+  // 这里让同一种输入走**真实 catch**（page.tsx catch → toLoadError），生产位置的
+  // 判据才真正被覆盖：状态码判据 = 500 不是未安装（正确）；文案反判 = 原文恰是
+  // 未安装文案 ⇒ 误判成未安装（错）。两者在输出上可区分。
+  resetPage();
+  const lookalikeErr = apiError(500, "Knowledge pack is not installed");
+  await runLoad(lookalikeErr);
+
+  // ① 生产位置的结构断言：notInstalled 必须是 false，且 err 仍是原始引用。
+  const slot = pageErrorSlot();
+  assert.ok(slot, "page.tsx must store a load error");
+  assert.equal(slot.err, lookalikeErr);
+  assert.equal(slot.notInstalled, false, "HTTP 500 must never be classified as not-installed");
+
+  // ② 渲染断言：页面走「加载失败」分支，不是「未安装」分支。
+  await useLanguage("en");
+  const text = visible(renderPage());
+  assert.ok(text.includes("Could not load the knowledge pack: Knowledge pack is not installed"), text);
+  // 两个分支都能在文本里出现「Knowledge pack is not installed」这几个字（失败分支
+  // 是把它当服务端原文透传出来的），所以不能拿它做区分。真正的分支标志是未安装
+  // 分支独有的说明文案 knowledge.empty.description——它只在那条分支渲染。
+  assert.doesNotMatch(text, /no knowledge pack directory configured/, text);
+  assert.equal(statCards(text).length, 0);
+});
+
+test("mounting the page fetches once via useEffect and renders the six cards", async () => {
+  // R36 / 复审 Minor-1：page.tsx 的 `useEffect(() => load(), [load])` 是**自动取数
+  // 接线**。上一轮垫片的 useEffect 是空实现、测试手动调 load 回调，于是删掉那段
+  // useEffect 整套测试仍全绿。这里真挂载：让 effect 执行、等 promise settle、
+  // 消费 setState 触发的重渲染，最后断言「挂载即取数」且取数完成后出 6 张卡。
+  resetPage();
+  await useLanguage("en");
+
+  let calls = 0;
+  pageState.api = {
+    knowledgeOverview: () => {
+      calls++;
+      return Promise.resolve(overviewFixture());
+    },
+  };
+
+  // 首帧断言：此时还没有任何 effect 跑过，页面处于 loading 态（题目里「首次渲染
+  // 出现 loading 态」）。注意不能用 mountPage（它跑完循环才返回），所以手工走首帧。
+  const firstFrame = visible(renderPage());
+  assert.match(firstFrame, /Loading the knowledge pack/, firstFrame);
+  assert.equal(calls, 0, "no fetch may happen before the effect runs");
+  assert.equal(statCards(renderPage()).length, 0, "loading state must not render stat cards");
+
+  // 真挂载：渲染 → 提交 useEffect → 等 promise → setState → 重渲染。
+  resetPage();
+  const html = await mountPage();
+
+  // 自动取数：恰好调用 1 次（useEffect 的 deps 是 [load]，load 来自 useCallback，
+  // 引用稳定，所以不该重复触发；多帧重渲染也不能让它再调一次）。
+  assert.equal(calls, 1, `api.knowledgeOverview must be called exactly once, got ${calls}`);
+  // 取数完成后渲染 6 张统计卡 + 严重度卡，且不再有 loading 文案。
+  const cards = statCards(html);
+  assert.equal(cards.length, 6, cards.map((card) => card.label).join(" | "));
+  assert.deepEqual(
+    cards.map((card) => [card.label, card.value]),
+    [
+      ["Knowledge packs", "3"],
+      ["Exploit surfaces", "1234"],
+      ["Capability entries", "4321"],
+      ["Signal rules", "77"],
+      ["CVE snapshots", "55"],
+      ["Covered tech stacks", "12"],
+    ],
+  );
+  assert.doesNotMatch(visible(html), /Loading the knowledge pack/, visible(html));
 });
 
 test("the severity bar renders badges, segments and the shared denominator", async () => {
