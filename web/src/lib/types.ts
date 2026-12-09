@@ -2445,6 +2445,8 @@ export interface KnowledgeDraft {
   id: string;
   product: string;
   conversation_id: string;
+  // 后端只在 editing/validated/adopted 三态间流转；`discarded` 是历史遗留的
+  // CHECK 值（db/schema.sql 的 CHECK 允许它），但丢弃草稿是删行，从不写入。
   status: "editing" | "validated" | "adopted";
   dir: string;
   validation: string;

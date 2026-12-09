@@ -5,6 +5,7 @@
 //
 // 两条口径（与 knowledge/vuln/PLAN-B-frontend.md「错误处理口径」一致）：
 //   - 503 ⇒ 知识包未安装 ⇒ `knowledge.notInstalled`（不能当成「0 个产品」的空数据）；
+//     排除法：原文含「未找到校验器」或「数据库未启用」时属另外两种 503，透传原文；
 //   - 其它已知的后端原文 ⇒ 映射到对应的 i18n 键；映射不到 ⇒ 透传服务端原文
 //     （沿用 `web/src/i18n/errors.ts` 的 `localizedError` 兜底惯例）。
 //
@@ -99,10 +100,21 @@ export function knowledgeError(err: unknown, t: KnowledgeTranslate | TFunction):
   // 个参数可以是 defaultValue 字符串），所以这里统一按 KnowledgeTranslate 调用。
   const translate = t as KnowledgeTranslate;
   const status = errorStatus(err);
-  // 503 = 后端没装知识包。这是一个明确的状态，不是「空数据」。
-  if (status === 503) return translate("knowledge.notInstalled");
-
   const text = errorText(err);
+  // 503 = 后端没装知识包。这是一个明确的状态，不是「空数据」。
+  //
+  // 但后端有三种语义不同的 503：
+  //   - 「未安装知识包」⇒ 真的没装；
+  //   - 「未找到校验器：…」⇒ 装了包但校验器不可用；
+  //   - 「数据库未启用」⇒ 与知识包无关。
+  // 所以用排除法：除后两种外，所有 503 都判「未安装知识包」。
+  // 响应体不是 JSON 时 http() 的兜底文案（GET /knowledge/overview: 503）
+  // 也落在这个分支里。
+  if (status === 503) {
+    if (text.includes("未找到校验器") || text.includes("数据库未启用")) return text;
+    return translate("knowledge.notInstalled");
+  }
+
   const key = matchKnownError(status, text);
   if (key) return translateOrRaw(translate, key, text);
 

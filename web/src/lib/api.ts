@@ -68,11 +68,13 @@ import type {
   JudgeUsage,
   KnowledgeComparison,
   KnowledgeDraft,
+  KnowledgeEntry,
   KnowledgeIssue,
   KnowledgeOverview,
   KnowledgePack,
   KnowledgePacks,
   KnowledgeValidationResult,
+  KnowledgeVuln,
   KnowledgeWindowMetrics,
   LLMPoolStatus,
   LLMProfile,
@@ -383,6 +385,16 @@ const del = <T>(p: string, body?: unknown) =>
 // Go serializes nil slices as JSON null — coerce to [].
 const arr = <T>(x: T[] | null | undefined): T[] => x ?? [];
 
+// mapValues 把 map 里的每个值都过一遍 arr()：后端可能给某个键吐 null 值
+// （例如 server/knowledge_packs.go 的 `append([]string(nil), list...)` 在列表为空时
+// 得到 nil slice ⇒ JSON null），页面渲染 .map() 会崩。
+const mapValues = <K extends string, V>(m: Record<K, V[] | null> | null | undefined): Record<K, V[]> => {
+  if (!m) return {} as Record<K, V[]>;
+  const out = {} as Record<K, V[]>;
+  for (const key of Object.keys(m) as K[]) out[key] = arr(m[key]);
+  return out;
+};
+
 // 知识包实战度量的零值窗口。后端在拿不到度量时可能整体吐 null，
 // 页面访问 overview.metrics.window_7d 会直接崩，所以兜一个全 0 的窗口。
 const zeroKnowledgeWindow = (): KnowledgeWindowMetrics => ({
@@ -399,12 +411,31 @@ const zeroKnowledgeWindow = (): KnowledgeWindowMetrics => ({
 // 线上形状：集合字段可能被 Go 序列化成 null，归一化后才当知识包类型用。
 type RawKnowledgeOverview = Omit<KnowledgeOverview, "severity" | "overridden" | "issues" | "metrics"> & {
   severity: Record<string, number> | null;
-  overridden: Record<string, string[]> | null;
+  overridden: Record<string, string[] | null> | null;
   issues: KnowledgeIssue[] | null;
   metrics: KnowledgeOverview["metrics"] | null;
 };
 
 type RawKnowledgePacks = Omit<KnowledgePacks, "products"> & { products: KnowledgePack[] | null };
+
+// 单品明细的线上形状：集合字段可能被 Go 序列化成 null；
+// entry.cves / vuln.affected_versions 是「数据约定」（playbook 里省略键就会是 null）。
+type RawKnowledgeEntry = Omit<KnowledgeEntry, "cves"> & { cves: string[] | null };
+type RawKnowledgeVuln = Omit<KnowledgeVuln, "affected_versions"> & { affected_versions: string[] | null };
+type RawKnowledgePack = Omit<KnowledgePack, "entries" | "vulns" | "severity" | "overrides" | "issues"> & {
+  entries: RawKnowledgeEntry[] | null;
+  vulns: RawKnowledgeVuln[] | null;
+  severity: Record<string, number> | null;
+  overrides: string[] | null;
+  issues: KnowledgeIssue[] | null;
+};
+
+// 校验结果的线上形状：server/knowledge_validate.go 的 filterValidatorOutput 用 nil
+// 命名返回值，校验器没有输出 ERROR/WARN 行时线上是 {"errors":null,"warnings":null}。
+type RawKnowledgeValidationResult = Omit<KnowledgeValidationResult, "errors" | "warnings"> & {
+  errors: string[] | null;
+  warnings: string[] | null;
+};
 
 // Empty Go slices can arrive as null from older servers. Keep proxy-pool
 // consumers safe across initial load, import, and health-check refreshes.
@@ -2036,7 +2067,9 @@ export const api = {
     get<RawKnowledgeOverview>("/knowledge/overview").then((r) => ({
       ...r,
       severity: r.severity ?? {},
-      overridden: r.overridden ?? {},
+      // map 的「值」也可能是 null（后端 append([]string(nil), list...) 的结果），
+      // 所以每个值都要过 arr()。
+      overridden: mapValues(r.overridden),
       issues: arr(r.issues),
       metrics: r.metrics ?? { window_7d: zeroKnowledgeWindow(), window_30d: zeroKnowledgeWindow() },
     })),
@@ -2045,12 +2078,24 @@ export const api = {
       ...r,
       products: arr(r.products),
     })),
-  knowledgePack: (product: string) => get<KnowledgePack>(`/knowledge/packs/${encodeURIComponent(product)}`),
+  knowledgePack: (product: string) =>
+    get<RawKnowledgePack>(`/knowledge/packs/${encodeURIComponent(product)}`).then((r) => ({
+      ...r,
+      entries: arr(r.entries).map((e) => ({ ...e, cves: arr(e.cves) })),
+      vulns: arr(r.vulns).map((v) => ({ ...v, affected_versions: arr(v.affected_versions) })),
+      severity: r.severity ?? {},
+      overrides: arr(r.overrides),
+      issues: arr(r.issues),
+    })),
   knowledgeDrafts: () => get<KnowledgeDraft[] | null>("/knowledge/drafts").then((r) => arr(r)),
   knowledgeCreateDraft: (product: string, conversationId?: string) =>
     post<KnowledgeDraft>("/knowledge/drafts", { product, conversation_id: conversationId ?? "" }),
   knowledgeValidateDraft: (id: string) =>
-    post<KnowledgeValidationResult>(`/knowledge/drafts/${encodeURIComponent(id)}/validate`),
+    post<RawKnowledgeValidationResult>(`/knowledge/drafts/${encodeURIComponent(id)}/validate`).then((r) => ({
+      ...r,
+      errors: arr(r.errors),
+      warnings: arr(r.warnings),
+    })),
   knowledgeAdoptDraft: (id: string) =>
     post<{ adopted: boolean; backup: string }>(`/knowledge/drafts/${encodeURIComponent(id)}/adopt`),
   // 丢弃草稿后端返回 204 无响应体。
