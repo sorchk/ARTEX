@@ -69,6 +69,10 @@ func (s *Server) pgCreateCustomTool(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "http 工具必须提供参数 JSON Schema(不能留空)")
 		return
 	}
+	if err := checkNoShellCustomBinding(pg, req.Kind, req.Agents); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	if exist, _ := pg.GetTool(req.Key); exist != nil {
 		writeErr(w, 409, "该 key 已存在(内置或自定义工具)")
 		return
@@ -109,6 +113,10 @@ func (s *Server) pgUpdateCustomTool(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Kind == "http" && !hasSchemaProps(req.Schema) {
 		writeErr(w, 400, "http 工具必须提供参数 JSON Schema(不能留空)")
+		return
+	}
+	if err := checkNoShellCustomBinding(pg, req.Kind, req.Agents); err != nil {
+		writeErr(w, 400, err.Error())
 		return
 	}
 	if err := pg.UpdateCustomTool(&db.Tool{
@@ -343,6 +351,31 @@ func ensureSchema(raw json.RawMessage) map[string]any {
 }
 
 // ---------- command:渲染命令 → 复用 Bash 底层 run ----------
+
+// checkNoShellCustomBinding refuses to bind a command-executing custom tool
+// (kind command/script) to an agent flagged no_shell. Such an agent is barred
+// from running commands, so the binding can only be a misconfiguration — and
+// the runtime filter (server/assembly.go filterNoShellCommandTools) would
+// silently drop the tool anyway. Rejecting it up front tells the user why the
+// tool "doesn't work" for that agent.
+//
+// Agents that do not exist are skipped: an unknown agent key is not this
+// check's business (the tool simply is not bound to anybody yet).
+func checkNoShellCustomBinding(pg *db.DB, kind string, agents []string) error {
+	if kind != "command" && kind != "script" {
+		return nil
+	}
+	for _, key := range agents {
+		a, err := pg.GetAgentByKey(key)
+		if err != nil || a == nil {
+			continue
+		}
+		if a.NoShell {
+			return fmt.Errorf("agent %q 开启了 no_shell(不执行任何命令)，不能绑定 %s 类型的工具", key, kind)
+		}
+	}
+	return nil
+}
 
 func (s *Server) runCommandTool(ctx context.Context, execRaw json.RawMessage, params map[string]any, tc *actool.ToolContext) (actool.Result, error) {
 	var spec commandExec

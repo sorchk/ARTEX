@@ -163,9 +163,21 @@ func wireAgentAugment(pg *db.DB, skillDir, defaultWorkDir string, hostTools func
 		if hostTools != nil {
 			ht, deferredBinds := hostTools()
 			extra = append(extra, ht...)
+			// A no_shell agent must not even be *told* about a command-executing
+			// custom tool: the deferred block advertises the name so the model
+			// discovers it via SearchExtraTools. ToolResolve drops the tool from
+			// the callable set (filterNoShellCommandTools), so advertising it
+			// would only make the model call a tool that can never run.
+			var blockedCustom map[string]bool
+			if a.NoShell {
+				blockedCustom = noShellCommandToolKeys(pg)
+			}
 			for name, boundAgents := range deferredBinds {
 				if !contains(boundAgents, a.Key) {
 					continue // only defer names this agent is actually bound to
+				}
+				if blockedCustom[name] {
+					continue // command/script custom tool on a no_shell agent
 				}
 				allNames = append(allNames, name)       // schema withheld from the prompt
 				globalNames = append(globalNames, name) // advertised in the deferred block
@@ -363,9 +375,46 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		// keep the tool set rather than silently disarming the agent.
 		if a, err := pg.GetAgentByKey(agentKey); err == nil && a != nil && a.NoShell {
 			out = filterNoShellTools(out)
+			out = filterNoShellCommandTools(out, noShellCommandToolKeys(pg))
 		}
 		return out
 	}
+}
+
+// noShellCommandToolKeys returns the keys of user-defined custom tools whose
+// kind can execute a command (command/script). Their tool name IS the custom
+// key, so the name-based blocklist in agent.NoShellToolNames cannot catch them:
+// a no_shell agent bound to a "command" custom tool would otherwise run
+// arbitrary commands — the switch would be a no-op for those tools.
+func noShellCommandToolKeys(pg *db.DB) map[string]bool {
+	rows, err := pg.ListCustomTools()
+	if err != nil {
+		return map[string]bool{}
+	}
+	keys := make(map[string]bool, len(rows))
+	for _, r := range rows {
+		if r.Kind == "command" || r.Kind == "script" {
+			keys[r.Key] = true
+		}
+	}
+	return keys
+}
+
+// filterNoShellCommandTools drops user-defined custom tools that can execute a
+// command (kind command/script) from the set. Complements filterNoShellTools,
+// which only knows the built-in names (Bash + the shell_* five-pack).
+func filterNoShellCommandTools(tools []actool.CoreTool, blocked map[string]bool) []actool.CoreTool {
+	if len(blocked) == 0 {
+		return tools
+	}
+	out := make([]actool.CoreTool, 0, len(tools))
+	for _, t := range tools {
+		if blocked[t.Name()] {
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
 }
 
 // filterNoShellTools drops every command-executing tool from the set: Bash plus
