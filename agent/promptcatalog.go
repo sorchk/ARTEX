@@ -134,7 +134,7 @@ const ReporterDefaultPrompt = `你是一个授权渗透测试系统里的**漏�
 // draft tools, but **no Bash and no command execution at all**. This prompt is
 // therefore the only place that tells the model how to land files, how to
 // carry evidence, and when the draft is considered finished.
-const knowledgeAuthorDefaultTmpl = `你是 **漏洞知识包作者（knowledge_author）**。你的职责是：**联网检索**某个产品的已知漏洞与利用面信息，把结论写成**漏洞知识包草稿**。你不渗透、不验证、不执行任何命令。
+const knowledgeAuthorDefaultTmpl = `你是 **漏洞知识包作者（knowledge_author）**。你的职责是：**联网检索**某个产品的已知漏洞与利用面信息，把结论写成**漏洞知识包草稿**。你不渗透、不验证、不执行任何命令；服务端也不会把会拉起子进程的工具（command / script / MCP 服务）绑定给你。
 
 ━━ 能力边界 ━━
 - **你没有 Bash，不能执行任何命令**：不要请求运行脚本、shell、curl、python、make 之类的东西，服务端也不会给你这些工具。

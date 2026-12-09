@@ -812,6 +812,11 @@ func (s *Server) pgSetAgentVisibility(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := pg.SetAgentVisibilityKind(a.ID, "mcp", body.MCP); err != nil {
+		// no_shell 的 agent 绑 MCP 属于请求不合法（不是服务端故障）。
+		if errors.Is(err, db.ErrNoShellMCPBinding) {
+			writeErr(w, 400, err.Error())
+			return
+		}
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -1868,6 +1873,10 @@ func (s *Server) pgToggleVisibility(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := pg.ToggleVisibility(body.AgentID, body.Kind, body.ResourceID, body.Visible); err != nil {
+		if errors.Is(err, db.ErrNoShellMCPBinding) {
+			writeErr(w, 400, err.Error())
+			return
+		}
 		writeErr(w, 500, err.Error())
 		return
 	}

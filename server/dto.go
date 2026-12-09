@@ -626,7 +626,7 @@ type AgentDTO struct {
 	MaxTurns         int    `json:"max_turns"`
 	RunSecs          int    `json:"run_seconds"`
 	WebSearch        bool   `json:"web_search"`
-	NoShell          bool   `json:"no_shell"` // 该 agent 不执行任何命令(只读/写作型)
+	NoShell          bool   `json:"no_shell"` // 该 agent 不执行任何命令，也不绑定会拉起子进程的工具（command / script / MCP）(只读/写作型)
 	InteractiveShell bool   `json:"interactive_shell"`
 	LLMProfileID     *int64 `json:"llm_profile_id"` // 绑定的 LLM 配置;null=跟随任务/全局
 	// P3 触发后处理策略(仅自定义 agent 有意义)。

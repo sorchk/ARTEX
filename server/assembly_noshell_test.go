@@ -1,8 +1,12 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -276,4 +280,91 @@ func TestPlatformCustomToolRejectsNoShellAgentBinding(t *testing.T) {
 			t.Fatalf("stored custom tool %q must not be bound to the no_shell agent (agents=%v)", key, stored.Agents)
 		}
 	}
+}
+
+// TestVisibilityEndpointRejectsNoShellMCPBinding 守住 MCP 绑定这条**唯一**没被
+// no_shell 覆盖的工具通道，端到端（HTTP）：
+//
+// MCP 工具名是 mcp__*，不在 tools 表里、没有 kind、也匹配不上
+// agent.NoShellToolNames()——绑上就绕过装配层的一切过滤，连接时
+// server/mcpstdio.go 直接 exec.Command 拉起子进程。所以「不执行任何命令」的
+// agent 在**绑定层**就该被拒（400），而不是等运行时。
+//
+// 同时验证写接口的接线：门禁在 db 层，但状态码要由 handler 说清楚。
+func TestVisibilityEndpointRejectsNoShellMCPBinding(t *testing.T) {
+	s, pg := noshellAssemblyFixture(t)
+	h := s.Handler()
+	tok, err := signJWT(s.jwtKey)
+	if err != nil {
+		t.Fatalf("sign jwt: %v", err)
+	}
+	const mcpName = "noshell-probe-mcp"
+	pg.Exec(`DELETE FROM mcp_servers WHERE name = $1`, mcpName)
+	mid, err := pg.SaveMCP(&db.MCPServer{
+		Name: mcpName, Transport: "stdio", Command: "npx",
+		Args: json.RawMessage(`["m"]`), Env: json.RawMessage(`{}`), Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("create mcp server: %v", err)
+	}
+	t.Cleanup(func() { pg.Exec(`DELETE FROM mcp_servers WHERE id=$1`, mid) })
+
+	// 用一个自带 no_shell 的临时 agent：不依赖别的用例把 knowledge_author
+	// 的开关改回来了没有（同包测试会互相污染这个 flag）。
+	const agentKey = "noshell_mcp_probe"
+	pg.Exec(`DELETE FROM agent_visibility WHERE agent_id IN (SELECT id FROM agents WHERE key=$1)`, agentKey)
+	pg.Exec(`DELETE FROM agents WHERE key=$1 AND builtin=false`, agentKey)
+	a, err := pg.CreateAgent(agentKey, "no_shell+", "")
+	if err != nil {
+		t.Fatalf("create agent: %v", err)
+	}
+	t.Cleanup(func() {
+		pg.Exec(`DELETE FROM agent_visibility WHERE agent_id=$1`, a.ID)
+		pg.Exec(`DELETE FROM agents WHERE id=$1`, a.ID)
+	})
+	if err := pg.SetAgentNoShell(agentKey, true); err != nil {
+		t.Fatalf("set no_shell: %v", err)
+	}
+
+	body, _ := json.Marshal(map[string]any{"mcp": []int64{mid}})
+	r := httptest.NewRequest("PUT", "/api/agents/"+agentKey+"/visibility", bytes.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Authorization", "Bearer "+tok)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, r)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("no_shell agent 绑 MCP: code = %d, want 400 (%s)", rec.Code, rec.Body.String())
+	}
+	if ids, _ := pg.AgentVisible(a.ID, "mcp"); len(ids) != 0 {
+		t.Fatalf("被拒绝的请求仍然落了可见性行: %v", ids)
+	}
+
+	// 单点开关同样拦（/api/visibility/toggle）。
+	tbody, _ := json.Marshal(map[string]any{
+		"agent_id": fmt.Sprintf("%d", a.ID), "kind": "mcp", "resource_id": mid, "visible": true,
+	})
+	r = httptest.NewRequest("POST", "/api/visibility/toggle", bytes.NewReader(tbody))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Authorization", "Bearer "+tok)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, r)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("toggle mcp for no_shell agent: code = %d, want 400 (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 对照：正常 agent 仍然绑得上（别把功能一起关掉）。
+	if err := pg.ToggleVisibility(a2ID(t, pg, "worker"), "mcp", mid, true); err != nil {
+		t.Fatalf("normal agent must still bind mcp: %v", err)
+	}
+	t.Cleanup(func() { pg.Exec(`DELETE FROM agent_visibility WHERE resource_kind='mcp' AND resource_id=$1`, mid) })
+}
+
+// a2ID 取一个 agent 的 id（保持用例上方可读）。
+func a2ID(t *testing.T, pg *db.DB, key string) int64 {
+	t.Helper()
+	a, err := pg.GetAgentByKey(key)
+	if err != nil || a == nil {
+		t.Fatalf("agent %q missing: %v", key, err)
+	}
+	return a.ID
 }

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"strings"
 	"time"
 )
 
@@ -674,9 +676,56 @@ func (d *DB) SetAgentWebSearch(key string, on bool) error {
 
 // SetAgentNoShell toggles whether an agent is barred from executing commands
 // (只读/写作型 agent,如知识包作者:只联网检索 + 写知识包草稿,不跑任何命令)。
+// SetAgentNoShell toggles the 「不执行任何命令」 flag of one agent.
+//
+// 打开时不去拆掉已有的 MCP 绑定：这是运行中的配置，硬拆会让 agent 突然丢工具。
+// 但**必须**留下痕迹——no_shell 的 agent 还能看到 MCP 服务（每次连接都会拉起
+// 子进程）就是一个逃逸口，得让人在日志里看见并自己决定要不要解绑。
 func (d *DB) SetAgentNoShell(key string, on bool) error {
-	_, err := d.Exec(`UPDATE agents SET no_shell=$1 WHERE key=$2`, on, key)
-	return err
+	if _, err := d.Exec(`UPDATE agents SET no_shell=$1 WHERE key=$2`, on, key); err != nil {
+		return err
+	}
+	if on {
+		d.warnNoShellAgentWithMCP(key)
+	}
+	return nil
+}
+
+// warnNoShellAgentWithMCP 在 no_shell 被打开后，把该 agent 仍然看得见的 MCP
+// 服务名打到 WARN 日志里。查不出来只记一条，不返回错误（不能因为日志失败就
+// 让开关失效）。
+func (d *DB) warnNoShellAgentWithMCP(key string) {
+	a, err := d.GetAgentByKey(key)
+	if err != nil || a == nil {
+		log.Printf("WARN [no_shell] 无法为 agent %q 检查 MCP 绑定: %v", key, err)
+		return
+	}
+	ids, err := d.AgentVisible(a.ID, "mcp")
+	if err != nil {
+		log.Printf("WARN [no_shell] agent %q 的 MCP 可见性读取失败: %v", key, err)
+		return
+	}
+	if len(ids) == 0 {
+		return
+	}
+	names := make([]string, 0, len(ids))
+	for _, id := range ids {
+		names = append(names, fmt.Sprintf("%d", id))
+	}
+	if servers, serr := d.ListMCP(); serr == nil {
+		byID := map[int64]string{}
+		for _, sv := range servers {
+			byID[sv.ID] = sv.Name
+		}
+		for i, id := range ids {
+			if name, ok := byID[id]; ok {
+				names[i] = name
+			}
+		}
+	}
+	log.Printf("WARN [no_shell] agent %q 被设为「不执行任何命令」，但仍绑定了 %d 个 MCP 服务（%s）："+
+		"连接 MCP 会拉起子进程，请到 agent 设置里手动解绑",
+		key, len(ids), strings.Join(names, "、"))
 }
 
 // SetAgentInteractiveShell toggles whether an agent gets the interactive shell
@@ -1091,10 +1140,58 @@ func (d *DB) ResourceAgents(kind string, resourceID int64) ([]int64, error) {
 	return out, rows.Err()
 }
 
+// ErrNoShellMCPBinding 是「no_shell 的 agent 不许绑定 MCP 服务」的拒绝原因。
+//
+// MCP 工具名是 mcp__*，不在 tools 表里、没有 kind、也匹配不上
+// agent.NoShellToolNames() 的任何一项——只要绑上了就不受任何过滤，连接时
+// server/mcpstdio.go 直接 exec.Command 拉起子进程。「不执行任何命令」这句承诺
+// 要站得住，绑定这一关就必须堵死（放开＝配置面的一句话执行）。
+var ErrNoShellMCPBinding = errors.New("agent 开启了「不执行任何命令」，不能绑定 MCP 服务（连接 MCP 会拉起子进程）")
+
+// ensureMCPBindingAllowed 拦「给 no_shell 的 agent 绑 MCP」。
+//
+// 只在**开启**方向拦：清空（resourceIDs 为空 / toggle off）永远放行，否则一旦
+// 误开 no_shell 就再也解不掉了。
+func (d *DB) ensureMCPBindingAllowed(agentID int64, kind string) error {
+	if kind != "mcp" {
+		return nil
+	}
+	noShell, err := d.AgentNoShell(agentID)
+	if err != nil {
+		return err
+	}
+	if noShell {
+		return ErrNoShellMCPBinding
+	}
+	return nil
+}
+
+// AgentNoShell reports whether the agent with this id has 「不执行任何命令」 set.
+// A missing row is not an error (the write path reports the FK violation itself).
+func (d *DB) AgentNoShell(agentID int64) (bool, error) {
+	var noShell bool
+	err := d.QueryRow(`SELECT COALESCE(no_shell,false) FROM agents WHERE id=$1`, agentID).Scan(&noShell)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read agents.no_shell of %d: %w", agentID, err)
+	}
+	return noShell, nil
+}
+
 // SetAgentVisibilityKind replaces the full set of visible resources of a kind for
 // an agent (agent-side bulk write). Bidirectional with the resource-side view —
 // both read/write the same agent_visibility rows.
+//
+// kind="mcp" 且要写入非空集合时，先过 no_shell 门禁（见 ensureMCPBindingAllowed）：
+// 拒绝时**一行都不写**（含不清空原有行，免得"拒绝"顺手把用户的绑定删掉）。
 func (d *DB) SetAgentVisibilityKind(agentID int64, kind string, resourceIDs []int64) error {
+	if len(resourceIDs) > 0 {
+		if err := d.ensureMCPBindingAllowed(agentID, kind); err != nil {
+			return err
+		}
+	}
 	tx, err := d.Begin()
 	if err != nil {
 		return err
@@ -1115,6 +1212,9 @@ ON CONFLICT (agent_id,resource_kind,resource_id,mcp_tool_name) DO UPDATE SET ena
 // ToggleVisibility sets one (agent, kind, resource) visibility on/off (idempotent).
 func (d *DB) ToggleVisibility(agentID int64, kind string, resourceID int64, on bool) error {
 	if on {
+		if err := d.ensureMCPBindingAllowed(agentID, kind); err != nil {
+			return err
+		}
 		_, err := d.Exec(`INSERT INTO agent_visibility(agent_id,resource_kind,resource_id,enabled) VALUES ($1,$2,$3,true)
 ON CONFLICT (agent_id,resource_kind,resource_id,mcp_tool_name) DO UPDATE SET enabled=true`, agentID, kind, resourceID)
 		return err

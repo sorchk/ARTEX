@@ -222,7 +222,7 @@ var builtinAgents = []builtinAgent{
 	// 不覆盖新行、也不覆盖用户后续在 UI 上的手动调整。
 	{
 		key: "knowledge_author", name: "知识包作者", role: "assistant",
-		desc:      "联网检索产品漏洞与利用面信息，把结论写成知识包草稿；不执行任何命令。",
+		desc:      "联网检索产品漏洞与利用面信息，把结论写成知识包草稿；不执行任何命令，也不绑定会拉起子进程的工具（command / script / MCP）。",
 		webSearch: true,
 		noShell:   true,
 	},
