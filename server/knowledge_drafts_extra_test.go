@@ -594,3 +594,101 @@ func TestKnowledgeDraftCreateBadRequestCases(t *testing.T) {
 		t.Fatalf("300-char product name: status = %d, want 400 (body %s)", code, body)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// 复审 rr-task10-r1 遗留 Minor：判定路径与删除路径必须一致 / 请求体上限无覆盖
+// ---------------------------------------------------------------------------
+
+// TestKnowledgeDraftDiscardDeletesTheClassifiedPathNotTheRawOne 钉住
+// 「判 A 删 B」这条漏洞（复审 rr-task10-r1 的 Minor 1）。
+//
+// 攻击面：草稿行的 dir 存的是**原始字符串** `<root>/.drafts/link/../victim`，
+// 其中 `<root>/.drafts/link` 是指向包外 `<base>/elsewhere` 的符号链接。
+//   - 词法判定（filepath.Clean）把 `link/..` 折叠掉 ⇒ 得到 `<root>/.drafts/victim`，
+//     落在 `.drafts` 之下 ⇒ 判定 owned；
+//   - 但内核解析是**先解符号链接再处理 `..`** ⇒ 真实目标是 `<base>/victim`（包外）。
+//
+// 于是：判定说「在包内」，删除却打到了包外。
+// 修法：删除必须用**判定时用的那个路径**（绝对化 + 词法清理），不是原始字符串。
+//
+// 旧实现（`os.RemoveAll(dr.Dir)`）会删掉包外的 `<base>/victim` ⇒ 本用例变红。
+func TestKnowledgeDraftDiscardDeletesTheClassifiedPathNotTheRawOne(t *testing.T) {
+	pg := draftExtraPool(t)
+	h, tok, packRoot := draftTestEnv(t)
+
+	base := t.TempDir()
+	elsewhere := filepath.Join(base, "elsewhere")
+	if err := os.MkdirAll(elsewhere, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 包外的受害目录：内核会把 link/.. 解析到这里。
+	outsideVictim := filepath.Join(base, "victim")
+	if err := os.MkdirAll(outsideVictim, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outsideFile := filepath.Join(outsideVictim, "keep.txt")
+	if err := os.WriteFile(outsideFile, []byte("KEEP"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	draftsRoot := filepath.Join(packRoot, ".drafts")
+	if err := os.MkdirAll(draftsRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 包内的 victim —— 词法判定看到的就是它。
+	insideVictim := filepath.Join(draftsRoot, "victim")
+	if err := os.MkdirAll(insideVictim, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(draftsRoot, "link")
+	if err := os.Symlink(elsewhere, link); err != nil {
+		t.Skipf("当前环境不支持创建符号链接（%v），跳过", err)
+	}
+
+	// 原始路径：先解 link 再回退，内核落在包外。
+	// 注意必须用字符串拼接构造 —— filepath.Join 会先 Clean 掉 `link/..`，
+	// 那样就构不出「词法折叠与内核解析不一致」的路径了。
+	rawDir := draftsRoot + string(filepath.Separator) + "link" +
+		string(filepath.Separator) + ".." + string(filepath.Separator) + "victim"
+	draftInsertRow(t, pg, "outsideprobe-4", "outsideprobe", rawDir, time.Now())
+	t.Cleanup(func() {
+		pg.Exec(`DELETE FROM knowledge_drafts WHERE id LIKE 'outsideprobe-%'`)
+	})
+
+	code, body := draftDo(t, h, tok, "POST", "/api/knowledge/drafts/outsideprobe-4/discard", nil)
+	if code != 204 {
+		t.Fatalf("discard of a symlink-relative dir: status = %d, want 204 (body %s)", code, body)
+	}
+	// 关键断言：包外的受害目录**不得**被删。
+	if _, err := os.Stat(outsideFile); err != nil {
+		t.Fatalf("out-of-pack victim %q was deleted by discard: %v", outsideFile, err)
+	}
+	// 包内被判定 owned 的目录应当真的被删掉。
+	if _, err := os.Stat(insideVictim); !os.IsNotExist(err) {
+		t.Fatalf("in-pack draft dir %q should have been removed, stat err = %v", insideVictim, err)
+	}
+}
+
+// TestKnowledgeDraftCreateRejectsOversizeBody 钉住请求体上限（复审 rr-task10-r1
+// 的 Minor 4：8 KiB 上限此前零覆盖）。
+//
+// 超限的 body 必须被拒（4xx），且**不得**落库成草稿行。
+func TestKnowledgeDraftCreateRejectsOversizeBody(t *testing.T) {
+	pg := draftExtraPool(t)
+	h, tok, _ := draftTestEnv(t)
+
+	const oversizeProduct = "oversizeprobe"
+	before := draftCountRows(t, pg, oversizeProduct)
+
+	body := map[string]string{
+		"product":         oversizeProduct,
+		"conversation_id": strings.Repeat("x", 16*1024),
+	}
+	code, resp := draftDo(t, h, tok, "POST", "/api/knowledge/drafts", body)
+	if code < 400 || code > 499 {
+		t.Fatalf("oversize body: status = %d, want 4xx (body %s)", code, resp)
+	}
+	if after := draftCountRows(t, pg, oversizeProduct); after != before {
+		t.Fatalf("oversize body created %d draft row(s), want 0", after-before)
+	}
+}

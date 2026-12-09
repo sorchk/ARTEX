@@ -126,9 +126,8 @@ func draftIDFor(_ *db.DB, product string) (string, error) {
 
 // isUniqueViolationErr 判断 err 是否是主键/唯一键冲突（PostgreSQL SQLSTATE 23505）。
 //
-// 它用于「并发创建撞主键」的重试判定。注意 db 包里也有一份同名语义的
-// IsUniqueViolation；这里在 server 侧自带一份，避免 HTTP 层依赖 db 包的
-// 新增导出（下一轮可以把两份收敛成一处）。
+// 它用于「并发创建撞主键」的重试判定。db 包里**没有**同名导出，这里是
+// 全仓唯一的一份（`grep 'func IsUniqueViolation' db/*.go` 无命中）。
 func isUniqueViolationErr(err error) bool {
 	if err == nil {
 		return false
@@ -282,6 +281,17 @@ const (
 //   - <包外>/.drafts/victim ⇒ 被删（越界）；
 //   - <PACK_ROOT>/.drafts/（尾斜杠）⇒ 整棵 .drafts 树被删（误伤其它产品）。
 //
+// draftAbsPath 规范化草稿目录路径：绝对路径 + 词法清理。
+//
+// **判定归属与实际删除必须用同一个路径**。否则「判 A 删 B」的漏洞成立：
+// 内核对含符号链接分量的路径（`<root>/.drafts/link/../victim`）的解析结果
+// 与词法清理结果不一致——符号链接先解到别处，`..` 再回退，得到的是包外的
+// 路径；词法清理却认为它就在 .drafts 之下。于是「判定说 owned、删除打在
+// 包外」。
+func draftAbsPath(dir string) (string, error) {
+	return filepath.Abs(filepath.Clean(dir))
+}
+
 // 现在的判定分两步：
 //  1. 词法：相对 <PACK_ROOT>/.drafts 的路径必须**恰好一段**（产品名）：
 //     不能是 "."（指向 .drafts 自身）、不能是 ".."、不能含分隔符（不能嵌套）。
@@ -295,7 +305,7 @@ func classifyDraftDir(packRoot, dir string) (draftDirOwnership, error) {
 	if err != nil {
 		return draftDirOutside, err
 	}
-	absDir, err := filepath.Abs(filepath.Clean(dir))
+	absDir, err := draftAbsPath(dir)
 	if err != nil {
 		return draftDirOutside, err
 	}
@@ -380,7 +390,16 @@ func (s *Server) discardKnowledgeDraft(w http.ResponseWriter, r *http.Request) {
 		}
 		switch ownership {
 		case draftDirOwned:
-			if err := os.RemoveAll(dr.Dir); err != nil {
+			// 删除的必须是**判定时用的那个路径**（绝对化+词法清理过的）。
+			// 直接删原始字符串会踩到内核解析与词法清理不一致的坑：
+			// `<root>/.drafts/link/../victim` 词法上在 .drafts 之下，
+			// 内核却把它解析成包外的 <base>/victim。
+			absDir, err := draftAbsPath(dr.Dir)
+			if err != nil {
+				writeErr(w, 500, "校验草稿目录失败: "+err.Error())
+				return
+			}
+			if err := os.RemoveAll(absDir); err != nil {
 				writeErr(w, 500, "删除草稿目录失败: "+err.Error())
 				return
 			}
