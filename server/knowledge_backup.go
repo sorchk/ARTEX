@@ -1,6 +1,8 @@
 package server
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -18,8 +20,33 @@ import (
 // 这个函数独立成文件是因为 Task 12（PUT 直接写回产品目录）要用同一套备份机制，
 // 两边必须落在一处，否则备份目录的命名会漂移。
 
+const (
+	// backupStampLayout 是备份目录名里的时间戳格式：微秒精度 + 尾部 Z。
+	//
+	// 原来是秒级（20060102150405），而同一个 agent 连写 capabilities.yaml 与
+	// signals.yaml、或「写回」紧跟「采纳」时，两次备份会落在同一秒 ⇒ 第二次
+	// 直接 500「备份目录已存在：请稍后重试」。秒级对人类友好，但对「一次操作
+	// 一份备份」这个约定来说粒度太粗了。
+	backupStampLayout = "20060102T150405.000000Z"
+	// backupNameAttempts 是撞名时的重试次数（随机后缀 + 微秒时间戳下几乎不会用满）。
+	backupNameAttempts = 5
+)
+
+// backupBaseName 生成一个备份目录基名：<product>.bak.<UTC 微秒>Z-<4 位十六进制>。
+//
+// 后缀随机、**不**补序号（评审 D-10 反对的是把备份散成 -2 / -3 那种序号）：
+// 名字仍然从时间戳一眼看出是哪一次操作，随机后缀只负责让同一微秒的两次操作
+// 不撞车。撞车的极端情况下由调用方重试并换一个新后缀。
+func backupBaseName(product string, now time.Time) (string, error) {
+	var raw [2]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("生成备份目录随机后缀失败: %w", err)
+	}
+	return product + ".bak." + now.UTC().Format(backupStampLayout) + "-" + hex.EncodeToString(raw[:]), nil
+}
+
 // backupProductDir 把 <packRoot>/<product> 备份到
-// <packRoot>/.drafts/<product>.bak.<UTC yyyymmddhhmmss>，返回备份目录的绝对路径。
+// <packRoot>/.drafts/<product>.bak.<UTC 微秒>Z-<4hex>，返回备份目录的绝对路径。
 //
 // 优先用 os.Rename（同盘时是原子的）；跨设备时退化为「复制后删除」。
 // 产品名口径复用 draftDirFor，非法/越界的名字一律拒绝。
@@ -39,15 +66,25 @@ func backupProductDir(packRoot, product string) (string, error) {
 	if err := os.MkdirAll(draftsRoot, 0o750); err != nil {
 		return "", fmt.Errorf("创建备份根目录失败: %w", err)
 	}
-	base := product + ".bak." + time.Now().UTC().Format("20060102150405")
-	dst := filepath.Join(draftsRoot, base)
-	// 撞名**不**补序号（评审 D-10）：补序号会把备份散成
-	// <product>.bak.<ts>-2 / -3，人根本认不出哪份才是最新的一次备份，
-	// 回滚时容易挑错。之前的行为是静默改名 ⇒ 备份目录名不可预测。
-	if _, err := os.Lstat(dst); err == nil {
-		return "", fmt.Errorf("备份目录 %s 已存在：请稍后重试或手动清理旧备份", dst)
-	} else if !os.IsNotExist(err) {
-		return "", fmt.Errorf("检查备份目录 %s 失败: %w", dst, err)
+	// 撞名**不**静默覆盖、也**不**在同一份备份上补序号（评审 D-10）：补序号会把
+	// 备份散成 <product>.bak.<ts>-2 / -3，人根本认不出哪份才是最新的一次备份。
+	// 这里改为「每次操作重新取一个随机后缀再试」，命中已存在的名字就换一个。
+	dst := ""
+	for attempt := 0; attempt < backupNameAttempts && dst == ""; attempt++ {
+		base, berr := backupBaseName(product, time.Now())
+		if berr != nil {
+			return "", berr
+		}
+		candidate := filepath.Join(draftsRoot, base)
+		switch _, lerr := os.Lstat(candidate); {
+		case os.IsNotExist(lerr):
+			dst = candidate
+		case lerr != nil:
+			return "", fmt.Errorf("检查备份目录 %s 失败: %w", candidate, lerr)
+		}
+	}
+	if dst == "" {
+		return "", fmt.Errorf("备份目录重名次数过多（%d 次）：请稍后重试或手动清理旧备份", backupNameAttempts)
 	}
 	if err := os.Rename(src, dst); err != nil {
 		// 跨设备（EXDEV）等失败：复制后删除。

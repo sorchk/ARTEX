@@ -3,15 +3,18 @@ package server
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 // 漏洞知识包 Task 11 修复轮：备份与拷贝的边界守卫。
 //
 // 这里守两件事：
 //   - D-7：拷贝文件时**拒绝符号链接**（跟随软链会把包外内容拷进知识包）；
-//   - D-10：备份目录名撞名时**直接失败**，不静默补 -2/-3（备份名必须可预测）。
+//   - D-10：备份目录名不静默补 -2/-3 序号（备份名必须可预测）；同一秒内的两次
+//     备份要各自落地（F5），靠微秒时间戳 + 随机后缀做到，不靠秒级撞名报错。
 
 // TestCopyKnowledgeFileToRejectsSymlink 守住 D-7：源是符号链接时必须报错，
 // 且**不写目标文件**。
@@ -71,50 +74,72 @@ func TestCopyKnowledgeFileToRejectsSymlinkTarget(t *testing.T) {
 	}
 }
 
-// TestBackupDirNameCollisionFails 守住 D-10：备份目录名撞名时必须失败，
-// 不能静默补 -2/-3（那样人根本认不出哪份备份是最新的）。
-func TestBackupDirNameCollisionFails(t *testing.T) {
+// TestBackupDirNamesAreUniqueWithinTheSameSecond 守住 F5：同一秒内的两次备份
+// 不再是 500，而是两份名字不同、互不覆盖的备份。
+//
+// 场景是真实存在的：agent 连写 capabilities.yaml 与 signals.yaml，或「写回」
+// 紧跟「采纳」，都会在一秒内各备份一次。旧名字是秒级时间戳（20060102150405），
+// 第二次直接「备份目录已存在：请稍后重试」⇒ 500。
+//
+// 名字口径不变：仍是 <product>.bak.<UTC 微秒>Z-<4hex>，仍然**不**补 -2/-3
+// 序号（D-10：序号会让人分不清哪份才是最新的一次备份）。
+func TestBackupDirNamesAreUniqueWithinTheSameSecond(t *testing.T) {
 	packRoot := t.TempDir()
 	productDir := filepath.Join(packRoot, "vcollide")
-	if err := os.MkdirAll(productDir, 0o750); err != nil {
-		t.Fatalf("mkdir product dir: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(productDir, "playbook.yaml"), []byte("x"), 0o640); err != nil {
-		t.Fatalf("write product file: %v", err)
-	}
 
-	// 第一次备份：成功。
-	first, err := backupProductDir(packRoot, "vcollide")
-	if err != nil {
-		t.Fatalf("first backup: %v", err)
-	}
-	if _, err := os.Stat(first); err != nil {
-		t.Fatalf("first backup %q missing: %v", first, err)
-	}
-
-	// 第二次备份：产品目录被重建，但备份名会撞上 ⇒ 必须失败。
-	if err := os.MkdirAll(productDir, 0o750); err != nil {
-		t.Fatalf("recreate product dir: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(productDir, "playbook.yaml"), []byte("y"), 0o640); err != nil {
-		t.Fatalf("rewrite product file: %v", err)
-	}
-	_, err = backupProductDir(packRoot, "vcollide")
-	if err == nil {
-		t.Fatalf("second backup: want an error on a name collision")
-	}
-	if !strings.Contains(err.Error(), "已存在") {
-		t.Fatalf("error %q does not mention 已存在", err.Error())
-	}
-	// 不得出现 -2 / -3 这种补出来的备份名。
-	draftsRoot := filepath.Join(packRoot, draftsDirName)
-	entries, err := os.ReadDir(draftsRoot)
-	if err != nil {
-		t.Fatalf("read drafts root: %v", err)
-	}
-	for _, e := range entries {
-		if strings.Contains(e.Name(), "-2") || strings.Contains(e.Name(), "-3") {
-			t.Fatalf("unexpected suffixed backup dir %q — a collision must fail, not get a suffix", e.Name())
+	backupOnce := func(content string) string {
+		t.Helper()
+		if err := os.MkdirAll(productDir, 0o750); err != nil {
+			t.Fatalf("mkdir product dir: %v", err)
 		}
+		if err := os.WriteFile(filepath.Join(productDir, "playbook.yaml"), []byte(content), 0o640); err != nil {
+			t.Fatalf("write product file: %v", err)
+		}
+		dst, err := backupProductDir(packRoot, "vcollide")
+		if err != nil {
+			t.Fatalf("同一秒内的备份（内容 %q）失败: %v", content, err)
+		}
+		if _, err := os.Stat(dst); err != nil {
+			t.Fatalf("backup %q missing: %v", dst, err)
+		}
+		got, err := os.ReadFile(filepath.Join(dst, "playbook.yaml"))
+		if err != nil || string(got) != content {
+			t.Fatalf("backup %q 内容 = %q (err %v), want %q", dst, got, err, content)
+		}
+		return dst
+	}
+
+	first := backupOnce("x")
+	second := backupOnce("y") // 同一秒内（很可能同一微秒内）第二次备份
+	if first == second {
+		t.Fatalf("两次备份落到同一个目录 %q：第二次会把第一份备份覆盖掉", first)
+	}
+	for _, name := range []string{filepath.Base(first), filepath.Base(second)} {
+		if !backupNameRE.MatchString(name) {
+			t.Fatalf("备份目录名 %q 不符合 <product>.bak.<UTC 微秒>Z-<4hex>", name)
+		}
+	}
+}
+
+// backupNameRE 是备份目录名的形状：微秒时间戳 + 4 位十六进制随机后缀。
+var backupNameRE = regexp.MustCompile(`^vcollide\.bak\.\d{8}T\d{6}\.\d{6}Z-[0-9a-f]{4}$`)
+
+// TestBackupBaseNameIsUniqueWithinOneMicrosecond 是天平的另一半：同一**微秒**
+// 生成的 200 个名字也不能重复（随机后缀负责这一点，时间戳做不到）。
+func TestBackupBaseNameIsUniqueWithinOneMicrosecond(t *testing.T) {
+	now := time.Date(2026, 12, 9, 17, 42, 9, 481123000, time.UTC)
+	seen := make(map[string]bool, 200)
+	for i := 0; i < 200; i++ {
+		name, err := backupBaseName("vcollide", now)
+		if err != nil {
+			t.Fatalf("backupBaseName: %v", err)
+		}
+		if !backupNameRE.MatchString(name) {
+			t.Fatalf("backupBaseName = %q, want <product>.bak.<UTC 微秒>Z-<4hex>", name)
+		}
+		if seen[name] {
+			t.Fatalf("同一微秒出现重名 %q（随机后缀没起作用）", name)
+		}
+		seen[name] = true
 	}
 }
