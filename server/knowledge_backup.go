@@ -5,9 +5,14 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/agent"
 )
 
 // 漏洞知识包 Task 11：产品目录备份。
@@ -98,20 +103,74 @@ func backupProductDir(packRoot, product string) (string, error) {
 	return dst, nil
 }
 
-// rollbackProductDir 在采纳失败时把产品目录恢复原状：
+// rollbackProductDir 在写回/采纳失败时把产品目录恢复原状：
 // 有备份 ⇒ 删掉写了一半的产品目录并把备份挪回去；没有备份 ⇒ 删掉新建的产品目录。
-func rollbackProductDir(productDir, backup string) {
-	if backup != "" {
-		_ = os.RemoveAll(productDir)
-		if err := os.Rename(backup, productDir); err != nil {
-			// 跨设备：复制回去再删备份。
-			if cerr := copyKnowledgeTree(backup, productDir); cerr == nil {
-				_ = os.RemoveAll(backup)
-			}
-		}
-		return
+//
+// 它**返回 error，而且必须返回**。
+//
+// 早先这个函数把 os.RemoveAll / os.Rename 的错误全吞了（返回 void），于是
+// 「RemoveAll 成功 + Rename 失败 + 跨设备复制也失败」这条路径上：产品目录已经
+// 没了，唯一完好的副本是 .drafts 下的备份快照，而调用方一律回答「已回滚」。
+// 磁盘上的事故事实上被汇报成了成功——这是本轮修复要拔掉的那根刺。
+//
+// 现在的约定：
+//   - 每一步失败都进错误信息；
+//   - Rename 失败且复制也失败时，错误里必须写明「产品目录可能已缺失」和
+//     完好的备份在哪（运维要靠这条信息把数据捞回来）；
+//   - 只有**确实恢复成功**之后才清备份，残留只记 WARN。
+func (s *Server) rollbackProductDir(product, productDir, backup string) error {
+	// 故障注入点（测试用）：让「回滚失败」这条路径在测试里真的能被触发。
+	// 默认 nil ⇒ 什么都不做。
+	if s.knowledgeFaultHook != nil {
+		s.knowledgeFaultHook("rollback", product, productDir, backup)
 	}
-	_ = os.RemoveAll(productDir)
+	if backup == "" {
+		// 本来就没有备份（采纳一个新产品目录）：回滚就是删掉它。
+		if err := os.RemoveAll(productDir); err != nil {
+			return fmt.Errorf("删除新建的产品目录 %s 失败（没有写前备份可恢复，产品目录可能残缺）: %w", productDir, err)
+		}
+		return nil
+	}
+
+	var errs []string
+	if err := os.RemoveAll(productDir); err != nil {
+		// 写了一半的目录删不掉 ⇒ 此刻产品目录既不是写前状态也不是写后状态，
+		// 不能再往里面挪备份（会把半成品和备份混在一起）。
+		errs = append(errs, fmt.Sprintf("删除写了一半的产品目录 %s 失败: %v", productDir, err))
+	} else if err := os.Rename(backup, productDir); err != nil {
+		// 跨设备（EXDEV）等失败：复制回去再删备份。
+		if cerr := copyKnowledgeTree(backup, productDir); cerr != nil {
+			errs = append(errs, fmt.Sprintf("把备份 %s 挪回 %s 失败（改名: %v；复制: %v）", backup, productDir, err, cerr))
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("回滚失败：%s；产品目录 %s 可能已缺失，写前备份保留在 %s",
+			strings.Join(errs, "；"), productDir, backup)
+	}
+	// 恢复成功：备份目录已经没用了，清掉它；清不掉只记 WARN，不影响回滚结论。
+	if err := os.RemoveAll(backup); err != nil {
+		log.Printf("WARN [knowledge] 回滚成功但清理备份目录 %s 失败: %v", backup, err)
+	}
+	return nil
+}
+
+// knowledgeRollbackFailed 是「回滚失败」的唯一出口：报警、失效缓存、把
+// 写前备份的路径告诉用户。
+//
+// 磁盘此时既不是写前状态也不是写后状态，任何基于内存缓存的判定都可能给出
+// 过期结论，所以必须失效缓存（agent.InvalidateKnowledgeCache）。
+//
+// backup 为空表示这次本来就没有写前备份（采纳一个新产品目录），那时的话术
+// 里不能提「备份保留在 …」。
+func (s *Server) knowledgeRollbackFailed(w http.ResponseWriter, product, backup, cause string, rerr error) {
+	log.Printf("ERROR [knowledge] 回滚 %s 失败（%s），产品目录处于未知状态；写前备份保留在 %s: %v",
+		product, cause, backup, rerr)
+	agent.InvalidateKnowledgeCache()
+	msg := fmt.Sprintf("回滚失败（%s），产品目录 %s 处于未知状态；写前备份保留在 %s: %v", cause, product, backup, rerr)
+	if backup == "" {
+		msg = fmt.Sprintf("回滚失败（%s），产品目录 %s 处于未知状态（没有写前备份可恢复）: %v", cause, product, rerr)
+	}
+	writeErr(w, http.StatusInternalServerError, msg)
 }
 
 // copyKnowledgeFileTo 把 src 的内容拷到 dst（保留权限位）。

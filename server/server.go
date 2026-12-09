@@ -61,6 +61,19 @@ type Server struct {
 
 	// mcpStoreOverride replaces the PostgreSQL-backed MCP server store in tests.
 	mcpStoreOverride mcpStore
+
+	// knowledgeLocks 是「产品 → 写锁」的表（写回与采纳共用），见 knowledge_lock.go。
+	knowledgeLocks sync.Map
+
+	// knowledgeFaultHook 是知识包写路径的故障注入点（测试用，默认 nil）。
+	//
+	// 它的存在只有一个理由：「回滚失败」和「两个写者撞车」这两条路径在正常
+	// 运行时几乎撞不到，于是「回滚失败时谎称已回滚」「写者不串行」这两个
+	// bug 就会悄悄长回来。有了它，测试可以制造真实故障（删掉写前备份、在
+	// 临界区里停一会儿），从而守住这两条路径。
+	//
+	// step 取值："locked"（刚拿到产品写锁）、"rollback"（正要回滚）。
+	knowledgeFaultHook func(step, product, productDir, backup string)
 	// mcpCreateMu serializes MCP task creation so a token's quota check and the
 	// creation it guards cannot interleave with another request on the same token.
 	mcpCreateMu sync.Mutex

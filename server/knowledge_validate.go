@@ -509,6 +509,19 @@ func (s *Server) knowledgeDraftAdopt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 产品级写锁：采纳与写回共用（见 knowledge_lock.go）。
+	//
+	// 锁从**暂存之前**就开始持有：暂存会把当前产品目录复制进暂存树，采纳
+	// 之后又要覆盖产品目录；不串行化的话，写回可能正好在「暂存完成」与
+	// 「覆盖目录」之间插进来，于是采纳覆盖掉写回的结果、写回的回滚又覆盖
+	// 掉已采纳（已指纹校验）的树。
+	productDir := filepath.Join(packRoot, product)
+	unlock := s.lockKnowledgeProduct(product)
+	defer unlock()
+	if s.knowledgeFaultHook != nil {
+		s.knowledgeFaultHook("locked", product, productDir, "")
+	}
+
 	// TOCTOU 守卫：重新暂存一次并重算指纹，与报告里的不一致 ⇒ 要求重新校验。
 	//
 	// stageDir 一路留到拷贝阶段：指纹算在**这棵暂存树**上，那么被采纳的字节就
@@ -530,7 +543,6 @@ func (s *Server) knowledgeDraftAdopt(w http.ResponseWriter, r *http.Request) {
 		stageDir = dir
 	}
 
-	productDir := filepath.Join(packRoot, product)
 	backup := ""
 	if info, err := os.Stat(productDir); err == nil && info.IsDir() {
 		backup, err = backupProductDir(packRoot, product)
@@ -540,7 +552,10 @@ func (s *Server) knowledgeDraftAdopt(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := os.MkdirAll(productDir, 0o750); err != nil {
-		rollbackProductDir(productDir, backup)
+		if rerr := s.rollbackProductDir(product, productDir, backup); rerr != nil {
+			s.knowledgeRollbackFailed(w, product, backup, "创建产品目录失败", rerr)
+			return
+		}
 		writeErr(w, 500, "创建产品目录失败: "+err.Error())
 		return
 	}
@@ -551,19 +566,28 @@ func (s *Server) knowledgeDraftAdopt(w http.ResponseWriter, r *http.Request) {
 			// 暂存树里没有它 ⇒ 暂存之后草稿目录又变了（新增、或被换成软链）。
 			// 绝不能回退去读草稿目录，否则又回到「校验一份、采纳另一份」。
 			if _, serr := os.Lstat(src); serr != nil {
-				rollbackProductDir(productDir, backup)
+				if rerr := s.rollbackProductDir(product, productDir, backup); rerr != nil {
+					s.knowledgeRollbackFailed(w, product, backup, "草稿已变更", rerr)
+					return
+				}
 				writeErr(w, 409, "草稿已变更（"+name+" 不在校验过的快照里），请重新校验")
 				return
 			}
 		}
 		if err := copyKnowledgeFileTo(src, filepath.Join(productDir, name)); err != nil {
-			rollbackProductDir(productDir, backup)
+			if rerr := s.rollbackProductDir(product, productDir, backup); rerr != nil {
+				s.knowledgeRollbackFailed(w, product, backup, "拷贝草稿文件失败", rerr)
+				return
+			}
 			writeErr(w, 500, "拷贝草稿文件失败: "+err.Error())
 			return
 		}
 	}
 	if err := pg.UpdateKnowledgeDraft(id, "adopted", ""); err != nil {
-		rollbackProductDir(productDir, backup)
+		if rerr := s.rollbackProductDir(product, productDir, backup); rerr != nil {
+			s.knowledgeRollbackFailed(w, product, backup, "更新草稿状态失败", rerr)
+			return
+		}
 		writeErr(w, 500, "更新草稿状态失败: "+err.Error())
 		return
 	}

@@ -695,6 +695,17 @@ func (s *Server) knowledgePackFileWrite(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	// 3a. 产品级写锁：写回与采纳共用（见 knowledge_lock.go）。
+	//
+	// 锁从**写前基线采样之前**就开始持有：基线必须在锁内采样，否则另一个
+	// 写者把产品目录改名走的窗口里，一次并发重载会把「产品不在了」判成
+	// 作废，于是这次本来完好的写入被误报成 409。
+	unlock := s.lockKnowledgeProduct(product)
+	defer unlock()
+	if s.knowledgeFaultHook != nil {
+		s.knowledgeFaultHook("locked", product, productDir, "")
+	}
+
 	// 3b. 写前基线：记下当前被判作废的产品集合。写回之后要拿它比较，才能发现
 	// "这笔写入把别的产品写废了"——只检查被写的产品会漏掉跨产品残留（例如
 	// 给 alpha 加一条私有能力，beta 的利用面引用了它，于是 beta 被
@@ -716,14 +727,20 @@ func (s *Server) knowledgePackFileWrite(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if err := copyKnowledgeTree(backup, productDir); err != nil {
-		rollbackProductDir(productDir, backup)
-		writeErr(w, http.StatusInternalServerError, "恢复产品目录失败: "+err.Error())
+		if rerr := s.rollbackProductDir(product, productDir, backup); rerr != nil {
+			s.knowledgeRollbackFailed(w, product, backup, "恢复产品目录失败", rerr)
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "恢复产品目录失败: "+err.Error()+"；写前备份保留在 "+backup)
 		return
 	}
 
 	// 6. 原子写。
 	if err := knowledgeAtomicWrite(productDir, target, in.Content); err != nil {
-		rollbackProductDir(productDir, backup)
+		if rerr := s.rollbackProductDir(product, productDir, backup); rerr != nil {
+			s.knowledgeRollbackFailed(w, product, backup, "写入文件失败", rerr)
+			return
+		}
 		log.Printf("[knowledge] 写入 %s/%s 失败: %v", product, name, err)
 		writeErr(w, http.StatusInternalServerError, "写入文件失败")
 		return
@@ -732,13 +749,19 @@ func (s *Server) knowledgePackFileWrite(w http.ResponseWriter, r *http.Request) 
 	// 7. 写后重载校验：整包读不动，或该产品被判作废，都回滚。
 	p, err := surface.Load(packRoot)
 	if err != nil {
-		rollbackProductDir(productDir, backup)
+		if rerr := s.rollbackProductDir(product, productDir, backup); rerr != nil {
+			s.knowledgeRollbackFailed(w, product, backup, "写回后重载知识包失败", rerr)
+			return
+		}
 		log.Printf("[knowledge] 写回后重载知识包失败: %v", err)
 		writeErr(w, http.StatusInternalServerError, "写回后重载知识包失败，已回滚")
 		return
 	}
 	if knowledgePackProductFatal(p, product) {
-		rollbackProductDir(productDir, backup)
+		if rerr := s.rollbackProductDir(product, productDir, backup); rerr != nil {
+			s.knowledgeRollbackFailed(w, product, backup, "写回后该产品包校验失败", rerr)
+			return
+		}
 		// 注意：这里**不能**失效缓存——磁盘已经回到写前状态了。
 		writeErr(w, http.StatusUnprocessableEntity, "写回后该产品包校验失败，已回滚")
 		return
@@ -746,7 +769,10 @@ func (s *Server) knowledgePackFileWrite(w http.ResponseWriter, r *http.Request) 
 	// 7b. 跨产品残留：写入不该把别的产品打成作废。作废集合变大就回滚——否则
 	// 接口回 200，而那个产品悄悄从在线包里消失了。
 	if added := knowledgeNewlySkipped(skippedBefore, knowledgeSkippedProducts(p)); len(added) > 0 {
-		rollbackProductDir(productDir, backup)
+		if rerr := s.rollbackProductDir(product, productDir, backup); rerr != nil {
+			s.knowledgeRollbackFailed(w, product, backup, "写回后其它产品被判作废", rerr)
+			return
+		}
 		log.Printf("[knowledge] 写回 %s/%s 让其它产品被判作废: %v", product, name, added)
 		writeErr(w, http.StatusConflict, "写回后这些产品包被判作废："+strings.Join(added, "、")+"，已回滚")
 		return
