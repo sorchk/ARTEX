@@ -24,6 +24,11 @@
 - 前端测试用 `node:test`（`*.test.cjs` / `*.test.mjs`），跑法 `node --experimental-strip-types --test <file>`；不写 vitest/jest/playwright 用例。
 - 演示模式（`NEXT_PUBLIC_MOCK=1`）下 `api.ts` 的 `http()` 会短路到 `mockHandle`，因此知识包相关端点必须在 `web/src/lib/mock/handler.ts` 有 mock 分支，否则演示站整页报错。
 - Agent「无 shell」开关是**危险开关**：默认关闭，关闭时页面上必须有明确说明文案（该 agent 将无法执行任何命令）。
+- **路径口径**：本计划里所有 `/home/sorc/workspaces/ARTEX/...` 一律指**当前 worktree**（`/home/sorc/workspaces/ARTEX/.agents/worktrees/feat-knowledge-vuln-layering`）；worktree 内没有 `web/node_modules`，已软链到主检出的 `web/node_modules`（git 忽略）。
+- **测试跑法**：`npm run test:i18n` 的脚本清单**不含** `src/lib/api-knowledge.test.cjs`；知识包 API 用例必须显式跑 `node --experimental-strip-types --test src/lib/api-knowledge.test.cjs`。
+- **错误映射统一走 `knowledgeError`**（`web/src/lib/knowledge-error.ts`，Task 1 产出）：503 → `knowledge.notInstalled`；已知中文消息 → 对应 i18n 键；映射不到 → 透传原文。页面不得自己解析后端中文。
+- **screen-pages 巡检的附加约束**：新页面切到 zh-CN 后的渲染结果必须与英文态**不同**（`screen-pages.test.cjs` 断言 `assert.notEqual(chinese, english)`）⇒ 首屏就要有本地化文案（标题 + 加载提示），不能等数据回来才出字；切回英文须与首次英文渲染逐字一致。
+- **侧栏条目文案走 i18n**：`getSidebarItems(t)` 渲染 `t(\`nav.${item.id}\`)` ⇒ Task 2 必须提供 `nav.knowledge`（中英各一），Task 8 条目里的中文 `title` 只是兜底字面量。
 
 ## 契约校正（2026-12-09，与 Plan A 落地代码逐字段核对）
 
@@ -183,6 +188,7 @@ export interface KnowledgeValidationResult {
 **Files:**
 - Modify: `web/src/lib/types.ts`（新增知识包类型）
 - Modify: `web/src/lib/api.ts`（新增 `api.knowledge*` 方法）
+- Create: `web/src/lib/knowledge-error.ts`（知识包错误 → i18n 文案映射）
 - Test: `web/src/lib/api-knowledge.test.cjs`
 
 **Interfaces:**
@@ -198,7 +204,10 @@ export interface KnowledgeValidationResult {
   - `knowledgeDiscardDraft(id)` → `POST /knowledge/drafts/{id}/discard` → **204 无体**（`post<void>`）；
   - `knowledgeComparison()` → `GET /knowledge/comparison` → `KnowledgeComparison`；
   - 文件清单/读/写三个方法（`knowledgePackFiles`/`knowledgePackFile`）**本计划没有页面用**（没有文件编辑器 UI），**不实现**。
-  - 所有 `knowledge*` 返回的数组都要过 `arr()`（Go 把 nil slice 序列化成 `null`）；`knowledgeOverview` 要把 `severity`/`overridden` 兜底成 `{}`、`issues` 兜底成 `[]`。
+  - 所有 `knowledge*` 返回的数组都要过 `arr()`（Go 把 nil slice 序列化成 `null`）；`knowledgeOverview` 要把 `severity`/`overridden` 兜底成 `{}`、`issues` 兜底成 `[]`；**`metrics` 也要兜底**（Go 可能吐 `null`）：兜底成 `{ window_7d: 零值窗口, window_30d: 零值窗口 }`，零值窗口 = `tasks/rounds/avg_armed/avg_parked/avg_na/missed_signals/orphan_grants/revoked_grants` 全为 `0`。否则任何 `overview.metrics.window_7d` 访问都会崩。
+   - **错误映射（Task 1 产出，Task 2 起统一用它）**：新建 `web/src/lib/knowledge-error.ts`，导出
+     `export function knowledgeError(err: unknown, t: (key: string, opts?: Record<string, unknown>) => string): string`
+     行为：`err` 是带 `status` 的 `ApiError` 且 `status === 503` ⇒ 返回 `t("knowledge.notInstalled")`；否则按**状态码 + 已知中文消息**映射到 i18n 键（如「草稿未通过校验，不能采纳」→ `knowledge.drafts.adoptFailed` 之类）；映射不到时透传服务端原文（沿用 `web/src/i18n/errors.ts` 的 `localizedError` 兜底惯例）。**Task 2 起的所有任务都从 `@/lib/knowledge-error` 导入它，不得各自解析后端中文。**
 - Produces（`web/src/lib/types.ts`）：上面「契约校正」一节的类型清单，原样加到文件末尾。
 
   ~~（初稿的 TS 接口清单已废弃：字段名与后端对不上。）~~
@@ -236,6 +245,13 @@ test("knowledge packs list keeps its object shape and never returns a null produ
   assert.deepEqual(packs.products, []);
   assert.equal(packs.total, 0);
 });
+
+test("knowledge errors map a missing knowledge pack to the not-installed message", () => {
+  // knowledgeError 在 @/lib/knowledge-error，映射 503 → knowledge.notInstalled，其余透传原文。
+  const t = (key) => (key === "knowledge.notInstalled" ? "未安装知识包" : key);
+  assert.equal(knowledgeError({ status: 503 }, t), "未安装知识包");
+  assert.equal(knowledgeError({ status: 500, message: "别的错" }, t), "别的错");
+});
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
@@ -250,7 +266,8 @@ cd /home/sorc/workspaces/ARTEX/web && node --experimental-strip-types --test src
 
 - `web/src/lib/types.ts`：把「契约校正」一节的类型清单原样加到文件末尾（文件是唯一 types 文件）。
 - `web/src/lib/api.ts`：把「契约校正」一节列的 9 个 `knowledge*` 方法加进 `export const api = {…}`，并在文件顶部 import 新类型（`import type { … } from "@/lib/types";` — 注意 `api.ts` 现有类型 import 是具名的，补进已有 import 语句）。
-- 归一化位置：`knowledgeOverview` 用 `.then()` 把 `severity`/`overridden` 兜底成 `{}`、`issues` 兜底成 `[]`；`knowledgePacks` 把 `products` 兜底成 `[]`（保留 `loaded`/`total`）；`knowledgeDrafts` 用 `.then((r) => arr(r))`。
+- 归一化位置：`knowledgeOverview` 用 `.then()` 把 `severity`/`overridden` 兜底成 `{}`、`issues` 兜底成 `[]`、`metrics` 兜底成 `{ window_7d: 零值窗口, window_30d: 零值窗口 }`；`knowledgePacks` 把 `products` 兜底成 `[]`（保留 `loaded`/`total`）；`knowledgeDrafts` 用 `.then((r) => arr(r))`。
+- `web/src/lib/knowledge-error.ts`：新建，导出 `knowledgeError(err, t)`（行为见 Interfaces）。测试文件里直接 `require("@/lib/knowledge-error")` 之外的相对路径不便加载时，可以在 `api-knowledge.test.cjs` 里照 `api-notify.test.cjs` 的 `vm.runInNewContext` 装载法把 `knowledge-error.ts` 一起转译加载。
 
 - [ ] **Step 4: 运行测试确认通过**
 
@@ -258,17 +275,17 @@ cd /home/sorc/workspaces/ARTEX/web && node --experimental-strip-types --test src
 cd /home/sorc/workspaces/ARTEX/web && node --experimental-strip-types --test src/lib/api-knowledge.test.cjs
 ```
 
-预期：2 个测试 PASS。
+预期：3 个测试 PASS（两个知识包归一化 + 一个 `knowledgeError` 映射）。
 
 - [ ] **Step 5: 提交**
 
 ```bash
 cd /home/sorc/workspaces/ARTEX
-git add web/src/lib/types.ts web/src/lib/api.ts web/src/lib/api-knowledge.test.cjs
+git add web/src/lib/types.ts web/src/lib/api.ts web/src/lib/knowledge-error.ts web/src/lib/api-knowledge.test.cjs
 git commit -m "feat(web): 知识包只读与草稿 API 客户端
 
 新增 knowledgeOverview/knowledgePacks/knowledgePack/knowledgeDrafts 等接口封装与
-对应 TypeScript 类型，Go 空 slice 归一为 []。"
+对应 TypeScript 类型，Go 空 slice 归一为 []，错误统一走 knowledgeError 映射。"
 ```
 
 ---
@@ -284,7 +301,7 @@ git commit -m "feat(web): 知识包只读与草稿 API 客户端
 - Test: `web/src/i18n/i18n.test.cjs`（把新文件加入 `files` 数组）
 
 **Interfaces:**
-- Consumes: Task 1 的 `api.knowledgeOverview()`、`KnowledgeOverview`；`useLiveTranslation()`（`web/src/i18n/use-live-translation.ts`）；`Card`/`CardContent`（`@/components/ui/card`）；`Spinner`（`@/components/ui/spinner`）；`Empty`（`@/components/ui/empty`）；`Alert`（`@/components/ui/alert`）。
+- Consumes: Task 1 的 `api.knowledgeOverview()`、`KnowledgeOverview`、`knowledgeError`（`@/lib/knowledge-error`）；`useLiveTranslation()`（`web/src/i18n/use-live-translation.ts`）；`Card`/`CardContent`（`@/components/ui/card`）；`Spinner`（`@/components/ui/spinner`）；`Empty`（`@/components/ui/empty`）；`Alert`（`@/components/ui/alert`）。
 - Produces:
   - `web/src/i18n/knowledge-messages.ts`：
     ```ts
@@ -383,12 +400,12 @@ git commit -m "feat(web): 知识包页骨架与统计卡
 - Modify: `web/src/i18n/knowledge-messages.ts`（补键）
 
 **Interfaces:**
-- Consumes: Task 1 的 `api.knowledgePacks()`、`KnowledgePackSummary`；`Table` 家族（`@/components/ui/table`：`Table`/`TableHeader`/`TableBody`/`TableRow`/`TableHead`/`TableCell`）；`Badge`；`Button`；`Empty`；`Alert`。
+- Consumes: Task 1 的 `api.knowledgePacks()`、`KnowledgePack`（类型名以「契约校正」一节为准，计划早期稿里的 `KnowledgePackSummary` / `KnowledgePackDetail` **不存在**，一律用 `KnowledgePack`）；`Table` 家族（`@/components/ui/table`：`Table`/`TableHeader`/`TableBody`/`TableRow`/`TableHead`/`TableCell`）；`Badge`；`Button`；`Empty`；`Alert`。
 - Produces:
   - `web/src/app/(main)/function/knowledge/_components/pack-table.tsx`：
     ```tsx
     export interface PackTableProps {
-      packs: KnowledgePackSummary[];
+      packs: KnowledgePack[];
       onOpen: (product: string) => void;
       generating: string | null;
       onGenerate: (product: string) => void;
@@ -467,7 +484,7 @@ git commit -m "feat(web): 知识包产品列表与问题标红
 - Modify: `web/src/i18n/knowledge-messages.ts`（补键）
 
 **Interfaces:**
-- Consumes: Task 1 的 `api.knowledgePack(product)`、`KnowledgePackDetail`、`KnowledgeEntry`；`Sheet` 家族（`@/components/ui/sheet`：`Sheet`/`SheetContent`/`SheetHeader`/`SheetTitle`/`SheetDescription`）；`Tabs`/`TabsList`/`TabsTrigger`/`TabsContent`；`Badge`；`ScrollArea`；`Card`/`CardContent`。
+- Consumes: Task 1 的 `api.knowledgePack(product)`、`KnowledgePack`、`KnowledgeEntry`（类型名以「契约校正」一节为准，`KnowledgePackDetail` **不存在**）；`Sheet` 家族（`@/components/ui/sheet`：`Sheet`/`SheetContent`/`SheetHeader`/`SheetTitle`/`SheetDescription`）；`Tabs`/`TabsList`/`TabsTrigger`/`TabsContent`；`Badge`；`ScrollArea`；`Card`/`CardContent`。
 - Produces:
   - `web/src/app/(main)/function/knowledge/_components/pack-detail-sheet.tsx`：
     ```tsx
@@ -490,12 +507,6 @@ git commit -m "feat(web): 知识包产品列表与问题标红
     "knowledge.detail.tab.vulns": ["CVE", "CVEs"],
     "knowledge.detail.tab.overrides": ["覆盖与影响面", "Overrides and impact"],
     "knowledge.detail.entries": ["利用面数", "Surfaces"],
-    "knowledge.detail.requires": ["前置条件", "Requires"],
-    "knowledge.detail.grants": ["授予能力", "Grants"],
-    "knowledge.detail.sources": ["来源证据", "Sources"],
-    "knowledge.detail.references": ["参考链接", "References"],
-    "knowledge.detail.noSources": ["（缺来源证据）", "(no source evidence)"],
-    "knowledge.detail.sourcePending": ["待核", "Unverified"],
     "knowledge.detail.overridesEmpty": ["本产品没有覆盖基线能力。", "This product overrides no baseline capability."],
     "knowledge.detail.overriddenBy": ["被 {{count}} 个产品覆盖", "Overridden by {{count}} products"],
     "knowledge.detail.vulnsEmpty": ["还没有 CVE 快照。", "No CVE snapshots yet."],
@@ -537,7 +548,7 @@ cd /home/sorc/workspaces/ARTEX
 git add web/src/app/\(main\)/function/knowledge web/src/i18n/knowledge-messages.ts web/src/i18n/i18n.test.cjs
 git commit -m "feat(web): 知识包产品明细抽屉
 
-按利用面/CVE/覆盖影响面三个分页展示产品明细，含来源证据与待核标记。"
+按利用面/CVE/覆盖影响面三个分页展示产品明细，只展示后端实际提供的字段。"
 ```
 
 ---
@@ -551,12 +562,12 @@ git commit -m "feat(web): 知识包产品明细抽屉
 - Modify: `web/src/i18n/knowledge-messages.ts`（补键）
 
 **Interfaces:**
-- Consumes: Task 1 的 `api.knowledgeOverview()`（`overview.metrics`）、`api.knowledgeComparison()`；`Card`/`CardContent`；`Table`；`Badge`；`Button`；`Dialog` 家族（`@/components/ui/dialog`：`Dialog`/`DialogContent`/`DialogHeader`/`DialogTitle`/`DialogDescription`/`DialogFooter`）；`Input`；`Field`/`FieldLabel`（`@/components/ui/field`）；`localizedError`（`web/src/i18n/errors.ts`）。
+- Consumes: Task 1 的 `api.knowledgeOverview()`（`overview.metrics`）、`api.knowledgeComparison()`、`api.knowledgeCreateDraft(product, conversationId)`、`api.createConversation(agent_key, title)`（`web/src/lib/api.ts:1530`）；类型名以「契约校正」一节为准，`KnowledgeMetrics` **不存在** ⇒ 用 `KnowledgeOverview["metrics"]`（即 `{ window_7d: KnowledgeWindowMetrics; window_30d: KnowledgeWindowMetrics }`）；`Card`/`CardContent`；`Table`；`Badge`；`Button`；`Dialog` 家族（`@/components/ui/dialog`：`Dialog`/`DialogContent`/`DialogHeader`/`DialogTitle`/`DialogDescription`/`DialogFooter`）；`Input`；`Field`/`FieldLabel`（`@/components/ui/field`）；`localizedError`（`web/src/i18n/errors.ts`）。
 - Produces:
   - `web/src/app/(main)/function/knowledge/_components/metrics-panel.tsx`：
     ```tsx
     export interface MetricsPanelProps {
-      metrics: KnowledgeMetrics;
+      metrics: KnowledgeOverview["metrics"];
       onFillGap: (product: string) => void;
     }
     export function MetricsPanel({ metrics, onFillGap }: MetricsPanelProps) { … }
@@ -570,12 +581,18 @@ git commit -m "feat(web): 知识包产品明细抽屉
       open: boolean;
       initialProduct: string;
       onOpenChange: (open: boolean) => void;
-      onCreated: (product: string) => void;
+      onCreated: (product: string, conversationId: string) => void;
     }
     export function GenerateDialog({ open, initialProduct, onOpenChange, onCreated }: GenerateDialogProps) { … }
     ```
-    内容：产品名输入（`Input`，默认 `initialProduct`；提示 `knowledge.generate.productHint`「小写字母、数字、点、横线，如 weblogic」）；点「创建并开始」→ `api.knowledgeCreateDraft(product)` → 成功：`onOpenChange(false)` + `onCreated(product)` + `toast.success`；失败：`toast.error(translate("knowledge.generate.failed", { message: localizedError(e, translate) }))`。
-  - `page.tsx` 增加：`const [generateOpen, setGenerateOpen] = React.useState(false);` `const [generateProduct, setGenerateProduct] = React.useState("");`；统计卡下方渲染 `<MetricsPanel metrics={overview.metrics} onFillGap={() => { setGenerateProduct(""); setGenerateOpen(true); }} />`；`<PackTable onGenerate={(p) => { setGenerateProduct(p); setGenerateOpen(true); }} />`；`<GenerateDialog open={generateOpen} initialProduct={generateProduct} onOpenChange={setGenerateOpen} onCreated={reloadAll} />`。
+    内容：产品名输入（`Input`，默认 `initialProduct`；提示 `knowledge.generate.productHint`「小写字母、数字、点、横线，如 weblogic」）；
+    点「创建并开始」→ **先建会话再建草稿**（后端**没有**更新 `conversation_id` 的接口，顺序不能反）：
+    `api.createConversation("knowledge_author", translate("knowledge.chat.title", { product }))` 拿到 `id`
+    → `api.knowledgeCreateDraft(product, String(id))` → 成功：`onOpenChange(false)` + `onCreated(product, String(id))` + `toast.success`；
+    失败：`toast.error(translate("knowledge.generate.failed", { message: localizedError(e, translate) }))`。
+    建会话成功但建草稿失败时，同样走 `knowledge.generate.failed`（草稿没建出来就是失败）。
+  - `page.tsx` 增加：`const [generateOpen, setGenerateOpen] = React.useState(false);` `const [generateProduct, setGenerateProduct] = React.useState("");`；统计卡下方渲染 `<MetricsPanel metrics={overview.metrics} onFillGap={() => { setGenerateProduct(""); setGenerateOpen(true); }} />`；`<PackTable onGenerate={(p) => { setGenerateProduct(p); setGenerateOpen(true); }} />`；`<GenerateDialog open={generateOpen} initialProduct={generateProduct} onOpenChange={setGenerateOpen} onCreated={() => { void reloadAll(); }} />`。
+    （回调签名是 `(product, conversationId) => void`；本任务只刷新列表，Task 6 会把它改成「记录 conversationId 并打开聊天抽屉」。）
   - 新增 i18n 键：
     ```
     "knowledge.metrics.title": ["实战度量", "Field metrics"],
@@ -680,7 +697,9 @@ git commit -m "feat(web): 知识包实战度量区与生成草稿弹窗
     export function KnowledgeAuthorChat({ draft, onOpenChange, onValidated }: KnowledgeAuthorChatProps) { … }
     ```
     行为：`draft !== null` 且 `draft.conversation_id` 非空 → 用 `api.conversationMessages(id, since)` 轮询消息渲染 `<Transcript activity={messages} live={running} chat />`；输入框用 `MentionTextarea` + 发送按钮 → `api.sendConversationMessage(id, message)`。
-    **无 draft.conversation_id 时**：显示一个「创建会话」按钮 → `api.createConversation("knowledge_author", translate("knowledge.chat.title", { product: draft.product }))` → 把返回的 `id` 通过 `api.knowledgeCreateDraft` 之外的方式回写（**后端没有 update conversation_id 的接口**，因此前端改为：创建草稿时就把 `conversation_id` 传进去——见 Step 3 说明）。
+    **草稿总是带 `conversation_id`**（Task 5 起是「先建会话再建草稿」）。若 `draft.conversation_id` 为空（历史数据），
+    显示 `knowledge.chat.missingSession` 提示即可，**不要**提供「创建会话」按钮——后端没有回写 `conversation_id` 的接口，
+    建出来的会话挂不到草稿上。
     校验错误回灌：抽屉内一个「校验并把错误发回对话」按钮 → `api.knowledgeValidateDraft(id)` → 若 `!ok`，把 `errors.join("\n")` 作为一条**用户消息**发给 agent（`api.sendConversationMessage`），让 LLM 自修。
   - `page.tsx` 增加草稿区：`const [drafts, setDrafts] = React.useState<KnowledgeDraft[]>([]);`（在 `load()` 里 `api.knowledgeDrafts()`），渲染 `<DraftList …/>` 与 `<KnowledgeAuthorChat draft={chatDraft} onOpenChange={…} />`（用 `Sheet` 承载）。
   - 新增 i18n 键：
@@ -694,7 +713,6 @@ git commit -m "feat(web): 知识包实战度量区与生成草稿弹窗
     "knowledge.drafts.status.editing": ["编写中", "Drafting"],
     "knowledge.drafts.status.validated": ["已校验", "Validated"],
     "knowledge.drafts.status.adopted": ["已采纳", "Adopted"],
-    "knowledge.drafts.status.discarded": ["已丢弃", "Discarded"],
     "knowledge.drafts.validate": ["校验", "Validate"],
     "knowledge.drafts.adopt": ["采纳", "Adopt"],
     "knowledge.drafts.discard": ["丢弃", "Discard"],
@@ -712,6 +730,7 @@ git commit -m "feat(web): 知识包实战度量区与生成草稿弹窗
     "knowledge.drafts.discardFailed": ["丢弃失败：{{message}}", "Could not discard: {{message}}"],
     "knowledge.drafts.validateFailedToast": ["校验失败：{{message}}", "Validation failed: {{message}}"],
     "knowledge.chat.title": ["知识包作者 · {{product}}", "Knowledge author · {{product}}"],
+    "knowledge.chat.missingSession": ["这份草稿没有关联会话（服务端不支持回写），请重新生成一份草稿。", "This draft has no linked session (the server cannot attach one) — create a new draft."],
     "knowledge.chat.empty": ["还没有会话，点「创建会话」开始。", "No session yet — create one to start."],
     "knowledge.chat.create": ["创建会话", "Create session"],
     "knowledge.chat.send": ["发送", "Send"],
@@ -728,10 +747,8 @@ git commit -m "feat(web): 知识包实战度量区与生成草稿弹窗
 
 ```js
 "app/(main)/function/knowledge/_components/draft-list.tsx",
-"app/src/app/(main)/function/knowledge/_components/knowledge-author-chat.tsx",
+"app/(main)/function/knowledge/_components/knowledge-author-chat.tsx",
 ```
-
-（第二行路径写错会导致文件不存在 → 测试 FAIL；实现时改成正确路径 `"app/(main)/function/knowledge/_components/knowledge-author-chat.tsx"`。）
 
 - [ ] **Step 2: 运行测试确认失败**
 
@@ -745,7 +762,10 @@ cd /home/sorc/workspaces/ARTEX/web && npm run test:i18n
 
 按 Interfaces 实现两个组件与页面接入。
 
-**会话与草稿的关联顺序**（避免后端缺 update 接口）：`GenerateDialog` 里改成**先建会话再建草稿**——`api.createConversation("knowledge_author", title)` 拿到 `id` → `api.knowledgeCreateDraft(product, String(id))` → 草稿自带 `conversation_id`。因此 `GenerateDialog` 需要透传 `conversationId` 给调用方（`onCreated(product, conversationId)`），`page.tsx` 把它存进 `chatDraft` state 并打开聊天抽屉。
+**会话与草稿的关联顺序**：Task 5 已经把 `GenerateDialog` 改成**先建会话再建草稿**（`onCreated(product, conversationId)`）。
+本任务在 `page.tsx` 里把 `conversationId` 存进 `chatDraft` state 并打开聊天抽屉：
+`onCreated={(product, conversationId) => { setChatDraft({ product, conversationId }); void reloadAll(); }}`。
+（草稿列表里的「会话」按钮 `onOpenChat(draft)` 用草稿自带的 `draft.conversation_id` 打开同一个抽屉。）
 
 - [ ] **Step 4: 运行测试确认通过**
 
@@ -795,13 +815,28 @@ git commit -m "feat(web): 知识包草稿校验与采纳闭环
 
 - [ ] **Step 1: 写失败测试**
 
-`web/src/i18n/i18n.test.cjs` 的 `files` 数组加入：
+两件事：
+
+1. `web/src/i18n/i18n.test.cjs` 的 `files` 数组加入：
 
 ```js
 "components/agent-editor.tsx",
 ```
 
-（该文件目前不在列表里；加入后它必须整体满足「键存在 + 无硬编码中文」。**若该文件已有硬编码中文，本任务必须先把它迁到 i18n 资源再提交**——这是本任务的隐含工作量，先跑测试确认。）
+（该文件目前不在列表里；加入后它必须整体满足「`t()`/`liveT()`/`translate()` 的字面量键在英文资源里存在」+「无硬编码中文」。）
+
+2. 在同一个测试文件里追加一条**键存在性断言**（这就是本任务的失败测试）：
+
+```js
+test("knowledge pack agent editor keys exist", () => {
+  for (const key of ["agentNoShell.label", "agentNoShell.hint"]) {
+    assert.ok(Object.hasOwn(resources.en.translation, key), key);
+  }
+});
+```
+
+（已核实：`agent-editor.tsx` 里 32 处中文**全在 `//` 行注释与 `{/* */}` JSX 注释里**，不是字符串字面量，不会触发「无硬编码中文」断言；
+真正会红的是上面这条键存在性断言——实现前 `agentNoShell.*` 不存在。）
 
 - [ ] **Step 2: 运行测试确认失败**
 
@@ -809,7 +844,7 @@ git commit -m "feat(web): 知识包草稿校验与采纳闭环
 cd /home/sorc/workspaces/ARTEX/web && npm run test:i18n
 ```
 
-预期：若 `agent-editor.tsx` 现有代码含硬编码中文 → FAIL（列出具体行）；若不含 → 因为还没有 `agentNoShell.*` 键而 FAIL（键不存在）。
+预期：FAIL——新加的 `knowledge pack agent editor keys exist` 断言失败（`agentNoShell.label` 不存在）。若同时报出 `agent-editor.tsx` 现有 `t()` 调用涉及的键缺失，把那些键补进对应的既有资源模块后重跑。
 
 - [ ] **Step 3: 实现**
 
@@ -817,7 +852,7 @@ cd /home/sorc/workspaces/ARTEX/web && npm run test:i18n
 - `web/src/lib/api.ts`：`saveAgentConfig` patch 类型加 `no_shell?: boolean;`。
 - `web/src/components/agent-editor.tsx`：按 Interfaces 加 state / reload / saveConfig / 门控 / UI。
 - `web/src/i18n/knowledge-messages.ts`：加 `agentNoShell.label` / `agentNoShell.hint` 两个键。
-- 若 Step 2 报出 `agent-editor.tsx` 里其它硬编码中文，**一并迁到 `knowledge-messages.ts` 或既有域模块**（键名按域前缀，例如 `agentEditor.*`），不得留在 JSX 里。
+- 若 Step 2 报出 `agent-editor.tsx` 里其它硬编码中文（实测不应出现，32 处中文全在注释里），**一并迁到 `knowledge-messages.ts` 或既有域模块**（键名按域前缀，例如 `agentEditor.*`），不得留在 JSX 里；若报出的是**缺键**，把键补进对应资源模块即可。
 
 - [ ] **Step 4: 运行测试确认通过**
 
@@ -880,11 +915,11 @@ Agent 编辑器新增 no_shell 开关，与后端 agents.no_shell 对齐；
 test("the demo transport serves the knowledge pack page without a backend", async () => {
   const api = client(true);
   const overview = await api.knowledgeOverview();
-  assert.ok(overview.products > 0);
+  assert.ok(overview.products_loaded > 0);
   const packs = await api.knowledgePacks();
-  assert.ok(packs.length > 0);
-  const detail = await api.knowledgePack(packs[0].product);
-  assert.equal(detail.product, packs[0].product);
+  assert.ok(packs.products.length > 0);
+  const detail = await api.knowledgePack(packs.products[0].product);
+  assert.equal(detail.product, packs.products[0].product);
   const drafts = await api.knowledgeDrafts();
   assert.ok(Array.isArray(drafts));
 });
@@ -896,7 +931,7 @@ test("the demo transport serves the knowledge pack page without a backend", asyn
 cd /home/sorc/workspaces/ARTEX/web && node --experimental-strip-types --test src/lib/api-knowledge.test.cjs
 ```
 
-预期：FAIL（mock 分支不存在 → `mockHandle` 落到默认返回 `{}`/`[]`，`overview.products` 为 undefined）。
+预期：FAIL（mock 分支不存在 → `mockHandle` 落到默认返回 `{}`/`[]`，`overview.products_loaded` 为 undefined）。
 
 - [ ] **Step 3: 实现**
 
