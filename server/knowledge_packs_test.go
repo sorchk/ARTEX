@@ -499,6 +499,22 @@ func TestKnowledgePackFileWriteMakesBackup(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(packRoot, "alpha", "vulns.jsonl")); err != nil {
 		t.Fatalf("写回后同目录的 vulns.jsonl 丢了: %v", err)
 	}
+
+	// 响应里的 backup 只回目录名：绝对路径会把服务器上的知识包根目录
+	// （以及部署结构）回显给调用方，而调用方只需要知道"退了哪个备份"。
+	var result knowledgeFileWriteResultDTO
+	if err := json.Unmarshal(body, &result); err != nil {
+		t.Fatalf("解析写回响应失败: %v", err)
+	}
+	if result.Backup == "" {
+		t.Fatal("响应里没有 backup")
+	}
+	if filepath.IsAbs(result.Backup) || strings.ContainsRune(result.Backup, filepath.Separator) {
+		t.Errorf("backup 应是目录名而不是路径，实际 %q", result.Backup)
+	}
+	if want := filepath.Base(matches[0]); result.Backup != want {
+		t.Errorf("backup = %q, want %q", result.Backup, want)
+	}
 }
 
 // TestKnowledgePackFileWriteRejectsPathEscape 守住路径越界：包目录之外的

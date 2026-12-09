@@ -226,7 +226,9 @@ type knowledgeFileWriteDTO struct {
 type knowledgeFileWriteResultDTO struct {
 	Path string `json:"path"`
 	Size int    `json:"size"`
-	// Backup 是这次写回之前的整个产品目录备份路径。
+	// Backup 是这次写回之前的整个产品目录备份的**目录名**
+	// （<product>.bak.<时间戳>Z-<4hex>，位于知识包根目录下的 .drafts/）。
+	// 只回名字，不回显服务器上的绝对路径。
 	Backup string `json:"backup"`
 }
 
@@ -756,7 +758,7 @@ func (s *Server) knowledgePackFileWrite(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, knowledgeFileWriteResultDTO{
 		Path:   name,
 		Size:   len(in.Content),
-		Backup: backup,
+		Backup: filepath.Base(backup),
 	})
 }
 

@@ -522,8 +522,9 @@ func compareVersion(a, b [3]int) int {
 //
 // The layout is sniffed: a pack with <product>/playbook.yaml directories is
 // read as layered, anything else as the legacy playbooks/ + vulns/ layout.
-// Both layouts produce the same Pack. A broken product never fails the load:
-// it is skipped and recorded in Pack.Issues.
+// The two layouts produce a Pack whose remaining fields mean the same thing
+// (Layout, Products and each Entry's SourceFile necessarily differ). A broken
+// product never fails the load: it is skipped and recorded in Pack.Issues.
 func Load(dir string) (*Pack, error) {
 	if dir == "" {
 		return nil, fmt.Errorf("surface: 空的知识包目录")
