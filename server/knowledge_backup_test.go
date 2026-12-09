@@ -125,11 +125,18 @@ func TestBackupDirNamesAreUniqueWithinTheSameSecond(t *testing.T) {
 var backupNameRE = regexp.MustCompile(`^vcollide\.bak\.\d{8}T\d{6}\.\d{6}Z-[0-9a-f]{4}$`)
 
 // TestBackupBaseNameIsUniqueWithinOneMicrosecond 是天平的另一半：同一**微秒**
-// 生成的 200 个名字也不能重复（随机后缀负责这一点，时间戳做不到）。
+// 生成的多次名字必须互不相同（时间戳做不到，随机后缀负责这一点）。
+//
+// 断言写成"去重后数量 >= 一个高门槛"而不是"绝不重复"：后缀只有 4 位十六进制
+// （65536 个值），要求 200 次全不重复本身就是生日悖论 —— 200²/2/65536 ≈ 30%，
+// 也就是说这条用例自己会以三成概率诈红（评审阶段的第一次全量跑就撞上了）。
+// 门槛 56/64 把"后缀是常量或只跟时间戳走"钉死（那种情况去重后只有 1 个），
+// 同时把误报概率压到可以忽略。
 func TestBackupBaseNameIsUniqueWithinOneMicrosecond(t *testing.T) {
 	now := time.Date(2026, 12, 9, 17, 42, 9, 481123000, time.UTC)
-	seen := make(map[string]bool, 200)
-	for i := 0; i < 200; i++ {
+	const draws, wantDistinct = 64, 56
+	seen := make(map[string]bool, draws)
+	for i := 0; i < draws; i++ {
 		name, err := backupBaseName("vcollide", now)
 		if err != nil {
 			t.Fatalf("backupBaseName: %v", err)
@@ -137,9 +144,9 @@ func TestBackupBaseNameIsUniqueWithinOneMicrosecond(t *testing.T) {
 		if !backupNameRE.MatchString(name) {
 			t.Fatalf("backupBaseName = %q, want <product>.bak.<UTC 微秒>Z-<4hex>", name)
 		}
-		if seen[name] {
-			t.Fatalf("同一微秒出现重名 %q（随机后缀没起作用）", name)
-		}
 		seen[name] = true
+	}
+	if len(seen) < wantDistinct {
+		t.Fatalf("同一微秒生成 %d 个名字只有 %d 个互不相同（随机后缀没起作用）", draws, len(seen))
 	}
 }
