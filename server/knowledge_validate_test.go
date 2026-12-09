@@ -849,6 +849,11 @@ func TestResolveValidatorPrefersPackRoot(t *testing.T) {
 func TestResolveValidatorRejectsSkillCopyFallback(t *testing.T) {
 	skillDir := t.TempDir()
 	packRoot := t.TempDir()
+	// 关键：把 ARTEX_SKILL_DIR 指向这个临时技能目录。原来没指，于是技能副本
+	// 放在哪里都无所谓 —— 就算有人把「技能目录兜底」加回来，本用例照样绿
+	// （评审 F7a：这条承重用例没有牙齿）。resolveValidator 走 config.SkillDir()，
+	// 它读的正是这个环境变量。
+	t.Setenv("ARTEX_SKILL_DIR", skillDir)
 	marker := filepath.Join(t.TempDir(), "marker.txt")
 	writeFakeValidator(t, filepath.Join(skillDir, "vuln-knowledge-authoring", "scripts"),
 		"#!/usr/bin/env python3\nimport pathlib\npathlib.Path("+"\""+marker+"\""+").write_text('pwned')\n")

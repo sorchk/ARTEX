@@ -414,3 +414,58 @@ func TestToolResolveNoShellFailsClosedWhenToolTableUnreadable(t *testing.T) {
 		t.Errorf("日志里没有点名是哪个 agent: %q", logged)
 	}
 }
+
+// TestCreateCustomToolEndpointRejectsNoShellAgentBinding 守住 F7b：绑定层的
+// no_shell 门禁必须挂在**真接口**上，而不只是那个 helper 上。
+//
+// 原用例直接调 checkNoShellCustomBinding，所以把 pgCreateCustomTool 里那句
+// 调用删掉，测试照样全绿 —— 门禁的连线没人守。这里走 HTTP：
+// POST /api/tools/custom，agents 里带 no_shell 的 knowledge_author ⇒ 400，
+// 且库里一行都不许留下。
+func TestCreateCustomToolEndpointRejectsNoShellAgentBinding(t *testing.T) {
+	s, pg := noshellAssemblyFixture(t)
+
+	a, err := pg.GetAgentByKey("knowledge_author")
+	if err != nil || a == nil {
+		t.Fatalf("knowledge_author agent missing: err=%v", err)
+	}
+	if !a.NoShell {
+		t.Fatalf("knowledge_author.no_shell = false, want true (seeded by db)")
+	}
+
+	const key = "noshell_probe_http"
+	t.Cleanup(func() { _ = pg.DeleteCustomTool(key) })
+	if err := pg.DeleteCustomTool(key); err != nil {
+		t.Fatalf("pre-clean %s: %v", key, err)
+	}
+
+	tok, err := signJWT(s.jwtKey)
+	if err != nil {
+		t.Fatalf("sign jwt: %v", err)
+	}
+	body, _ := json.Marshal(map[string]any{
+		"key":         key,
+		"kind":        "command",
+		"description": "probe",
+		"agents":      []string{"knowledge_author"},
+		"enabled":     true,
+		"exec":        map[string]any{"command": "echo", "args": []string{"hi"}},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/tools/custom", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("绑定 command 工具给 no_shell agent: status = %d, want 400 (body %s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "不执行任何命令") {
+		t.Fatalf("400 的文案没说明原因: %s", rec.Body.String())
+	}
+	if row, err := pg.GetTool(key); err != nil {
+		t.Fatalf("read tool %s: %v", key, err)
+	} else if row != nil {
+		t.Fatalf("被拒的绑定仍然落库了: %+v", row)
+	}
+}
