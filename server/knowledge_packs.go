@@ -305,6 +305,21 @@ func knowledgePackProductFatal(p *surface.Pack, product string) bool {
 	return false
 }
 
+// knowledgeNewlySkipped 返回 after 里新出现、before 里没有的作废产品（升序）。
+//
+// 写回校验要问的是"这一笔写入有没有让**别的**产品消失"，所以比较写前写后的
+// 作废集合，而不是只看被写的那个产品。
+func knowledgeNewlySkipped(before, after map[string]bool) []string {
+	var out []string
+	for product := range after {
+		if !before[product] {
+			out = append(out, product)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // knowledgeSeverityCounts 按 severity_hint 统计利用面数量（空串归 unknown）。
 func knowledgeSeverityCounts(entries []surface.Entry) map[string]int {
 	out := map[string]int{}
@@ -678,6 +693,20 @@ func (s *Server) knowledgePackFileWrite(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	// 3b. 写前基线：记下当前被判作废的产品集合。写回之后要拿它比较，才能发现
+	// "这笔写入把别的产品写废了"——只检查被写的产品会漏掉跨产品残留（例如
+	// 给 alpha 加一条私有能力，beta 的利用面引用了它，于是 beta 被
+	// private_cap_shared 判废，而 alpha 自己好端端的）。
+	//
+	// 读不动就当基线为空：写前读不动的包本来也写不进来（下面的写后重载同样
+	// 会失败并回滚），这里不能因此拦下写入。
+	skippedBefore := map[string]bool{}
+	if base, lerr := surface.Load(packRoot); lerr != nil {
+		log.Printf("WARN [knowledge] 写回前读取知识包失败，无法比较作废产品集合（仍会校验被写产品自身）: %v", lerr)
+	} else {
+		skippedBefore = knowledgeSkippedProducts(base)
+	}
+
 	// 4./5. 备份整个产品目录，再把备份原样拷回来。
 	backup, err := backupProductDir(packRoot, product)
 	if err != nil {
@@ -710,6 +739,14 @@ func (s *Server) knowledgePackFileWrite(w http.ResponseWriter, r *http.Request) 
 		rollbackProductDir(productDir, backup)
 		// 注意：这里**不能**失效缓存——磁盘已经回到写前状态了。
 		writeErr(w, http.StatusUnprocessableEntity, "写回后该产品包校验失败，已回滚")
+		return
+	}
+	// 7b. 跨产品残留：写入不该把别的产品打成作废。作废集合变大就回滚——否则
+	// 接口回 200，而那个产品悄悄从在线包里消失了。
+	if added := knowledgeNewlySkipped(skippedBefore, knowledgeSkippedProducts(p)); len(added) > 0 {
+		rollbackProductDir(productDir, backup)
+		log.Printf("[knowledge] 写回 %s/%s 让其它产品被判作废: %v", product, name, added)
+		writeErr(w, http.StatusConflict, "写回后这些产品包被判作废："+strings.Join(added, "、")+"，已回滚")
 		return
 	}
 

@@ -376,6 +376,81 @@ func TestKnowledgePackFilesRead(t *testing.T) {
 	}
 }
 
+// TestKnowledgePackFileWriteRejectsBreakingOtherProduct 守住写回的跨产品底线。
+//
+// 写 alpha 的文件，却让 beta 被判作废：只校验"被写的产品"时接口会回 200，而
+// beta 当场从在线包里消失（它自己的文件一个都没坏，所以没有任何报错）。
+// 作废集合变大 ⇒ 回滚 + 409，磁盘回到写前状态。
+func TestKnowledgePackFileWriteRejectsBreakingOtherProduct(t *testing.T) {
+	h, tok, packRoot := draftTestEnv(t)
+	knowledgePackFixture(t, packRoot, map[string]knowledgeFixtureProduct{
+		"alpha": {Severity: "high"},
+		"beta":  {Severity: "high"},
+	})
+	// beta 的利用面引用了一条还不是基线能力的 id：写前它只是"解析不到"的普通
+	// 引用（旧词表允许），alpha 一旦把它声明成自己的私有能力，beta 就变成
+	// "引用别人的私有能力"，按 private_cap_shared 整包作废。
+	betaPlaybook := `product: beta
+entries:
+  - entry: beta_entry
+    name: beta 利用面
+    surface: rce
+    cves: []
+    severity_hint: high
+    grants:
+      - cap: cap.alpha_only
+        scope: host
+`
+	betaFile := filepath.Join(packRoot, "beta", "playbook.yaml")
+	knowledgeFixtureWrite(t, betaFile, betaPlaybook)
+
+	// 前提自检：写前整包干净，没有产品被判作废。
+	before, err := surface.Load(packRoot)
+	if err != nil {
+		t.Fatalf("写前加载失败: %v", err)
+	}
+	if len(before.Issues) != 0 {
+		t.Fatalf("写前不该有 issue，实际 %+v", before.Issues)
+	}
+
+	// alpha 声明一条私有能力，正好被 beta 引用。
+	written := `version: 1
+capabilities:
+  - id: cap.alpha_only
+    name: alpha 私有能力
+    scopes: [host]
+`
+	code, body := draftDo(t, h, tok, "PUT", "/api/knowledge/packs/alpha/files/capabilities.yaml",
+		map[string]string{"content": written})
+	if code != http.StatusConflict {
+		t.Fatalf("PUT 应回 409（把别的产品写废了），实际 %d (body %s)", code, body)
+	}
+	if !strings.Contains(string(body), "beta") {
+		t.Errorf("错误文案应点出被写废的产品 beta，实际 %s", body)
+	}
+
+	// 回滚：alpha 的 capabilities.yaml 不该留下，beta 的 playbook 也不该变。
+	if _, err := os.Stat(filepath.Join(packRoot, "alpha", "capabilities.yaml")); !os.IsNotExist(err) {
+		t.Errorf("写入应被回滚，alpha/capabilities.yaml 仍存在 (err=%v)", err)
+	}
+	got, err := os.ReadFile(betaFile)
+	if err != nil {
+		t.Fatalf("回滚后读 beta playbook 失败: %v", err)
+	}
+	if string(got) != betaPlaybook {
+		t.Errorf("beta 的 playbook 不该被改动")
+	}
+
+	// 写后整包仍干净。
+	after, err := surface.Load(packRoot)
+	if err != nil {
+		t.Fatalf("写后加载失败: %v", err)
+	}
+	if len(after.Issues) != 0 {
+		t.Errorf("回滚后不该留下 issue，实际 %+v", after.Issues)
+	}
+}
+
 // TestKnowledgePackFileWriteMakesBackup 守住写回的备份语义：整个产品目录
 // 先挪进 .drafts/<product>.bak.<ts>/，再写新内容；备份里是原文，
 // 同一目录的其它文件不能丢。
