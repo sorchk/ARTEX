@@ -2360,3 +2360,102 @@ export interface AnnualReport {
   traffic: AnnualTrafficStats;
   rhythm: AnnualRhythmStats;
 }
+
+// ---- 漏洞知识包（Knowledge Pack）----
+// 字段与后端 DTO 一一对应：server/knowledge_packs.go、server/knowledge_drafts.go、
+// server/knowledge_validate.go、db/knowledge_metrics.go。后端没有的字段不要往这里加。
+export interface KnowledgeIssue {
+  product: string;
+  kind: string;
+  ref: string;
+  message: string;
+}
+export interface KnowledgeEntry {
+  entry: string;
+  name: string;
+  surface: string;
+  cves: string[];
+  severity_hint: string;
+  product: string;
+  source_file: string;
+}
+export interface KnowledgeVuln {
+  cve: string;
+  product: string;
+  severity: string;
+  surface: string;
+  summary: string;
+  playbook_entry: string;
+  affected_versions: string[];
+}
+export interface KnowledgePack {
+  product: string;
+  entries: KnowledgeEntry[];
+  vulns: KnowledgeVuln[];
+  severity: Record<string, number>;
+  overrides: string[];
+  issues: KnowledgeIssue[];
+}
+export interface KnowledgePacks {
+  loaded: number;
+  total: number;
+  products: KnowledgePack[];
+}
+export interface KnowledgeWindowMetrics {
+  tasks: number;
+  rounds: number;
+  avg_armed: number;
+  avg_parked: number;
+  avg_na: number;
+  missed_signals: number;
+  orphan_grants: number;
+  revoked_grants: number;
+}
+export interface KnowledgeOverview {
+  layout: string;
+  products_loaded: number;
+  products_total: number;
+  entries: number;
+  capabilities: number;
+  signals: number;
+  vulns: number;
+  techs: number;
+  severity: Record<string, number>;
+  overridden: Record<string, string[]>;
+  issues: KnowledgeIssue[];
+  metrics: { window_7d: KnowledgeWindowMetrics; window_30d: KnowledgeWindowMetrics };
+}
+export interface KnowledgeComparisonGroup {
+  tasks: number;
+  rounds: number;
+  avg_armed: number;
+  avg_parked: number;
+  avg_na: number;
+  avg_version_unknown_ratio: number;
+  avg_findings: number;
+  avg_confirmed_findings: number;
+  total_missed_signals: number;
+  total_orphan_grants: number;
+}
+export interface KnowledgeComparison {
+  enabled: KnowledgeComparisonGroup;
+  disabled: KnowledgeComparisonGroup;
+}
+export interface KnowledgeDraft {
+  id: string;
+  product: string;
+  conversation_id: string;
+  status: "editing" | "validated" | "adopted";
+  dir: string;
+  validation: string;
+  created_at: string;
+  updated_at: string;
+}
+export interface KnowledgeValidationResult {
+  ok: boolean;
+  exit_code: number;
+  errors: string[];
+  warnings: string[];
+  output: string;
+  truncated: boolean;
+}

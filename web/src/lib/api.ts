@@ -66,6 +66,14 @@ import type {
   InterceptRule,
   JudgeConfig,
   JudgeUsage,
+  KnowledgeComparison,
+  KnowledgeDraft,
+  KnowledgeIssue,
+  KnowledgeOverview,
+  KnowledgePack,
+  KnowledgePacks,
+  KnowledgeValidationResult,
+  KnowledgeWindowMetrics,
   LLMPoolStatus,
   LLMProfile,
   LLMRecordDetail,
@@ -243,6 +251,9 @@ export class ApiError extends Error {
     message: string,
     public readonly code?: string,
     public readonly params?: Record<string, unknown>,
+    // HTTP 状态码：调用方（例如知识包错误映射）需要区分 503「未安装」这类
+    // 语义化失败。它是可选的，不传就不影响既有调用点。
+    public readonly status?: number,
   ) {
     super(message);
     this.name = "ApiError";
@@ -282,7 +293,7 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
       document.cookie = "artex_token=; path=/; max-age=0";
       window.location.href = "/login";
     }
-    throw new ApiError(message, code, params);
+    throw new ApiError(message, code, params, r.status);
   }
   if (r.status === 204) return undefined as T;
   return r.json();
@@ -371,6 +382,29 @@ const del = <T>(p: string, body?: unknown) =>
 
 // Go serializes nil slices as JSON null — coerce to [].
 const arr = <T>(x: T[] | null | undefined): T[] => x ?? [];
+
+// 知识包实战度量的零值窗口。后端在拿不到度量时可能整体吐 null，
+// 页面访问 overview.metrics.window_7d 会直接崩，所以兜一个全 0 的窗口。
+const zeroKnowledgeWindow = (): KnowledgeWindowMetrics => ({
+  tasks: 0,
+  rounds: 0,
+  avg_armed: 0,
+  avg_parked: 0,
+  avg_na: 0,
+  missed_signals: 0,
+  orphan_grants: 0,
+  revoked_grants: 0,
+});
+
+// 线上形状：集合字段可能被 Go 序列化成 null，归一化后才当知识包类型用。
+type RawKnowledgeOverview = Omit<KnowledgeOverview, "severity" | "overridden" | "issues" | "metrics"> & {
+  severity: Record<string, number> | null;
+  overridden: Record<string, string[]> | null;
+  issues: KnowledgeIssue[] | null;
+  metrics: KnowledgeOverview["metrics"] | null;
+};
+
+type RawKnowledgePacks = Omit<KnowledgePacks, "products"> & { products: KnowledgePack[] | null };
 
 // Empty Go slices can arrive as null from older servers. Keep proxy-pool
 // consumers safe across initial load, import, and health-check refreshes.
@@ -461,7 +495,7 @@ export const api = {
     });
     if (!response.ok) {
       const code = response.headers.get("X-Artex-Error-Code") ?? (response.status === 409 ? "backup_busy" : undefined);
-      throw new ApiError(`HEAD /system/backup/export: ${response.status}`, code);
+      throw new ApiError(`HEAD /system/backup/export: ${response.status}`, code, undefined, response.status);
     }
     const a = document.createElement("a");
     a.href = "/api/system/backup/export";
@@ -1994,4 +2028,32 @@ export const api = {
     get<AnnualReport>(`/reports/annual?year=${year}${refresh ? "&refresh=1" : ""}`),
   markAnnualReportSeen: (year = 2026) =>
     post<{ ok: boolean; year: number; seen: boolean }>("/reports/annual/seen", { year }),
+
+  // ---- 漏洞知识包（Knowledge Pack）----
+  // 后端把 nil slice / nil map 序列化成 null，所有集合都要在客户端兜底，
+  // 否则页面访问 .issues / .products / .metrics 会直接崩。
+  knowledgeOverview: () =>
+    get<RawKnowledgeOverview>("/knowledge/overview").then((r) => ({
+      ...r,
+      severity: r.severity ?? {},
+      overridden: r.overridden ?? {},
+      issues: arr(r.issues),
+      metrics: r.metrics ?? { window_7d: zeroKnowledgeWindow(), window_30d: zeroKnowledgeWindow() },
+    })),
+  knowledgePacks: () =>
+    get<RawKnowledgePacks>("/knowledge/packs").then((r) => ({
+      ...r,
+      products: arr(r.products),
+    })),
+  knowledgePack: (product: string) => get<KnowledgePack>(`/knowledge/packs/${encodeURIComponent(product)}`),
+  knowledgeDrafts: () => get<KnowledgeDraft[] | null>("/knowledge/drafts").then((r) => arr(r)),
+  knowledgeCreateDraft: (product: string, conversationId?: string) =>
+    post<KnowledgeDraft>("/knowledge/drafts", { product, conversation_id: conversationId ?? "" }),
+  knowledgeValidateDraft: (id: string) =>
+    post<KnowledgeValidationResult>(`/knowledge/drafts/${encodeURIComponent(id)}/validate`),
+  knowledgeAdoptDraft: (id: string) =>
+    post<{ adopted: boolean; backup: string }>(`/knowledge/drafts/${encodeURIComponent(id)}/adopt`),
+  // 丢弃草稿后端返回 204 无响应体。
+  knowledgeDiscardDraft: (id: string) => post<void>(`/knowledge/drafts/${encodeURIComponent(id)}/discard`),
+  knowledgeComparison: () => get<KnowledgeComparison>("/knowledge/comparison"),
 };
