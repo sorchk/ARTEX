@@ -125,8 +125,8 @@ skills/vuln-knowledge-authoring/
 POST /api/knowledge/drafts/{id}/validate
 ```
 
-服务端在**知识包自己的目录**里跑校验器（规范源 `<PACK_ROOT>/validate.py`，或技能内的只读副本），
-把 errors / warnings 回传给你：
+服务端在**知识包自己的目录**里跑校验器，且只认规范源 `<PACK_ROOT>/validate.py` 这一个位置——
+技能目录里那份校验器**不参与**服务端校验——把 errors / warnings 回传给你：
 
 - **零 error** → 可以交给用户采纳；
 - **有 error** → 按 `CHECKS.md` 的口径**改数据**，再请求一次校验；
@@ -143,7 +143,9 @@ bash "${SKILL_DIR}/scripts/validate_pack.sh"
 
 该脚本优先调服务端接口；拿不到 JWT / 接口未就绪时回退到
 `python3 <PACK_ROOT>/validate.py --dir <draft> --base <PACK_ROOT> --strict`。
-`${SKILL_DIR}` 由 harness 在注入技能时展开成技能目录的绝对路径。
+`--strict` 只属于这条**离线**路径 —— 走服务端接口时不要操心它。
+`${SKILL_DIR}` 由 harness 在注入技能时展开成技能目录的绝对路径；只有这个脚本
+在 `<PACK_ROOT>/validate.py` 缺失时会退到技能内的只读副本，服务端没有这层兜底。
 
 **知识包没装时**：脚本 exit=2 并打印处理方式。此时**停止并报告**，不要猜路径、不要改校验器、
 不要从别处拷一份数据来凑。

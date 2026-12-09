@@ -1399,3 +1399,35 @@ func TestValidatorTrustRejectsOtherWritableValidator(t *testing.T) {
 		t.Fatalf("error message %q does not mention 权限 0662", err.Error())
 	}
 }
+
+// TestSkillDocDoesNotPromiseSkillCopyValidator 守住 F8：SKILL.md 是 agent 在
+// 运行时真的会读的交付物，它对「服务端在哪儿跑校验器」的说法必须与代码一致。
+//
+// 代码事实：resolveValidator 只读 <PACK_ROOT>/validate.py；技能内的只读副本只
+// 服务于离线脚本 scripts/validate_pack.sh。文档里若又把副本写成服务端的兜底，
+// agent 就会以为「包里的 validate.py 没了也能验」——而服务端只会 503。
+func TestSkillDocDoesNotPromiseSkillCopyValidator(t *testing.T) {
+	path := filepath.Join("..", "skills", "vuln-knowledge-authoring", "SKILL.md")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Skipf("SKILL.md 不在当前检出（%v），跳过", err)
+	}
+	doc := string(raw)
+
+	start := strings.Index(doc, "**校验（服务端接口")
+	if start < 0 {
+		t.Fatalf("SKILL.md 里找不到「**校验（服务端接口」这一段，用例需要跟着改")
+	}
+	end := strings.Index(doc[start:], "请求校验时的草稿 id")
+	if end < 0 {
+		t.Fatalf("SKILL.md 里找不到服务端校验段的结尾（「请求校验时的草稿 id」），用例需要跟着改")
+	}
+	para := doc[start : start+end]
+
+	if !strings.Contains(para, "<PACK_ROOT>/validate.py") {
+		t.Fatalf("服务端校验段没写清规范源位置 <PACK_ROOT>/validate.py：\n%s", para)
+	}
+	if strings.Contains(para, "副本") {
+		t.Fatalf("服务端校验段又许诺了「技能内的只读副本」（resolveValidator 只读 <PACK_ROOT>/validate.py）：\n%s", para)
+	}
+}
