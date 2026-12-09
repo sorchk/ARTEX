@@ -692,3 +692,49 @@ func TestKnowledgeDraftCreateRejectsOversizeBody(t *testing.T) {
 		t.Fatalf("oversize body created %d draft row(s), want 0", after-before)
 	}
 }
+
+// TestEnsureDraftRowForProductUsesRetryHelper 守住 F11：knowledge_draft_write
+// 建草稿行必须和 REST 路径一样走 insertKnowledgeDraftWithRetry，不能直接
+// pg.CreateKnowledgeDraft —— 否则 draftIDFor 撞上主键的那一次就是 500
+// （评审 I-1 在工具路径上留下的漏网之鱼，注释还谎称「Task 10 已统一处理」）。
+//
+// 做法：给本用例专用的产品建一条**部分唯一索引**，让它第二次插入必然 23505。
+// 于是「连续冲突」这条错误只可能由重试助手产生；直接 CreateKnowledgeDraft
+// 只会把 Postgres 的 duplicate key 原样吐出来。
+func TestEnsureDraftRowForProductUsesRetryHelper(t *testing.T) {
+	s, _, _, _ := validateServerEnv(t)
+	pg := s.m.pg
+	const product = "vretryprobe"
+	const idx = "knowledge_drafts_vretryprobe_uniq"
+
+	mustExec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := pg.Exec(q, args...); err != nil {
+			t.Fatalf("exec %q: %v", q, err)
+		}
+	}
+	_, _ = pg.Exec(`DROP INDEX IF EXISTS ` + idx)
+	mustExec(`DELETE FROM knowledge_drafts WHERE product=$1`, product)
+	mustExec(`CREATE UNIQUE INDEX ` + idx + ` ON knowledge_drafts (product) WHERE product='` + product + `'`)
+	t.Cleanup(func() {
+		_, _ = pg.Exec(`DROP INDEX IF EXISTS ` + idx)
+		_, _ = pg.Exec(`DELETE FROM knowledge_drafts WHERE product=$1`, product)
+	})
+
+	// 先塞一行 validated：ensureDraftRowForProduct 复用的只有 editing 行，
+	// 所以它一定会尝试插入第二行 ⇒ 必然撞上面那条唯一索引。
+	draftInsertRow(t, pg, "vretryprobe-seed", product, "/tmp/vretryprobe", time.Now())
+
+	dir := filepath.Join(t.TempDir(), product)
+	id, err := s.ensureDraftRowForProduct(product, dir)
+	if err == nil {
+		t.Fatalf("在「本产品只能有一行」的约束下居然插成功了（id=%q）——说明没走重试助手", id)
+	}
+	if !strings.Contains(err.Error(), "连续冲突") {
+		t.Fatalf("错误 %q 不是重试助手的口径（「草稿 id … 连续冲突，无法插入」）——"+
+			"直接调 CreateKnowledgeDraft 只会吐出 Postgres 的 duplicate key", err.Error())
+	}
+	if got := draftCountRows(t, pg, product); got != 1 {
+		t.Fatalf("产品 %q 的草稿行数 = %d, want 1（被拒的插入不得留下半行）", product, got)
+	}
+}

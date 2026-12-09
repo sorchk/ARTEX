@@ -412,17 +412,19 @@ func (s *Server) ensureDraftRowForProduct(product, draftDir string) (string, err
 	if err != nil {
 		return "", err
 	}
-	// NOTE：草稿 id 的唯一性（秒级时间戳 ⇒ 并发撞主键）由 Task 10 修复轮
-	// 统一处理（server/knowledge_drafts.go 的 draftIDFor），本轮不重复修。
-	if err := pg.CreateKnowledgeDraft(db.KnowledgeDraft{
+	// 和 REST 路径（createKnowledgeDraft）走**同一个**重试助手：draftIDFor 生成的
+	// id 在并发下仍有极小概率撞主键（评审 I-1），直接 CreateKnowledgeDraft 会把
+	// 那次碰撞变成 500。这里统一交给 insertKnowledgeDraftWithRetry，
+	// 工具路径与 REST 路径的错误语义因此保持一致。
+	//
+	// （旧注释说「唯一性由 Task 10 的 draftIDFor 统一处理，本轮不重复修」——
+	// 那是错的：draftIDFor 只负责把碰撞概率压低，撞上了还得靠这个助手换 id 重试。）
+	return insertKnowledgeDraftWithRetry(pg, db.KnowledgeDraft{
 		ID:      id,
 		Product: product,
 		Status:  "editing",
 		Dir:     draftDir,
-	}); err != nil {
-		return "", err
-	}
-	return id, nil
+	})
 }
 
 // toolKnowledgeDraftList lists the files of one product's draft directory.
