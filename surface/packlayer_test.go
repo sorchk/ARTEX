@@ -169,8 +169,13 @@ func TestLoadLayeredProductFailureIsolated(t *testing.T) {
 	if err != nil {
 		t.Fatalf("坏产品不应打挂全局: %v", err)
 	}
-	if want := []string{"alpha", "gamma"}; !reflect.DeepEqual(p.Products, want) {
-		t.Errorf("产品列表应为 %v，实际 %v", want, p.Products)
+	// 作废的 gamma **不**算已加载产品（F12）：Products 只列真的加载了的，
+	// 它单独出现在 SkippedProducts 里，明细在 Issues。
+	if want := []string{"alpha"}; !reflect.DeepEqual(p.Products, want) {
+		t.Errorf("已加载产品列表应为 %v，实际 %v", want, p.Products)
+	}
+	if want := []string{"gamma"}; !reflect.DeepEqual(p.SkippedProducts, want) {
+		t.Errorf("跳过产品列表应为 %v，实际 %v", want, p.SkippedProducts)
 	}
 	if len(p.Entries) != 1 || p.Entries[0].Product != "alpha" {
 		t.Errorf("alpha 应照常加载，实际 %+v", p.Entries)
@@ -414,4 +419,61 @@ func signalIDs(p *Pack) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// TestLoadLayeredSkippedProductGrantsNothing 守住 F12：产品被判作废后，
+// 它的基线 tech 不许再指纹、不许再授能力，产品名也不许留在 Products 里。
+//
+// tech 不是纯注释——Evaluate 的 ExtractVersions 会给匹配上的 tech 授出
+// info.version / info.banner 并落版本证据。只撤利用面与 CVE 而留着 tech，
+// 跳过就只跳了一半：被判作废的产品照样能被「产品名 + 版本」的事实命中。
+func TestLoadLayeredSkippedProductGrantsNothing(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "capabilities.yaml"), testCapabilitiesYAML)
+	writeFile(t, filepath.Join(root, "signals.yaml"), `version: 1
+techs:
+  - product: alpha
+    name_patterns: ["Alpha Server"]
+    version_patterns: ["Alpha/([0-9.]+)"]
+    grants:
+      - cap: c1
+  - product: gamma
+    name_patterns: ["Gamma Server"]
+    version_patterns: ["Gamma/([0-9.]+)"]
+    grants:
+      - cap: c1
+caps: []
+`)
+	writeFile(t, filepath.Join(root, "alpha", "playbook.yaml"), testPlaybookYAML)
+	// gamma 目录在但缺 playbook.yaml ⇒ product_load_failed ⇒ 整体作废。
+	writeFile(t, filepath.Join(root, "gamma", "vulns.jsonl"),
+		`{"cve":"CVE-2021-0002","product":"gamma","severity":"low"}`+"\n")
+
+	p, err := Load(root)
+	if err != nil {
+		t.Fatalf("坏产品不应打挂全局: %v", err)
+	}
+	if want := []string{"alpha"}; !reflect.DeepEqual(p.Products, want) {
+		t.Fatalf("已加载产品列表应为 %v，实际 %v（作废的产品不许留在 Products 里）", want, p.Products)
+	}
+	if want := []string{"gamma"}; !reflect.DeepEqual(p.SkippedProducts, want) {
+		t.Fatalf("跳过产品列表应为 %v，实际 %v（跳过必须可见）", want, p.SkippedProducts)
+	}
+	if len(p.Techs) != 1 || p.Techs[0].Product != "alpha" {
+		t.Fatalf("tech 规则应只剩 alpha 的 1 条，实际 %+v", p.Techs)
+	}
+
+	// alpha 的 tech 照常工作：别把过滤做成「谁都指纹不了」。
+	alphaFact := Fact{ID: 1, Summary: "Alpha Server Alpha/1.2.3 running", Confidence: ConfidenceObserved}
+	if ev := p.ExtractVersions(alphaFact); len(ev) != 1 || ev[0].Product != "alpha" {
+		t.Fatalf("alpha 应照常指纹出版本证据，实际 %+v", ev)
+	}
+	// gamma 的 tech 撤掉了：既不指纹，也不授 info.version。
+	gammaFact := Fact{ID: 2, Summary: "Gamma Server Gamma/1.2.3 running", Confidence: ConfidenceObserved}
+	if ev := p.ExtractVersions(gammaFact); len(ev) != 0 {
+		t.Fatalf("作废产品的 tech 不许再指纹，实际 %+v", ev)
+	}
+	if p.ProductMatch("gamma", gammaFact.Summary) {
+		t.Fatalf("作废产品不该再被 tech 匹配")
+	}
 }

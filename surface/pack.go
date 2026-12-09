@@ -228,9 +228,17 @@ type Pack struct {
 	Dir string
 	// Layout is the on-disk layout the pack was read from.
 	Layout PackLayout
-	// Products lists the product directories of a layered pack, in ascending
-	// name order. It is empty for a legacy pack.
+	// Products lists the product directories of a layered pack that actually
+	// loaded, in ascending name order. It is empty for a legacy pack.
+	//
+	// 被判作废（fatal issue）的产品**不**在这里：早先它列的是「发现到的产品
+	// 目录」，于是按 Products 遍历的代码会把一个已经连利用面、CVE、tech 一起
+	// 撤掉的产品当成在线产品。作废的产品名在 SkippedProducts，明细在 Issues。
 	Products []string
+	// SkippedProducts lists the product directories that were discovered but
+	// skipped because of a fatal issue, in ascending name order. 只报告，不参与
+	// 加载：它存在的意义就是让「跳过」这件事对消费者可见。
+	SkippedProducts []string
 	// Issues records what was skipped or rejected while loading. A bad
 	// product is one issue, never a failed load.
 	Issues []PackIssue

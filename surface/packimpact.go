@@ -514,6 +514,45 @@ func withoutSkippedEntries(entries []Entry, skipped map[string]bool) []Entry {
 	return out
 }
 
+// withoutSkippedTechs 丢掉被跳过产品的 tech 规则（不改入参）。
+//
+// tech 不是纯注释：ExtractVersions 用它给「产品名 + 版本」的事实授出
+// info.version / info.banner 并落版本证据。产品被判作废后它的 tech 若留着，
+// 跳过就只跳了一半。
+func withoutSkippedTechs(techs []Tech, skipped map[string]bool) []Tech {
+	out := make([]Tech, 0, len(techs))
+	for _, t := range techs {
+		if skipped[t.Product] {
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+// withoutSkippedNames 从产品名列表里去掉被跳过的产品（不改入参；入参已升序，
+// 结果保持升序）。
+func withoutSkippedNames(names []string, skipped map[string]bool) []string {
+	out := make([]string, 0, len(names))
+	for _, n := range names {
+		if skipped[n] {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+// skippedProductNames 把跳过集合摊成升序名字列表（报告用）。
+func skippedProductNames(skipped map[string]bool) []string {
+	out := make([]string, 0, len(skipped))
+	for name := range skipped {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // withoutSkippedVulns 丢掉被跳过产品的 CVE（不改入参）。
 func withoutSkippedVulns(vulns []Vuln, skipped map[string]bool) []Vuln {
 	out := make([]Vuln, 0, len(vulns))

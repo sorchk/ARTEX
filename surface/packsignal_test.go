@@ -632,9 +632,10 @@ techs:
 		if want := []string{"beta"}; !reflect.DeepEqual(entryProducts(p), want) {
 			t.Errorf("应只剩 beta 的利用面 %v，实际 %v", want, entryProducts(p))
 		}
-		// 一条都不许写回：越界的 tech 规则不能留在表里。
-		if tech, ok := p.tech("alpha"); !ok || !reflect.DeepEqual(tech.NamePatterns, []string{"alpha-baseline"}) {
-			t.Errorf("被拒的 tech 覆盖不该生效，实际 %+v", tech)
+		// 一条都不许写回：越界的 tech 规则不能留在表里；而且 alpha 已整体作废，
+		// 连它的基线 tech 也一并撤掉（F12：作废产品不许再指纹、再授能力）。
+		if tech, ok := p.tech("alpha"); ok {
+			t.Errorf("作废的产品包不该留下任何 tech 规则，实际 %+v", tech)
 		}
 	})
 

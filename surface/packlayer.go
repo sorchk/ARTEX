@@ -251,7 +251,6 @@ func (p *Pack) loadLayered(dir string) error {
 	for _, product := range products {
 		p.loadProduct(dir, product)
 	}
-	p.Products = products
 
 	// 覆盖校验放在最后：影响面与跨产品冲突都要看全体产品的有效词表，边加载
 	// 边判会让结果依赖目录顺序。它从不返回错误，坏包只跳过自身并留 issue。
@@ -266,11 +265,23 @@ func (p *Pack) loadLayered(dir string) error {
 	// Pack.Issues 里让页面标红。loadProduct 阶段已回滚的失败产品在这里只是
 	// 再过滤一次（没有残留条目）。
 	skipped := p.skippedProducts()
-	if len(skipped) == 0 {
-		return nil
+	p.SkippedProducts = skippedProductNames(skipped)
+	loaded := products
+	if len(skipped) > 0 {
+		p.Entries = withoutSkippedEntries(p.Entries, skipped)
+		p.Vulns = withoutSkippedVulns(p.Vulns, skipped)
+		// tech 规则也要撤（评审 F12）：<PACK_ROOT>/signals.yaml 的 techs 按
+		// product 字段归属，而 ExtractVersions 会给匹配上的 tech 授出
+		// info.version / info.banner 并落版本证据。只撤利用面与 CVE、留着它的
+		// tech，等于跳过只跳了一半：被判作废的产品照样能被指纹、照样授能力。
+		p.Techs = withoutSkippedTechs(p.Techs, skipped)
+		// Products 只列**真的加载了**的产品。原来它列的是「发现到的产品目录」，
+		// 消费者（页面、概览计数、任何按 Products 遍历的代码）会把已经整体撤掉
+		// 的产品当成在线产品——这是评审点名的 API 陷阱。作废的产品名改放
+		// SkippedProducts，明细仍在 Issues 里（页面据此标红）。
+		loaded = withoutSkippedNames(products, skipped)
 	}
-	p.Entries = withoutSkippedEntries(p.Entries, skipped)
-	p.Vulns = withoutSkippedVulns(p.Vulns, skipped)
+	p.Products = loaded
 	return nil
 }
 
