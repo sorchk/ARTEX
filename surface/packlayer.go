@@ -137,6 +137,17 @@ func isPackContainerDir(name string) bool {
 	return packContainerDirs[name]
 }
 
+// IsPackContainerDir reports whether a top-level directory name belongs to the
+// container whitelist (playbooks/、vulns/、tests/、examples/、__pycache__ …):
+// it is part of the pack layout and never a product.
+//
+// It is the exported face of isPackContainerDir for callers outside this
+// package (the server's pack file API refuses to treat these as products).
+// 名单只有一份：加新容器目录时改上表即可，server 侧不会漏。
+func IsPackContainerDir(name string) bool {
+	return isPackContainerDir(name)
+}
+
 // strayProductDirs 返回一级子目录里「像产品目录但没有 playbook.yaml」的目录名
 // （升序）。"." 开头的草稿区、以及容器目录白名单（playbooks/、vulns/、
 // tests/、examples/、__pycache__/）都不算。

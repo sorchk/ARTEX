@@ -319,6 +319,12 @@ var (
 	knowledgeCacheTask  int64
 	knowledgeCacheAt    time.Time
 	knowledgeCacheState *knowledgeState
+	// knowledgeCacheGeneration counts how often the cached picture was really
+	// dropped. It exists because invalidation has no other observable effect
+	// (the next evaluation simply recomputes the same picture), so a caller
+	// that forgets to invalidate is invisible to tests. Guarded by
+	// knowledgeCacheMu like the rest of the cache state.
+	knowledgeCacheGeneration uint64
 )
 
 // knowledgeCacheTTL bounds how stale the cached picture may be. A round is
@@ -393,7 +399,18 @@ func invalidateKnowledgeCache() {
 	knowledgeCacheMu.Lock()
 	knowledgeCacheState = nil
 	knowledgeCacheTask = 0
+	knowledgeCacheGeneration++
 	knowledgeCacheMu.Unlock()
+}
+
+// KnowledgeCacheGeneration returns how many times the knowledge cache has been
+// invalidated. It is an observability hook for callers outside this package
+// (the server's pack write-back endpoint asserts that a successful write
+// really drops the cache); it carries no behaviour of its own.
+func KnowledgeCacheGeneration() uint64 {
+	knowledgeCacheMu.Lock()
+	defer knowledgeCacheMu.Unlock()
+	return knowledgeCacheGeneration
 }
 
 // InvalidateKnowledgeCache drops the cached knowledge picture. It is the

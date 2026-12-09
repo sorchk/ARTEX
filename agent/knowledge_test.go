@@ -198,3 +198,23 @@ func TestKnowledgeFileSignatureIgnoresDrafts(t *testing.T) {
 		t.Errorf("改了基线文件后签名没变，重载不会发生")
 	}
 }
+
+// TestKnowledgeCacheGenerationIncrements 守住缓存失效的可观测性：失效必须
+// 真的发生（计数自增），而不是被删掉之后测试仍然全绿。
+//
+// 背景（Task 12 评审 Important-4）：失效的可见效果只是「下一轮重算一遍、结果
+// 一样」，没有任何可断言的副作用，所以把 server 侧的 InvalidateKnowledgeCache()
+// 调用删掉时知识包测试全绿——零覆盖。这个计数器把失效变成事实。
+func TestKnowledgeCacheGenerationIncrements(t *testing.T) {
+	before := KnowledgeCacheGeneration()
+	InvalidateKnowledgeCache()
+	after := KnowledgeCacheGeneration()
+	if after != before+1 {
+		t.Fatalf("InvalidateKnowledgeCache 之后计数 = %d, want %d", after, before+1)
+	}
+	// 内部入口是真正的失效动作，同样要计数（导出入口只是转调它）。
+	invalidateKnowledgeCache()
+	if got := KnowledgeCacheGeneration(); got != after+1 {
+		t.Fatalf("invalidateKnowledgeCache 之后计数 = %d, want %d", got, after+1)
+	}
+}

@@ -9,6 +9,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/surface"
 )
 
 // 漏洞知识包 Task 12：只读 API、统计卡与实战度量的测试。
@@ -125,12 +128,13 @@ type knowledgeIssuePayload struct {
 	Message string `json:"message"`
 }
 
-// knowledgeEntryPayload 是一个利用面（surface.Entry 同样没有 json tag）。
+// knowledgeEntryPayload 是一个利用面。surface.Entry 没有 json tag，线上是
+// 服务端 DTO 的小写 key（Minor-1）。
 type knowledgeEntryPayload struct {
-	Entry        string `json:"Entry"`
-	Name         string `json:"Name"`
-	SeverityHint string `json:"SeverityHint"`
-	Product      string `json:"Product"`
+	Entry        string `json:"entry"`
+	Name         string `json:"name"`
+	SeverityHint string `json:"severity_hint"`
+	Product      string `json:"product"`
 }
 
 // knowledgeMetricsPayload 是一个时间窗的实战度量。
@@ -146,18 +150,21 @@ type knowledgeMetricsPayload struct {
 }
 
 // knowledgeOverviewPayload 是统计卡。
+//
+// products_loaded 是「已加载产品数」——旧名字 products 被读成「产品总数」是
+// 误读的根源（Minor-4）。
 type knowledgeOverviewPayload struct {
-	Layout        string                  `json:"layout"`
-	Products      int                     `json:"products"`
-	ProductsTotal int                     `json:"products_total"`
-	Entries       int                     `json:"entries"`
-	Capabilities  int                     `json:"capabilities"`
-	Signals       int                     `json:"signals"`
-	Vulns         int                     `json:"vulns"`
-	Techs         int                     `json:"techs"`
-	Severity      map[string]int          `json:"severity"`
-	Issues        []knowledgeIssuePayload `json:"issues"`
-	Metrics       struct {
+	Layout         string                  `json:"layout"`
+	ProductsLoaded int                     `json:"products_loaded"`
+	ProductsTotal  int                     `json:"products_total"`
+	Entries        int                     `json:"entries"`
+	Capabilities   int                     `json:"capabilities"`
+	Signals        int                     `json:"signals"`
+	Vulns          int                     `json:"vulns"`
+	Techs          int                     `json:"techs"`
+	Severity       map[string]int          `json:"severity"`
+	Issues         []knowledgeIssuePayload `json:"issues"`
+	Metrics        struct {
 		Window7  knowledgeMetricsPayload `json:"window_7d"`
 		Window30 knowledgeMetricsPayload `json:"window_30d"`
 	} `json:"metrics"`
@@ -221,8 +228,8 @@ func TestKnowledgeOverviewCountsPack(t *testing.T) {
 	if got.Layout != "layered" {
 		t.Errorf("layout = %q, want %q", got.Layout, "layered")
 	}
-	if got.Products != 2 {
-		t.Errorf("products = %d, want 2", got.Products)
+	if got.ProductsLoaded != 2 {
+		t.Errorf("products_loaded = %d, want 2", got.ProductsLoaded)
 	}
 	if got.ProductsTotal != 2 {
 		t.Errorf("products_total = %d, want 2", got.ProductsTotal)
@@ -522,10 +529,417 @@ func TestKnowledgePacksOverviewReportsPackIssues(t *testing.T) {
 	if !strings.Contains(strings.ToLower(fmt.Sprint(got.Issues)), "override_undeclared") {
 		t.Fatalf("统计卡里没有 override_undeclared issue: %+v", got.Issues)
 	}
-	if got.Products != 1 {
-		t.Errorf("products = %d, want 1（alpha 判作废，只剩 beta）", got.Products)
+	if got.ProductsLoaded != 1 {
+		t.Errorf("products_loaded = %d, want 1（alpha 判作废，只剩 beta）", got.ProductsLoaded)
 	}
 	if got.ProductsTotal != 2 {
 		t.Errorf("products_total = %d, want 2", got.ProductsTotal)
+	}
+}
+
+// ---------- 修复轮 R1：软链逃逸 / 产品真实性 / 体积上限 / 写回校验 ----------
+
+// knowledgeSymlink 建一个符号链接；本机不支持时跳过用例（不是失败：
+// 这组用例守的是「软链能不能突破包边界」，没有软链就没得守）。
+func knowledgeSymlink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("本机不支持创建符号链接: %v", err)
+	}
+}
+
+// knowledgeProductFatal 报告该产品在包里是否被判作废（出现 fatal 类 issue）。
+func knowledgeProductFatal(p *surface.Pack, product string) bool {
+	for _, is := range p.Issues {
+		if is.Product == product && surface.IsFatalIssueKind(is.Kind) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestKnowledgePackFilesRejectSymlinkProductDir 守住 Critical-1 的读侧第一道
+// 闸：产品目录本身是软链 ⇒ 400，且响应体里不能出现包外内容（评审实测能读出
+// 包外 JWT_SECRET / /etc/passwd）。
+func TestKnowledgePackFilesRejectSymlinkProductDir(t *testing.T) {
+	h, tok, packRoot := draftTestEnv(t)
+	knowledgePackFixture(t, packRoot, map[string]knowledgeFixtureProduct{
+		"alpha": {Severity: "high"},
+	})
+
+	// 包外目录：形状像一个产品（有 playbook.yaml），另放一份「机密」。
+	outside := t.TempDir()
+	knowledgeFixtureWrite(t, filepath.Join(outside, "playbook.yaml"), "product: beta\nentries: []\n")
+	knowledgeFixtureWrite(t, filepath.Join(outside, "secret.env"), "TOP-SECRET-OUTSIDE-PACK\n")
+	knowledgeSymlink(t, outside, filepath.Join(packRoot, "beta"))
+
+	code, body := draftDo(t, h, tok, "GET", "/api/knowledge/packs/beta/files", nil)
+	if code != http.StatusBadRequest {
+		t.Fatalf("软链产品目录: status = %d, want 400 (body %s)", code, body)
+	}
+	if strings.Contains(string(body), "TOP-SECRET-OUTSIDE-PACK") {
+		t.Fatalf("响应体泄漏了包外内容: %s", body)
+	}
+}
+
+// TestKnowledgePackFileReadRejectsSymlinkFile 守住读侧第二道闸：产品文件本身
+// 是软链 ⇒ 400，不许顺着它把包外文件读出来。
+func TestKnowledgePackFileReadRejectsSymlinkFile(t *testing.T) {
+	h, tok, packRoot := draftTestEnv(t)
+	knowledgePackFixture(t, packRoot, map[string]knowledgeFixtureProduct{
+		"alpha": {Severity: "high"},
+	})
+
+	outside := filepath.Join(t.TempDir(), "id_rsa")
+	knowledgeFixtureWrite(t, outside, "TOP-SECRET-KEY-MATERIAL\n")
+	productFile := filepath.Join(packRoot, "alpha", "playbook.yaml")
+	if err := os.Remove(productFile); err != nil {
+		t.Fatalf("删掉 fixture 的 playbook.yaml 失败: %v", err)
+	}
+	knowledgeSymlink(t, outside, productFile)
+
+	code, body := draftDo(t, h, tok, "GET", "/api/knowledge/packs/alpha/files/playbook.yaml", nil)
+	if code != http.StatusBadRequest {
+		t.Fatalf("软链文件: status = %d, want 400 (body %s)", code, body)
+	}
+	if strings.Contains(string(body), "TOP-SECRET-KEY-MATERIAL") {
+		t.Fatalf("响应体泄漏了包外内容: %s", body)
+	}
+
+	// 清单也不许把它列出来：列出来就等于承认它可读。
+	code, body = draftDo(t, h, tok, "GET", "/api/knowledge/packs/alpha/files", nil)
+	if code != http.StatusOK {
+		t.Fatalf("读文件清单: status = %d, want 200 (body %s)", code, body)
+	}
+	var list knowledgeFilesPayload
+	if err := json.Unmarshal(body, &list); err != nil {
+		t.Fatalf("解文件清单失败: %v (body %s)", err, body)
+	}
+	for _, f := range list.Files {
+		if f.Path == "playbook.yaml" {
+			t.Fatalf("软链文件出现在清单里: %s", body)
+		}
+	}
+}
+
+// TestKnowledgePackFileWriteRejectsSymlinkTarget 守住写侧闸：目标文件是软链
+// ⇒ 400，且包外文件的内容一个字都不能变（os.WriteFile 会跟随软链写穿）。
+func TestKnowledgePackFileWriteRejectsSymlinkTarget(t *testing.T) {
+	h, tok, packRoot := draftTestEnv(t)
+	knowledgePackFixture(t, packRoot, map[string]knowledgeFixtureProduct{
+		"alpha": {Severity: "high"},
+	})
+
+	outside := filepath.Join(t.TempDir(), "authorized_keys")
+	const outsideOriginal = "TOP-SECRET-KEY-MATERIAL\n"
+	knowledgeFixtureWrite(t, outside, outsideOriginal)
+	productFile := filepath.Join(packRoot, "alpha", "playbook.yaml")
+	if err := os.Remove(productFile); err != nil {
+		t.Fatalf("删掉 fixture 的 playbook.yaml 失败: %v", err)
+	}
+	knowledgeSymlink(t, outside, productFile)
+
+	code, body := draftDo(t, h, tok, "PUT", "/api/knowledge/packs/alpha/files/playbook.yaml",
+		map[string]string{"content": "product: alpha\nentries: []\n"})
+	if code != http.StatusBadRequest {
+		t.Fatalf("写软链目标: status = %d, want 400 (body %s)", code, body)
+	}
+	got, err := os.ReadFile(outside)
+	if err != nil {
+		t.Fatalf("读包外文件失败: %v", err)
+	}
+	if string(got) != outsideOriginal {
+		t.Fatalf("包外文件被写穿改写了:\n got %q\nwant %q", got, outsideOriginal)
+	}
+	if strings.Contains(string(body), outside) {
+		t.Fatalf("响应体泄漏了包外绝对路径: %s", body)
+	}
+}
+
+// TestKnowledgePackFilesRejectNonProductDir 守住 Important-1：只有「真实存在、
+// 有 playbook.yaml、且不是容器目录」的目录才算产品。
+//   - 普通目录（无 playbook.yaml）⇒ 404，绝不列文件、绝不接受写入；
+//   - 容器目录（tests/）⇒ 400，PUT 不许在里面造出 playbook.yaml。
+func TestKnowledgePackFilesRejectNonProductDir(t *testing.T) {
+	h, tok, packRoot := draftTestEnv(t)
+	knowledgePackFixture(t, packRoot, map[string]knowledgeFixtureProduct{
+		"alpha": {Severity: "high"},
+	})
+	// secret/：普通目录，没有 playbook.yaml ⇒ 不是产品。
+	knowledgeFixtureWrite(t, filepath.Join(packRoot, "secret", "secret.env"), "API_KEY=TOP-SECRET\n")
+	// tests/：容器目录（校验器的存放处）⇒ 从来不是产品。
+	if err := os.MkdirAll(filepath.Join(packRoot, "tests"), 0o750); err != nil {
+		t.Fatalf("建 tests/ 失败: %v", err)
+	}
+
+	code, body := draftDo(t, h, tok, "GET", "/api/knowledge/packs/secret/files", nil)
+	if code != http.StatusNotFound {
+		t.Errorf("非产品目录 secret/: status = %d, want 404 (body %s)", code, body)
+	}
+	if strings.Contains(string(body), "TOP-SECRET") {
+		t.Errorf("响应体列出了非产品目录里的内容: %s", body)
+	}
+
+	code, body = draftDo(t, h, tok, "GET", "/api/knowledge/packs/tests/files", nil)
+	if code != http.StatusBadRequest {
+		t.Errorf("容器目录 tests/: status = %d, want 400 (body %s)", code, body)
+	}
+
+	code, body = draftDo(t, h, tok, "PUT", "/api/knowledge/packs/tests/files/playbook.yaml",
+		map[string]string{"content": "product: tests\nentries: []\n"})
+	if code != http.StatusBadRequest {
+		t.Errorf("往容器目录写: status = %d, want 400 (body %s)", code, body)
+	}
+	if _, err := os.Stat(filepath.Join(packRoot, "tests", "playbook.yaml")); err == nil {
+		t.Errorf("tests/ 下出现了 playbook.yaml，容器目录不许写产品文件")
+	}
+
+	// 读写口径一致：非产品目录的 PUT 也是 404（不是 400，也不是 500）。
+	code, body = draftDo(t, h, tok, "PUT", "/api/knowledge/packs/secret/files/playbook.yaml",
+		map[string]string{"content": "product: secret\nentries: []\n"})
+	if code != http.StatusNotFound {
+		t.Errorf("往非产品目录写: status = %d, want 404 (body %s)", code, body)
+	}
+	if _, err := os.Stat(filepath.Join(packRoot, "secret", "playbook.yaml")); err == nil {
+		t.Errorf("secret/ 下出现了 playbook.yaml，非产品目录不许写产品文件")
+	}
+}
+
+// TestKnowledgePackFilesRejectUppercaseProduct 守住 Minor-3：读侧产品名口径
+// 统一到写侧的 draftProductRe，大写产品名读写都是 400（不再 GET 200 / PUT 400）。
+func TestKnowledgePackFilesRejectUppercaseProduct(t *testing.T) {
+	h, tok, packRoot := draftTestEnv(t)
+	knowledgePackFixture(t, packRoot, map[string]knowledgeFixtureProduct{
+		"alpha": {Severity: "high"},
+	})
+
+	code, body := draftDo(t, h, tok, "GET", "/api/knowledge/packs/Alpha/files", nil)
+	if code != http.StatusBadRequest {
+		t.Errorf("大写产品名 GET: status = %d, want 400 (body %s)", code, body)
+	}
+	code, body = draftDo(t, h, tok, "PUT", "/api/knowledge/packs/Alpha/files/playbook.yaml",
+		map[string]string{"content": "product: Alpha\nentries: []\n"})
+	if code != http.StatusBadRequest {
+		t.Errorf("大写产品名 PUT: status = %d, want 400 (body %s)", code, body)
+	}
+	if _, err := os.Stat(filepath.Join(packRoot, "Alpha", "playbook.yaml")); err == nil {
+		t.Errorf("大写产品名居然写出了文件")
+	}
+}
+
+// TestKnowledgePackFileWriteRejectsOversizeBody 守住 Important-2 的体积上限：
+// 请求体超过 1 MiB ⇒ 400，且产品目录里的原文件逐字未变。
+func TestKnowledgePackFileWriteRejectsOversizeBody(t *testing.T) {
+	h, tok, packRoot := draftTestEnv(t)
+	knowledgePackFixture(t, packRoot, map[string]knowledgeFixtureProduct{
+		"alpha": {Severity: "high"},
+	})
+	productFile := filepath.Join(packRoot, "alpha", "playbook.yaml")
+	original, err := os.ReadFile(productFile)
+	if err != nil {
+		t.Fatalf("读原文件失败: %v", err)
+	}
+
+	big := strings.Repeat("x", knowledgeDraftMaxBytes)
+	code, body := draftDo(t, h, tok, "PUT", "/api/knowledge/packs/alpha/files/playbook.yaml",
+		map[string]string{"content": big})
+	if code != http.StatusBadRequest {
+		t.Fatalf("超大请求体: status = %d, want 400 (body %s)", code, body)
+	}
+	if !strings.Contains(string(body), "上限") {
+		t.Errorf("文案没说清是超上限: %s", body)
+	}
+
+	got, err := os.ReadFile(productFile)
+	if err != nil {
+		t.Fatalf("读回产品文件失败: %v", err)
+	}
+	if string(got) != string(original) {
+		t.Fatalf("超限请求改动了磁盘上的文件:\n got %q\nwant %q", got, original)
+	}
+}
+
+// TestKnowledgePackFileWriteRejectsMismatchedProductField 守住写前自检：
+// playbook.yaml 的 product 字段与目录名不一致 ⇒ 400，磁盘不动。
+//
+// 这类内容语法合法但会让该产品被 product_load_failed 判废（利用面全丢），
+// 所以必须在写盘之前就挡下来。
+func TestKnowledgePackFileWriteRejectsMismatchedProductField(t *testing.T) {
+	h, tok, packRoot := draftTestEnv(t)
+	knowledgePackFixture(t, packRoot, map[string]knowledgeFixtureProduct{
+		"alpha": {Severity: "high"},
+	})
+	productFile := filepath.Join(packRoot, "alpha", "playbook.yaml")
+	original, err := os.ReadFile(productFile)
+	if err != nil {
+		t.Fatalf("读原文件失败: %v", err)
+	}
+
+	for _, content := range []string{
+		"product: other\nentries: []\n",    // 指向别的产品
+		"product: alpha\nentries: [oops\n", // YAML 语法错
+	} {
+		code, body := draftDo(t, h, tok, "PUT", "/api/knowledge/packs/alpha/files/playbook.yaml",
+			map[string]string{"content": content})
+		if code != http.StatusBadRequest {
+			t.Errorf("内容 %q: status = %d, want 400 (body %s)", content, code, body)
+		}
+		got, err := os.ReadFile(productFile)
+		if err != nil {
+			t.Fatalf("读回产品文件失败: %v", err)
+		}
+		if string(got) != string(original) {
+			t.Fatalf("被拒的内容改动了磁盘:\n got %q\nwant %q", got, original)
+		}
+	}
+
+	// vulns.jsonl 逐行校验：坏行 ⇒ 400，磁盘上不该出现这个文件。
+	code, body := draftDo(t, h, tok, "PUT", "/api/knowledge/packs/alpha/files/vulns.jsonl",
+		map[string]string{"content": "{\"cve\":\"CVE-2024-0001\"}\nnot json\n"})
+	if code != http.StatusBadRequest {
+		t.Errorf("坏 jsonl 行: status = %d, want 400 (body %s)", code, body)
+	}
+	if _, err := os.Stat(filepath.Join(packRoot, "alpha", "vulns.jsonl")); err == nil {
+		t.Errorf("坏 jsonl 被写到了磁盘上")
+	}
+}
+
+// TestKnowledgePackFileWriteRollsBackInvalidPack 守住 Important-3：写前自检放行、
+// 写后重载判废的内容必须回滚（422），磁盘回到写前状态，产品仍然可用。
+//
+// 这里故意用「语法合法但覆盖未声明」的 capabilities.yaml：写前自检看不见它，
+// 只有 surface.Load 重载才会把它判成 override_undeclared（fatal）。
+func TestKnowledgePackFileWriteRollsBackInvalidPack(t *testing.T) {
+	h, tok, packRoot := draftTestEnv(t)
+	knowledgePackFixture(t, packRoot, map[string]knowledgeFixtureProduct{
+		"alpha": {Severity: "high"},
+		"beta":  {Severity: "low"},
+	})
+	productFile := filepath.Join(packRoot, "alpha", "playbook.yaml")
+	original, err := os.ReadFile(productFile)
+	if err != nil {
+		t.Fatalf("读原文件失败: %v", err)
+	}
+	overridePath := filepath.Join(packRoot, "alpha", "capabilities.yaml")
+
+	code, body := draftDo(t, h, tok, "PUT", "/api/knowledge/packs/alpha/files/capabilities.yaml",
+		map[string]string{"content": knowledgeFixtureUndeclaredOverride})
+	if code != http.StatusUnprocessableEntity {
+		t.Fatalf("写入让产品判废的内容: status = %d, want 422 (body %s)", code, body)
+	}
+	if !strings.Contains(string(body), "回滚") {
+		t.Errorf("文案没说清已回滚: %s", body)
+	}
+
+	// 回滚后磁盘必须回到写前：新写的文件不存在，原有文件逐字未变。
+	if _, err := os.Stat(overridePath); err == nil {
+		t.Errorf("回滚后 capabilities.yaml 仍然存在，磁盘没回到写前状态")
+	}
+	got, err := os.ReadFile(productFile)
+	if err != nil {
+		t.Fatalf("回滚后读产品文件失败: %v", err)
+	}
+	if string(got) != string(original) {
+		t.Fatalf("回滚后 playbook.yaml 不是原文:\n got %q\nwant %q", got, original)
+	}
+	if strings.Contains(string(body), packRoot) {
+		t.Errorf("响应体泄漏了知识包绝对路径: %s", body)
+	}
+
+	// 产品必须仍然可用：重载整包，alpha 不该有 fatal issue，利用面还在。
+	p, err := surface.Load(packRoot)
+	if err != nil {
+		t.Fatalf("重载知识包失败: %v", err)
+	}
+	if knowledgeProductFatal(p, "alpha") {
+		t.Fatalf("回滚后 alpha 仍被判作废: %+v", p.Issues)
+	}
+	entries := 0
+	for _, e := range p.Entries {
+		if e.Product == "alpha" {
+			entries++
+		}
+	}
+	if entries == 0 {
+		t.Fatalf("回滚后 alpha 的利用面没回来")
+	}
+}
+
+// TestKnowledgePackFileWriteInvalidatesKnowledgeCache 守住 Important-4：写回
+// 成功必须真的让知识包缓存失效（否则规划侧还会用旧图）。
+func TestKnowledgePackFileWriteInvalidatesKnowledgeCache(t *testing.T) {
+	h, tok, packRoot := draftTestEnv(t)
+	knowledgePackFixture(t, packRoot, map[string]knowledgeFixtureProduct{
+		"alpha": {Severity: "high"},
+	})
+
+	before := agent.KnowledgeCacheGeneration()
+	written := "product: alpha\nentries:\n  - entry: alpha_entry\n    name: 改后\n    surface: rce\n    severity_hint: critical\n"
+	code, body := draftDo(t, h, tok, "PUT", "/api/knowledge/packs/alpha/files/playbook.yaml",
+		map[string]string{"content": written})
+	if code != http.StatusOK {
+		t.Fatalf("PUT: status = %d, want 200 (body %s)", code, body)
+	}
+	if got := agent.KnowledgeCacheGeneration(); got <= before {
+		t.Fatalf("写回成功后缓存失效计数没变: %d → %d", before, got)
+	}
+}
+
+// TestKnowledgePackDTOsUseLowercaseKeys 守住 Minor-1：surface 的结构体没有
+// json tag，直接编码出来是 PascalCase；线上必须是小写 key。
+func TestKnowledgePackDTOsUseLowercaseKeys(t *testing.T) {
+	h, tok, packRoot := draftTestEnv(t)
+	knowledgePackFixture(t, packRoot, map[string]knowledgeFixtureProduct{
+		"alpha": {
+			Severity: "high",
+			Override: knowledgeFixtureUndeclaredOverride,
+			Vulns:    "{\"cve\":\"CVE-2024-0001\",\"product\":\"alpha\",\"severity\":\"high\",\"surface\":\"rce\",\"summary\":\"示例\",\"playbook_entry\":\"alpha_entry\"}\n",
+		},
+	})
+
+	// 不允许出现的 PascalCase key（surface 结构体的 Go 字段名）。
+	forbidden := map[string]bool{
+		"Product": true, "Kind": true, "Ref": true, "Message": true,
+		"Entry": true, "Name": true, "Surface": true, "CVEs": true,
+		"SeverityHint": true, "SourceFile": true, "CVE": true,
+		"Severity": true, "Summary": true, "PlaybookEntry": true,
+		"AffectedVersions": true,
+	}
+
+	for _, path := range []string{
+		"/api/knowledge/overview",
+		"/api/knowledge/packs",
+		"/api/knowledge/packs/alpha",
+	} {
+		code, body := draftDo(t, h, tok, "GET", path, nil)
+		if code != http.StatusOK {
+			t.Fatalf("%s: status = %d, want 200 (body %s)", path, code, body)
+		}
+		var raw any
+		if err := json.Unmarshal(body, &raw); err != nil {
+			t.Fatalf("%s 响应不是合法 JSON: %v", path, err)
+		}
+		var bad []string
+		collectPascalKeys(raw, "", forbidden, &bad)
+		if len(bad) > 0 {
+			t.Errorf("%s 的响应体里还有 PascalCase key: %v (body %s)", path, bad, body)
+		}
+	}
+}
+
+// collectPascalKeys 递归收集响应体里命中的 PascalCase key。
+func collectPascalKeys(v any, prefix string, forbidden map[string]bool, bad *[]string) {
+	switch node := v.(type) {
+	case map[string]any:
+		for k, child := range node {
+			if forbidden[k] {
+				*bad = append(*bad, prefix+k)
+			}
+			collectPascalKeys(child, prefix+k+".", forbidden, bad)
+		}
+	case []any:
+		for _, child := range node {
+			collectPascalKeys(child, prefix, forbidden, bad)
+		}
 	}
 }

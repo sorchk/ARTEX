@@ -39,6 +39,17 @@ var fatalIssueKinds = map[string]bool{
 	IssueProductLoadFailed:      true, // playbook / vulns 读不了
 }
 
+// IsFatalIssueKind reports whether an issue kind means "this product pack was
+// dropped as a whole".
+//
+// It is the exported form of the table above, for callers outside this package
+// (the server's pack API counts loaded products and validates a write-back):
+// they must not keep a hand-copied list, or a new issue kind added here would
+// silently be mis-classified there.
+func IsFatalIssueKind(kind string) bool {
+	return fatalIssueKinds[kind]
+}
+
 // skippedProducts 返回被整体跳过的产品集合。
 func (p *Pack) skippedProducts() map[string]bool {
 	out := map[string]bool{}
