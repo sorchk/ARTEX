@@ -1295,3 +1295,63 @@ func assertNoBackup(t *testing.T, packRoot, product string) {
 		}
 	}
 }
+
+// TestAdoptSourceDirPrefersValidatedStage 守住 F4：采纳时**读字节**的那棵树必须
+// 是算过指纹的暂存树，而不是活的草稿目录。
+//
+// 为什么这样测：指纹算在 stageKnowledgePack 造出来的副本上，采纳若回头读
+// <PACK_ROOT>/.drafts/<product>，在校验与采纳之间被改过的文件就会绕过守卫
+// （「守卫验的是一份它并不消费的快照」）。这个窗口只有微秒级，黑盒 HTTP 用例
+// 无法确定性触发，所以把「读哪棵树」这唯一的决策点抽出来钉住。
+func TestAdoptSourceDirPrefersValidatedStage(t *testing.T) {
+	draftDir := filepath.Join("/pack", ".drafts", "pathtest")
+	if got, want := adoptSourceDir("/tmp/stage-xyz", "pathtest", draftDir), filepath.Join("/tmp/stage-xyz", "pathtest"); got != want {
+		t.Fatalf("有暂存包时采纳源 = %q, want %q（必须读校验过的那棵树）", got, want)
+	}
+	// 没有指纹（老报告）时没有暂存树，只能读草稿目录。
+	if got := adoptSourceDir("", "pathtest", draftDir); got != draftDir {
+		t.Fatalf("无暂存包时采纳源 = %q, want %q", got, draftDir)
+	}
+}
+
+// TestAdoptReadsValidatedBytesNotLiveDraft 守住同一件事的端到端一半：采纳写进
+// 产品目录的字节必须来自校验快照。做法是让草稿目录在校验之后「消失掉一个文件
+// 的普通文件身份」（换成指向包外的软链）——暂存树里那份是普通文件、指纹对不上
+// 之前不会走到拷贝；这里用软链直接验另一条更硬的边界：**暂存树里没有这个文件**
+// 时绝不回退读草稿目录，而是 409 要求重新校验。
+func TestAdoptRefusesFileMissingFromValidatedStage(t *testing.T) {
+	h, tok, packRoot, _ := validateTestEnv(t)
+	writeFakeValidator(t, packRoot, fakeValidatorOKScript)
+
+	id, draftDir := createDraftViaHTTP(t, h, tok, "vstage9")
+	writeDraftPlaybook(t, draftDir, "vstage9")
+
+	code, body := draftDo(t, h, tok, "POST", "/api/knowledge/drafts/"+id+"/validate", nil)
+	if code != 200 {
+		t.Fatalf("validate: status = %d, want 200 (body %s)", code, body)
+	}
+
+	// 校验之后把草稿里的 playbook.yaml 换成符号链接：暂存树（指纹）里那份是
+	// 普通文件，草稿目录里这份已经不是「可采纳的普通文件」了。
+	outside := filepath.Join(t.TempDir(), "outside.yaml")
+	if err := os.WriteFile(outside, []byte("product: vstage9\nentries: []\n"), 0o640); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+	draftFile := filepath.Join(draftDir, "playbook.yaml")
+	if err := os.Remove(draftFile); err != nil {
+		t.Fatalf("remove draft playbook: %v", err)
+	}
+	if err := os.Symlink(outside, draftFile); err != nil {
+		t.Skipf("当前环境不支持创建符号链接（%v），跳过", err)
+	}
+
+	code, body = draftDo(t, h, tok, "POST", "/api/knowledge/drafts/"+id+"/adopt", nil)
+	if code != 409 {
+		t.Fatalf("adopt after draft swap: status = %d, want 409 (body %s)", code, body)
+	}
+	// 产品目录里绝不能出现软链目标的内容。
+	adopted := filepath.Join(packRoot, "vstage9", "playbook.yaml")
+	if got, err := os.ReadFile(adopted); err == nil && strings.Contains(string(got), "vstage9") {
+		t.Fatalf("采纳写出了未经校验的内容: %q", got)
+	}
+}

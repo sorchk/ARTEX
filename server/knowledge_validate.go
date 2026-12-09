@@ -503,17 +503,24 @@ func (s *Server) knowledgeDraftAdopt(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// TOCTOU 守卫：重新暂存一次并重算指纹，与报告里的不一致 ⇒ 要求重新校验。
+	//
+	// stageDir 一路留到拷贝阶段：指纹算在**这棵暂存树**上，那么被采纳的字节就
+	// 必须来自这棵树。之前这里在 if 里 defer 掉 stageDir，拷贝阶段又从**活的
+	// 草稿目录** draftDir 读 ⇒ 校验的是快照 A、采纳的是当时的 B（评审 F4：
+	// 守卫验的是一份它并不消费的快照）。暂存树一直活到拷贝结束，两边才是同一份。
+	stageDir := ""
 	if report.Fingerprint != "" {
-		stageDir, fingerprint, err := stageKnowledgePack(packRoot, product, draftDir)
+		dir, fingerprint, err := stageKnowledgePack(packRoot, product, draftDir)
 		if err != nil {
 			writeErr(w, 500, "暂存知识包失败: "+err.Error())
 			return
 		}
-		defer os.RemoveAll(stageDir)
+		defer os.RemoveAll(dir)
 		if fingerprint != report.Fingerprint {
 			writeErr(w, 409, "草稿或知识包已变更，请重新校验")
 			return
 		}
+		stageDir = dir
 	}
 
 	productDir := filepath.Join(packRoot, product)
@@ -530,8 +537,19 @@ func (s *Server) knowledgeDraftAdopt(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "创建产品目录失败: "+err.Error())
 		return
 	}
+	srcDir := adoptSourceDir(stageDir, product, draftDir)
 	for _, name := range files {
-		if err := copyKnowledgeFileTo(filepath.Join(draftDir, name), filepath.Join(productDir, name)); err != nil {
+		src := filepath.Join(srcDir, name)
+		if stageDir != "" {
+			// 暂存树里没有它 ⇒ 暂存之后草稿目录又变了（新增、或被换成软链）。
+			// 绝不能回退去读草稿目录，否则又回到「校验一份、采纳另一份」。
+			if _, serr := os.Lstat(src); serr != nil {
+				rollbackProductDir(productDir, backup)
+				writeErr(w, 409, "草稿已变更（"+name+" 不在校验过的快照里），请重新校验")
+				return
+			}
+		}
+		if err := copyKnowledgeFileTo(src, filepath.Join(productDir, name)); err != nil {
 			rollbackProductDir(productDir, backup)
 			writeErr(w, 500, "拷贝草稿文件失败: "+err.Error())
 			return
@@ -553,6 +571,17 @@ func (s *Server) validatorTimeout() time.Duration {
 		return s.validatorTimeoutOverride
 	}
 	return validatorTimeoutDefault
+}
+
+// adoptSourceDir 返回采纳时**读取字节**的那棵树。
+//
+// 有暂存包时就是暂存包里的产品目录——它正是算指纹的那棵树，采纳它才等于「采纳
+// 校验过的内容」；没有指纹（老报告）时才退回活的草稿目录，那是唯一的来源。
+func adoptSourceDir(stageDir, product, draftDir string) string {
+	if stageDir == "" {
+		return draftDir
+	}
+	return filepath.Join(stageDir, product)
 }
 
 // adoptableFilesIn 列出草稿目录里可以采纳的文件，并守住白名单：
