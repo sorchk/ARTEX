@@ -18,16 +18,12 @@ import type { KnowledgeOverview } from "@/lib/types";
 import { SeverityBar } from "./_components/severity-bar";
 import { StatTile } from "./_components/stat-tile";
 
-// 只读一次的错误快照。status 单独留着：页面判断「未安装」看状态码（交给
-// isKnowledgeNotInstalled），不比对后端中文文案；message 已经过 knowledgeError
-// 统一映射/透传，页面自己不解析后端原文。
-type LoadError = { status?: number; message: string };
-
-function errorStatus(err: unknown): number | undefined {
-  if (typeof err !== "object" || err === null) return undefined;
-  const status = (err as { status?: unknown }).status;
-  return typeof status === "number" ? status : undefined;
-}
+// 失败快照。**保留原始 error**：
+//   - notInstalled 用原始 error 判（isKnowledgeNotInstalled），不能用映射后的文案反判
+//     —— 那会把「校验器不可用」这类被排除的 503 误升级成「未安装知识包」；
+//   - 文案在**渲染时**才调 knowledgeError，catch 时不固化字符串，语言切换后
+//     错误提示才会跟着换。
+type LoadError = { err: unknown; notInstalled: boolean };
 
 // 后端只吐两种布局（surface/packlayer.go 的 LayoutLayered / LayoutLegacy）。
 // 认不出来的值按原文展示——不能悄悄显示成「分层」，那会把未知状态说成正常状态。
@@ -40,7 +36,7 @@ function layoutLabel(layout: string, translate: (key: string) => string): string
 // 本页只做骨架：统计卡 + 严重度分布 + 布局标记 + 空态。
 // 产品列表在 Task 3、产品明细在 Task 4、实战度量在 Task 5。
 export default function KnowledgePage() {
-  const { t: translate, liveT } = useLiveTranslation();
+  const { t: translate } = useLiveTranslation();
   const [overview, setOverview] = React.useState<KnowledgeOverview | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<LoadError | null>(null);
@@ -57,16 +53,21 @@ export default function KnowledgePage() {
         // 失败时清掉旧数据：否则 503 之后页面会继续展示上一次的统计卡，
         // 用户会以为当前知识包就是这个样子。
         setOverview(null);
-        setError({ status: errorStatus(e), message: knowledgeError(e, liveT) });
+        setError({ err: e, notInstalled: isKnowledgeNotInstalled(e) });
       })
       .finally(() => setLoading(false));
-  }, [liveT]);
+    // 依赖为空：错误文案改到渲染时才翻译（见 LoadError 注释），load 里已经不再
+    // 读 liveT；语言切换靠渲染期重算，不需要重新请求。
+  }, []);
   React.useEffect(() => {
     load();
   }, [load]);
 
   // 503「未安装知识包」是明确状态，不能当成「0 个产品」的空数据。
-  const notInstalled = error !== null && isKnowledgeNotInstalled(error);
+  const notInstalled = error?.notInstalled ?? false;
+  // 「装了包但一个产品都没有」也要落到空态：api.knowledgeOverview() 永远返回对象，
+  // 所以单靠 overview === null 判断的话这条分支永远走不到。
+  const isEmptyPack = overview !== null && overview.products_total === 0;
 
   return (
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
@@ -99,7 +100,9 @@ export default function KnowledgePage() {
       {!loading && error && !notInstalled ? (
         <Alert variant="destructive">
           <PackageSearchIcon />
-          <AlertTitle>{translate("knowledge.loadFailed", { message: error.message })}</AlertTitle>
+          <AlertTitle>
+            {translate("knowledge.loadFailed", { message: knowledgeError(error.err, translate) })}
+          </AlertTitle>
           <AlertDescription>
             <Button variant="outline" size="sm" className="w-fit" onClick={load}>
               <RefreshCwIcon />
@@ -109,7 +112,7 @@ export default function KnowledgePage() {
         </Alert>
       ) : null}
 
-      {!loading && !error && overview === null ? (
+      {!loading && !error && (overview === null || isEmptyPack) ? (
         <Empty>
           <EmptyHeader>
             <EmptyMedia variant="icon">
@@ -121,7 +124,7 @@ export default function KnowledgePage() {
         </Empty>
       ) : null}
 
-      {!loading && !error && overview !== null ? (
+      {!loading && !error && overview !== null && !isEmptyPack ? (
         <>
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
             <StatTile

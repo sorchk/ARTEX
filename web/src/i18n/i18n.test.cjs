@@ -166,7 +166,7 @@ test("migrated pages reference existing keys and contain no hardcoded Chinese di
           `${file}: ${node.arguments[0].text}`,
         );
       }
-      if (ts.isStringLiteral(node) && /^(taskUI|schedule|notify)\./.test(node.text)) {
+      if (ts.isStringLiteral(node) && /^(taskUI|schedule|notify|knowledge)\./.test(node.text)) {
         assert.ok(
           Object.hasOwn(resources.en.translation, node.text) ||
             Object.hasOwn(resources.en.translation, `${node.text}_other`),
