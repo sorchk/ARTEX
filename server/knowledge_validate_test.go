@@ -1355,3 +1355,42 @@ func TestAdoptRefusesFileMissingFromValidatedStage(t *testing.T) {
 		t.Fatalf("采纳写出了未经校验的内容: %q", got)
 	}
 }
+
+// TestValidatorTrustAcceptsGroupWritableValidator 守住 F6：umask 002 的检出会把
+// validate.py 变成 0664，这是**正常**检出形态，不能被判成「权限过宽」。
+//
+// 旧口径 mode&0o022 会让它 503 —— 于是 Task 11 在常见 umask 下整条死掉，
+// 报错还读起来像安全事件。
+func TestValidatorTrustAcceptsGroupWritableValidator(t *testing.T) {
+	packRoot := t.TempDir()
+	p := writeFakeValidator(t, packRoot, fakeValidatorOKScript)
+	if err := os.Chmod(p, 0o664); err != nil {
+		t.Fatalf("chmod validator: %v", err)
+	}
+
+	got, err := resolveValidator(packRoot)
+	if err != nil {
+		t.Fatalf("0664 的校验器应被接受（umask 002 的标准检出形态），却报错: %v", err)
+	}
+	if got != p {
+		t.Fatalf("resolveValidator = %q, want %q", got, p)
+	}
+}
+
+// TestValidatorTrustRejectsOtherWritableValidator 是天平的另一半：other 可写
+// 仍然拒绝（那才是「不特定第三方能换掉我们要执行的脚本」）。
+func TestValidatorTrustRejectsOtherWritableValidator(t *testing.T) {
+	packRoot := t.TempDir()
+	p := writeFakeValidator(t, packRoot, fakeValidatorOKScript)
+	if err := os.Chmod(p, 0o662); err != nil {
+		t.Fatalf("chmod validator: %v", err)
+	}
+
+	_, err := resolveValidator(packRoot)
+	if err == nil {
+		t.Fatalf("0662（other 可写）的校验器必须拒绝")
+	}
+	if !strings.Contains(err.Error(), "权限") || !strings.Contains(err.Error(), "0662") {
+		t.Fatalf("error message %q does not mention 权限 0662", err.Error())
+	}
+}

@@ -82,8 +82,15 @@ type validationResult struct {
 //
 // 可信性检查（评审 C-1）：
 //   - 必须是普通文件（os.Lstat，**不**跟随符号链接）；
-//   - 权限不允许 group/other 写（mode&0o022 == 0）——否则别人改一改就能换掉
-//     我们要执行的脚本。
+//   - 权限不允许 **other** 写（mode&0o002 == 0）——否则同机任何用户改一改就能
+//     换掉我们要执行的脚本。
+//
+// 为什么只卡 other 写、不卡 group 写（评审 F6）：validate.py 在仓库里是 100644，
+// 但常见的 umask 002 检出会变成 0664 ⇒ 原来的 mode&0o022 检查会把「正常的检出」
+// 判成「权限过宽（0664）」，于是校验永远 503、采纳永远 409，报错还像安全事件。
+// group 写意味着「该文件的所属组可以改它」，在正常部署里就是维护者自己；
+// other 写才是不特定第三方。所有权检查（owner == 进程 uid）没有加：生产环境
+// 里知识包可能是 root 装的、服务以别的用户跑，那会直接把正常部署打死。
 func resolveValidator(packRoot string) (string, error) {
 	if strings.TrimSpace(packRoot) == "" {
 		return "", fmt.Errorf("未找到校验器：请把 validate.py 放到 <PACK_ROOT>/validate.py（当前知识包根目录未安装）")
@@ -110,8 +117,8 @@ func validatorTrustIssue(path string) string {
 	if !info.Mode().IsRegular() {
 		return "不是普通文件"
 	}
-	if info.Mode().Perm()&0o022 != 0 {
-		return fmt.Sprintf("权限过宽（%04o）：不允许 group/other 可写", info.Mode().Perm())
+	if info.Mode().Perm()&0o002 != 0 {
+		return fmt.Sprintf("权限过宽（%04o）：不允许 other 可写", info.Mode().Perm())
 	}
 	return ""
 }
