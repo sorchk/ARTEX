@@ -5,7 +5,8 @@
 //
 // 两条口径（与 knowledge/vuln/PLAN-B-frontend.md「错误处理口径」一致）：
 //   - 503 ⇒ 知识包未安装 ⇒ `knowledge.notInstalled`（不能当成「0 个产品」的空数据）；
-//     排除法：原文含「未找到校验器」或「数据库未启用」时属另外两种 503，透传原文；
+//     排除法：原文含「未找到可用的校验器」/「未找到校验器」/「数据库未启用」时
+//     属另外几种 503，透传原文；
 //   - 其它已知的后端原文 ⇒ 映射到对应的 i18n 键；映射不到 ⇒ 透传服务端原文
 //     （沿用 `web/src/i18n/errors.ts` 的 `localizedError` 兜底惯例）。
 //
@@ -103,15 +104,26 @@ export function knowledgeError(err: unknown, t: KnowledgeTranslate | TFunction):
   const text = errorText(err);
   // 503 = 后端没装知识包。这是一个明确的状态，不是「空数据」。
   //
-  // 但后端有三种语义不同的 503：
-  //   - 「未安装知识包」⇒ 真的没装；
-  //   - 「未找到校验器：…」⇒ 装了包但校验器不可用；
-  //   - 「数据库未启用」⇒ 与知识包无关。
-  // 所以用排除法：除后两种外，所有 503 都判「未安装知识包」。
-  // 响应体不是 JSON 时 http() 的兜底文案（GET /knowledge/overview: 503）
-  // 也落在这个分支里。
+  // 但后端有几种语义不同的 503：
+  //   - 「未安装知识包」⇒ 真的没装（server/knowledge_validate.go:348）；
+  //   - 「未找到可用的校验器 <path>：<原因>：…」⇒ 装了包但校验器不可用；
+  //   - 「数据库未启用」⇒ 与知识包无关；
+  //   - 「管理后台数据源(PostgreSQL)未连接」等 ⇒ 与知识包无关。
+  // 所以用排除法：除「校验器不可用」和「数据库未启用」这两种外，所有 503 都判
+  // 「未安装知识包」。响应体不是 JSON 时 http() 的兜底文案
+  // （GET /knowledge/overview: 503）也落在这个分支里。
+  //
+  // 排除串必须同时覆盖**后端两条**校验器措辞：
+  //   - `server/knowledge_validate.go:100`「未找到可用的校验器 %s：%s；…」——
+  //     HTTP 上**唯一可达**的一条（packRoot 非空时 resolveValidator 走 validatorTrustIssue 分支）；
+  //   - `server/knowledge_validate.go:96`「未找到校验器：请把 validate.py 放到 …」——
+  //     packRoot 为空时返回，但 HTTP 路径上走不到（:346-349 先返回「未安装知识包」）。
+  // 只匹配后一条会因为「可用的」三个字被「未找到校验器」漏掉，
+  // 把「装了包但校验器不可用」误报成「未安装知识包」。
   if (status === 503) {
-    if (text.includes("未找到校验器") || text.includes("数据库未启用")) return text;
+    if (text.includes("未找到可用的校验器") || text.includes("未找到校验器") || text.includes("数据库未启用")) {
+      return text;
+    }
     return translate("knowledge.notInstalled");
   }
 

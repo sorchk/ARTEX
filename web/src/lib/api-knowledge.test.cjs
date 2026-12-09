@@ -241,21 +241,42 @@ test("a 503 with a non-json body still reads as not installed", async () => {
   assert.equal(knowledgeError(thrown, t), "未安装知识包");
 });
 
-test("the two unrelated 503 flavours stay verbatim instead of claiming the pack is missing", () => {
+test("the unrelated 503 flavours stay verbatim instead of claiming the pack is missing", () => {
   const knowledgeError = loadKnowledgeError();
   // 用一个可区分的标记：如果实现把「未安装知识包」也当成要透传的 503，
   // 返回值会是原文「未安装知识包」而不是这个标记，断言才抓得住。
   const t = (key) => (key === "knowledge.notInstalled" ? "NOT_INSTALLED" : key);
 
   // 「装了包但校验器不可用」不是「没装包」。
-  const validator = { status: 503, message: "未找到校验器：请把 validate.py 放到 <PACK_ROOT>/validate.py" };
-  assert.equal(knowledgeError(validator, t), "未找到校验器：请把 validate.py 放到 <PACK_ROOT>/validate.py");
+  // 后端 server/knowledge_validate.go:100 的**真实可达原文**是
+  // 「未找到可用的校验器 <path>：<原因>；请把 validate.py 放到 …」——
+  // 它**不含**「未找到校验器」这个子串（中间隔了「可用的」），所以只匹配
+  // 旧措辞会把这种 503 误报成「未安装知识包」。
+  const validator = {
+    status: 503,
+    message: "未找到可用的校验器 /srv/kb/validate.py：文件不存在；请把 validate.py 放到 <PACK_ROOT>/validate.py",
+  };
+  assert.equal(knowledgeError(validator, t), validator.message);
+
+  // server/knowledge_validate.go:96 的那条措辞（packRoot 为空时）目前走不到
+  // （:346-349 先返回「未安装知识包」），但排除条件同时覆盖了它，
+  // 后端改回该措辞时也不会误报。
+  const validatorAlt = {
+    status: 503,
+    message: "未找到校验器：请把 validate.py 放到 <PACK_ROOT>/validate.py（当前知识包根目录未安装）",
+  };
+  assert.equal(knowledgeError(validatorAlt, t), validatorAlt.message);
 
   // 「数据库未启用」跟知识包安装无关。
   const database = { status: 503, message: "数据库未启用" };
   assert.equal(knowledgeError(database, t), "数据库未启用");
 
-  // 排除法是「除了这两种之外都算没装」：真正的「未安装知识包」仍然要落到那条键，
+  // 第三种无关 503：管理后台数据源没连上（server/server_mgmt.go:71）。
+  // 按排除法口径，除被排除的那几种以外，所有 503 都判「未安装知识包」。
+  const pg = { status: 503, message: "管理后台数据源(PostgreSQL)未连接" };
+  assert.equal(knowledgeError(pg, t), "NOT_INSTALLED");
+
+  // 排除法是「除了被排除的以外都算没装」：真正的「未安装知识包」仍然要落到那条键，
   // 不能被排除规则顺手一起排除掉。
   const missing = { status: 503, message: "未安装知识包" };
   assert.equal(knowledgeError(missing, t), "NOT_INSTALLED");
