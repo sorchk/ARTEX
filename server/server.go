@@ -55,6 +55,10 @@ type Server struct {
 	jwtKey    []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
 	basicAuth basicAuthGate
 
+	// validatorTimeoutOverride 覆盖跑知识包校验器的时限（0 = 用默认 30s）。
+	// 测试用 1s 之类的短时限，不真等 30 秒。
+	validatorTimeoutOverride time.Duration
+
 	// mcpStoreOverride replaces the PostgreSQL-backed MCP server store in tests.
 	mcpStoreOverride mcpStore
 	// mcpCreateMu serializes MCP task creation so a token's quota check and the

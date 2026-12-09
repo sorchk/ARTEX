@@ -41,13 +41,13 @@ func backupProductDir(packRoot, product string) (string, error) {
 	}
 	base := product + ".bak." + time.Now().UTC().Format("20060102150405")
 	dst := filepath.Join(draftsRoot, base)
-	// 同一秒内备份两次会撞名，补一个序号直到空位。
-	for i := 2; i < 1000; i++ {
-		if _, err := os.Stat(dst); err == nil {
-			dst = filepath.Join(draftsRoot, fmt.Sprintf("%s-%d", base, i))
-			continue
-		}
-		break
+	// 撞名**不**补序号（评审 D-10）：补序号会把备份散成
+	// <product>.bak.<ts>-2 / -3，人根本认不出哪份才是最新的一次备份，
+	// 回滚时容易挑错。之前的行为是静默改名 ⇒ 备份目录名不可预测。
+	if _, err := os.Lstat(dst); err == nil {
+		return "", fmt.Errorf("备份目录 %s 已存在：请稍后重试或手动清理旧备份", dst)
+	} else if !os.IsNotExist(err) {
+		return "", fmt.Errorf("检查备份目录 %s 失败: %w", dst, err)
 	}
 	if err := os.Rename(src, dst); err != nil {
 		// 跨设备（EXDEV）等失败：复制后删除。
@@ -78,18 +78,34 @@ func rollbackProductDir(productDir, backup string) {
 }
 
 // copyKnowledgeFileTo 把 src 的内容拷到 dst（保留权限位）。
+//
+// 源必须是**普通文件**：符号链接一律拒绝（评审 D-7）。
+// 之前这里用 os.Open + Stat（跟随软链），软链会把包外的内容拷进知识包，
+// 绕过「文件必须在包里」的边界。
 func copyKnowledgeFileTo(src, dst string) error {
+	// Lstat：不跟随软链，先看 src 本身是什么。
+	lst, err := os.Lstat(src)
+	if err != nil {
+		return fmt.Errorf("读取 %s 属性失败: %w", src, err)
+	}
+	if lst.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("拒绝拷贝符号链接: %s 是符号链接", src)
+	}
+	if !lst.Mode().IsRegular() {
+		return fmt.Errorf("拒绝拷贝非普通文件: %s 不是普通文件", src)
+	}
 	in, err := os.Open(src)
 	if err != nil {
 		return fmt.Errorf("打开 %s 失败: %w", src, err)
 	}
 	defer in.Close()
-	info, err := in.Stat()
-	if err != nil {
-		return fmt.Errorf("读取 %s 属性失败: %w", src, err)
-	}
+	info := lst
 	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
 		return fmt.Errorf("创建目录 %s 失败: %w", filepath.Dir(dst), err)
+	}
+	// 目标也不能是符号链接：否则 O_TRUNC 会写穿到包外。
+	if dstInfo, derr := os.Lstat(dst); derr == nil && dstInfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("拒绝写入符号链接: %s 是符号链接", dst)
 	}
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, info.Mode().Perm())
 	if err != nil {

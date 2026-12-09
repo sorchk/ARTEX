@@ -167,6 +167,63 @@ func TestKnowledgeDraftSameProductTwoRows(t *testing.T) {
 	}
 }
 
+// TestClearKnowledgeDraftValidation 守住「能把旧的校验报告清空」：
+// UpdateKnowledgeDraft 的空串语义是"保留旧值"，所以清空报告必须走
+// 单独的方法。清空后 validation 列为 NULL，且 status 可以同时改。
+func TestClearKnowledgeDraftValidation(t *testing.T) {
+	d := sharedDB(t)
+
+	id := draftTestID(t, "clear")
+	if err := d.CreateKnowledgeDraft(KnowledgeDraft{
+		ID:         id,
+		Product:    "weblogic",
+		Status:     "validated",
+		Dir:        "/tmp/pack/.drafts/weblogic",
+		Validation: `{"ok":true,"exit_code":0}`,
+	}); err != nil {
+		t.Fatalf("create draft: %v", err)
+	}
+	t.Cleanup(func() { _ = d.DeleteKnowledgeDraft(id) })
+
+	// 清空报告 + 把状态打回 editing。
+	if err := d.ClearKnowledgeDraftValidation(id, "editing"); err != nil {
+		t.Fatalf("clear validation: %v", err)
+	}
+	got, ok, err := d.GetKnowledgeDraft(id)
+	if err != nil || !ok {
+		t.Fatalf("get after clear: ok=%v err=%v", ok, err)
+	}
+	if got.Validation != "" {
+		t.Fatalf("validation after clear = %q, want empty", got.Validation)
+	}
+	if got.Status != "editing" {
+		t.Fatalf("status after clear = %q, want editing", got.Status)
+	}
+
+	// status 传空串 ⇒ 状态保持不变，只有报告被清空。
+	if err := d.UpdateKnowledgeDraft(id, "validated", `{"ok":true}`); err != nil {
+		t.Fatalf("update draft: %v", err)
+	}
+	if err := d.ClearKnowledgeDraftValidation(id, ""); err != nil {
+		t.Fatalf("clear validation (keep status): %v", err)
+	}
+	got, _, err = d.GetKnowledgeDraft(id)
+	if err != nil {
+		t.Fatalf("get after second clear: %v", err)
+	}
+	if got.Validation != "" {
+		t.Fatalf("validation after second clear = %q, want empty", got.Validation)
+	}
+	if got.Status != "validated" {
+		t.Fatalf("status after second clear = %q, want validated (empty status keeps it)", got.Status)
+	}
+
+	// 行不存在 ⇒ 报错。
+	if err := d.ClearKnowledgeDraftValidation("does-not-exist-"+id, "editing"); err == nil {
+		t.Fatalf("ClearKnowledgeDraftValidation: want an error for a missing row")
+	}
+}
+
 // TestKnowledgeDraftListLimit 守住列表的截断与默认条数。
 func TestKnowledgeDraftListLimit(t *testing.T) {
 	d := sharedDB(t)

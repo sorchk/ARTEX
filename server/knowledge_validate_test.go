@@ -4,10 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -36,10 +38,22 @@ sys.stdout.write("ERROR 某处有问题\n")
 sys.exit(1)
 `
 
-// 假校验器脚本：只有一条 warning，退出码 0。
+// 假校验器脚本：每个产品目录报一条 warning，退出码 0。
+//
+// warning 的定位（where）按真实校验器的口径写成 `<product>/playbook.yaml: ...`，
+// 这样服务端按产品过滤 warning 的逻辑能被测到。
 const fakeValidatorOKScript = `#!/usr/bin/env python3
-import sys
-sys.stdout.write("WARN 一点小提示\n")
+import os, sys
+args = sys.argv[1:]
+root = ""
+for i, a in enumerate(args):
+    if a == "--dir" and i + 1 < len(args):
+        root = args[i + 1]
+if root and os.path.isdir(root):
+    for name in sorted(os.listdir(root)):
+        p = os.path.join(root, name)
+        if os.path.isdir(p) and os.path.exists(os.path.join(p, "playbook.yaml")):
+            sys.stdout.write("WARN  %s/playbook.yaml: 一点小提示\n" % name)
 sys.exit(0)
 `
 
@@ -50,13 +64,85 @@ time.sleep(5)
 sys.exit(0)
 `
 
+// 假校验器脚本：fork 一个孙进程（长睡 60 秒）并让父进程睡 5 秒。
+//
+// 孙进程会继承 stdout 管道 ⇒ 只杀父进程时 cmd.Wait 会一直阻塞
+// （评审 D-5 实测：1s 超时实际 20.2s 才返回）。
+const fakeValidatorForkScript = `#!/usr/bin/env python3
+import os, sys, time
+pid = os.fork()
+if pid == 0:
+    # 孙进程：睡很久，把 stdout 管道攥住。
+    time.sleep(60)
+    os._exit(0)
+sys.stdout.write("grandchild %d\n" % pid)
+sys.stdout.flush()
+time.sleep(5)
+sys.exit(0)
+`
+
+// validateSharedServer 让本文件的用例共用**一套**服务与 PG 连接池。
+//
+// 为什么要自己一套（不复用 Task 10 的 draftSharedServer）：本文件要往 Server
+// 上注入校验器时限（validatorTimeoutOverride），而时限只对**跑校验请求的那个
+// Server 实例**生效 ⇒ 必须拿到 handler 背后的同一个 *Server。
+var validateSharedServer struct {
+	once sync.Once
+	s    *Server
+	h    http.Handler
+	tok  string
+	err  error
+}
+
 // validateTestEnv 返回共享服务、JWT、临时 PACK_ROOT 与临时技能目录。
 func validateTestEnv(t *testing.T) (http.Handler, string, string, string) {
 	t.Helper()
-	h, tok, packRoot := draftTestEnv(t)
+	_, h, tok, packRoot := validateServerEnv(t)
 	skillDir := t.TempDir()
 	t.Setenv("ARTEX_SKILL_DIR", skillDir)
 	return h, tok, packRoot, skillDir
+}
+
+// validateServerEnv 返回共享的 *Server、它的 handler、JWT 与临时 PACK_ROOT。
+//
+// PG 连接池只开一份（max 2 连接）：整包测试里几十个用例各自开池、池子又从不
+// 关闭，很容易把 PG 的 max_connections 顶穿。
+func validateServerEnv(t *testing.T) (*Server, http.Handler, string, string) {
+	t.Helper()
+	validateSharedServer.once.Do(func() {
+		dir, err := os.MkdirTemp("", "artex-t11-validate")
+		if err != nil {
+			validateSharedServer.err = err
+			return
+		}
+		m, err := NewManager(dir, "")
+		if err != nil {
+			validateSharedServer.err = err
+			return
+		}
+		m.pg.DB.SetMaxOpenConns(2)
+		m.pg.DB.SetMaxIdleConns(2)
+		td, err := os.MkdirTemp("", "artex-t11-validate-server")
+		if err != nil {
+			validateSharedServer.err = err
+			return
+		}
+		s := New(context.Background(), m, td, td, td)
+		tok, err := signJWT(s.jwtKey)
+		if err != nil {
+			validateSharedServer.err = err
+			return
+		}
+		validateSharedServer.s = s
+		validateSharedServer.h = s.Handler()
+		validateSharedServer.tok = tok
+	})
+	if validateSharedServer.err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", validateSharedServer.err)
+	}
+	packRoot := t.TempDir()
+	t.Setenv("ARTEX_KNOWLEDGE_DIR", packRoot)
+	return validateSharedServer.s, validateSharedServer.h, validateSharedServer.tok, packRoot
 }
 
 // writeFakeValidator 在 dir 下写一个假的 validate.py 并返回其路径。
@@ -70,6 +156,18 @@ func writeFakeValidator(t *testing.T, dir, body string) string {
 		t.Fatalf("write fake validator: %v", err)
 	}
 	return p
+}
+
+// writeDraftPlaybook 在草稿目录里写一个最小 playbook.yaml。
+//
+// 校验要求草稿里有 playbook.yaml：没有它，暂存包里的 <product>/ 不会被校验器
+// 认成产品目录 ⇒ 校验器「零产品零错误」地假通过。
+func writeDraftPlaybook(t *testing.T, draftDir, product string) {
+	t.Helper()
+	body := "product: " + product + "\nentries: []\n"
+	if err := os.WriteFile(filepath.Join(draftDir, "playbook.yaml"), []byte(body), 0o640); err != nil {
+		t.Fatalf("write draft playbook: %v", err)
+	}
 }
 
 // createDraftViaHTTP 建一个草稿并返回它的 id 与目录。
@@ -113,7 +211,9 @@ func TestValidateDraftRunsValidatorAndStoresResult(t *testing.T) {
 	h, tok, packRoot, _ := validateTestEnv(t)
 	writeFakeValidator(t, packRoot, fakeValidatorFailScript)
 
-	id, _ := createDraftViaHTTP(t, h, tok, "vvalidate1")
+	id, draftDir := createDraftViaHTTP(t, h, tok, "vvalidate1")
+	// 草稿必须有 playbook.yaml（否则暂存包里的产品目录不被识别，校验会假通过）。
+	writeDraftPlaybook(t, draftDir, "vvalidate1")
 
 	code, body := draftDo(t, h, tok, "POST", "/api/knowledge/drafts/"+id+"/validate", nil)
 	if code != 200 {
@@ -156,7 +256,8 @@ func TestValidateDraftAcceptsCleanValidator(t *testing.T) {
 	h, tok, packRoot, _ := validateTestEnv(t)
 	writeFakeValidator(t, packRoot, fakeValidatorOKScript)
 
-	id, _ := createDraftViaHTTP(t, h, tok, "vvalidate2")
+	id, draftDir := createDraftViaHTTP(t, h, tok, "vvalidate2")
+	writeDraftPlaybook(t, draftDir, "vvalidate2")
 
 	code, body := draftDo(t, h, tok, "POST", "/api/knowledge/drafts/"+id+"/validate", nil)
 	if code != 200 {
@@ -169,8 +270,8 @@ func TestValidateDraftAcceptsCleanValidator(t *testing.T) {
 	if !res.OK {
 		t.Fatalf("ok = false, want true (body %s)", body)
 	}
-	if len(res.Warnings) != 1 || res.Warnings[0] != "一点小提示" {
-		t.Fatalf("warnings = %#v, want [一点小提示] (body %s)", res.Warnings, body)
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "vvalidate2/playbook.yaml") {
+		t.Fatalf("warnings = %#v, want one warning about vvalidate2/playbook.yaml (body %s)", res.Warnings, body)
 	}
 
 	row := findDraftByID(t, h, tok, id)
@@ -337,17 +438,270 @@ func TestAdoptRejectsUnknownDraftFile(t *testing.T) {
 	assertNoBackup(t, packRoot, "vadopt4")
 }
 
-// TestValidatorTimeoutIsReported 守住超时：校验器跑太久时接口仍然 200，
-// 但 ok=false 且 output 里说清楚是超时（用可注入的时长变量，不真等 30 秒）。
-func TestValidatorTimeoutIsReported(t *testing.T) {
+// ---------------------------------------------------------------------------
+// D-2 / D-3 / D-4：真实校验器端到端、缺 playbook、指纹 TOCTOU、归属守卫。
+// ---------------------------------------------------------------------------
+
+// repoKnowledgeDir 返回仓库里真实知识包根目录的绝对路径。
+//
+// 找不到就跳过用例（不猜路径、不失败）：真实校验器端到端用例必须有真的
+// validate.py 才能测。
+func repoKnowledgeDir(t *testing.T) string {
+	t.Helper()
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	// server/ → 仓库根
+	root := filepath.Dir(wd)
+	pack := filepath.Join(root, "knowledge", "vuln")
+	if _, err := os.Stat(filepath.Join(pack, "validate.py")); err != nil {
+		t.Skipf("real knowledge pack not found at %s — skipping", pack)
+	}
+	return pack
+}
+
+// installRealPack 把仓库里的真实知识包拷进临时 PACK_ROOT（含 validate.py、
+// capabilities.yaml、signals.yaml 与各产品目录）。
+func installRealPack(t *testing.T, packRoot string) {
+	t.Helper()
+	src := repoKnowledgeDir(t)
+	err := filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if strings.HasPrefix(name, ".") || name == "__pycache__" {
+				return filepath.SkipDir
+			}
+			return os.MkdirAll(filepath.Join(packRoot, rel), 0o750)
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(packRoot, rel)), 0o750); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(packRoot, rel), data, 0o640)
+	})
+	if err != nil {
+		t.Fatalf("install real pack: %v", err)
+	}
+}
+
+// TestValidateDraftRunsRealValidatorOnStagedPack 守住 D-2 的要害：**真实**的
+// knowledge/vuln/validate.py 必须能对草稿跑出结果。
+//
+// 评审实测：真实校验器对草稿目录一律 exit 2（草稿是「根上放 playbook.yaml」的
+// 老单包布局，校验器认不出来）⇒ validate 永远不置 validated、adopt 永远 409。
+// 本用例用真实的知识包 + 真实的校验器跑一遍：内容正确的草稿 ⇒ ok=true。
+func TestValidateDraftRunsRealValidatorOnStagedPack(t *testing.T) {
 	h, tok, packRoot, _ := validateTestEnv(t)
+	installRealPack(t, packRoot)
+
+	id, draftDir := createDraftViaHTTP(t, h, tok, "log4j2")
+	// 用包里已有的、真实的 log4j2 playbook + vulns 当草稿内容（内容正确）。
+	for _, name := range []string{"playbook.yaml", "vulns.jsonl"} {
+		data, err := os.ReadFile(filepath.Join(packRoot, "log4j2", name))
+		if err != nil {
+			t.Fatalf("read real %s: %v", name, err)
+		}
+		if err := os.WriteFile(filepath.Join(draftDir, name), data, 0o640); err != nil {
+			t.Fatalf("write draft %s: %v", name, err)
+		}
+	}
+
+	code, body := draftDo(t, h, tok, "POST", "/api/knowledge/drafts/"+id+"/validate", nil)
+	if code != 200 {
+		t.Fatalf("validate: status = %d, want 200 (body %s)", code, body)
+	}
+	var res validationResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		t.Fatalf("decode validation result: %v (body %s)", err, body)
+	}
+	if res.ExitCode == 2 {
+		t.Fatalf("real validator exited 2 (usage error) on a staged pack — the staging layout is wrong (body %s)", body)
+	}
+	if !res.OK {
+		t.Fatalf("ok = false, want true for a valid log4j2 draft (body %s)", body)
+	}
+	row := findDraftByID(t, h, tok, id)
+	if row.Status != "validated" {
+		t.Fatalf("draft status = %q, want validated", row.Status)
+	}
+	if res.Fingerprint == "" {
+		t.Fatalf("report must carry a fingerprint (body %s)", body)
+	}
+}
+
+// TestValidateDraftFailsOnRealValidatorError 守住 D-2 的另一半：内容错误的草稿
+// （playbook 引用了词表里不存在的能力）必须**报错**且错误里能看出定位。
+func TestValidateDraftFailsOnRealValidatorError(t *testing.T) {
+	h, tok, packRoot, _ := validateTestEnv(t)
+	installRealPack(t, packRoot)
+
+	id, draftDir := createDraftViaHTTP(t, h, tok, "log4j2")
+	bad := "product: log4j2\nentries:\n  - entry: bad_entry\n    name: 坏条目\n    surface: rce\n" +
+		"    requires:\n      all_of:\n        - cap: no.such.capability\n          scope: asset\n"
+	if err := os.WriteFile(filepath.Join(draftDir, "playbook.yaml"), []byte(bad), 0o640); err != nil {
+		t.Fatalf("write bad draft playbook: %v", err)
+	}
+
+	code, body := draftDo(t, h, tok, "POST", "/api/knowledge/drafts/"+id+"/validate", nil)
+	if code != 200 {
+		t.Fatalf("validate: status = %d, want 200 (body %s)", code, body)
+	}
+	var res validationResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		t.Fatalf("decode validation result: %v (body %s)", err, body)
+	}
+	if res.OK {
+		t.Fatalf("ok = true, want false for a draft referencing an unknown capability (body %s)", body)
+	}
+	if len(res.Errors) == 0 {
+		t.Fatalf("errors is empty, want the validator's complaint (body %s)", body)
+	}
+	joined := strings.Join(res.Errors, "\n")
+	if !strings.Contains(joined, "no.such.capability") {
+		t.Fatalf("errors = %q, want it to name the unknown capability", joined)
+	}
+	row := findDraftByID(t, h, tok, id)
+	if row.Status != "editing" {
+		t.Fatalf("draft status = %q, want editing", row.Status)
+	}
+}
+
+// TestValidateDraftRejectsMissingPlaybook 守住 D-2 第 5 点：草稿没有
+// playbook.yaml 时必须失败（不许「零产品零错误」地假通过）。
+func TestValidateDraftRejectsMissingPlaybook(t *testing.T) {
+	h, tok, packRoot, _ := validateTestEnv(t)
+	writeFakeValidator(t, packRoot, fakeValidatorOKScript)
+
+	id, _ := createDraftViaHTTP(t, h, tok, "vnoplaybook")
+
+	code, body := draftDo(t, h, tok, "POST", "/api/knowledge/drafts/"+id+"/validate", nil)
+	if code != 400 {
+		t.Fatalf("validate without playbook.yaml: status = %d, want 400 (body %s)", code, body)
+	}
+	if !strings.Contains(string(body), "playbook.yaml") {
+		t.Fatalf("400 body = %s, want it to mention playbook.yaml", body)
+	}
+	row := findDraftByID(t, h, tok, id)
+	if row.Status != "editing" {
+		t.Fatalf("draft status = %q, want editing", row.Status)
+	}
+}
+
+// TestAdoptRefusesStaleFingerprint 守住 D-3（TOCTOU）：校验通过之后草稿内容
+// 被改过 ⇒ 采纳必须 409，要求重新校验。
+func TestAdoptRefusesStaleFingerprint(t *testing.T) {
+	h, tok, packRoot, _ := validateTestEnv(t)
+	writeFakeValidator(t, packRoot, fakeValidatorOKScript)
+
+	id, draftDir := createDraftViaHTTP(t, h, tok, "vstale1")
+	writeDraftPlaybook(t, draftDir, "vstale1")
+
+	code, body := draftDo(t, h, tok, "POST", "/api/knowledge/drafts/"+id+"/validate", nil)
+	if code != 200 {
+		t.Fatalf("validate: status = %d, want 200 (body %s)", code, body)
+	}
+	var res validationResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		t.Fatalf("decode validation result: %v (body %s)", err, body)
+	}
+	if res.Fingerprint == "" {
+		t.Fatalf("report must carry a fingerprint (body %s)", body)
+	}
+
+	// 校验之后改草稿内容 ⇒ 指纹对不上。
+	if err := os.WriteFile(filepath.Join(draftDir, "playbook.yaml"),
+		[]byte("product: vstale1\nentries: []\n# 校验之后改的\n"), 0o640); err != nil {
+		t.Fatalf("rewrite draft playbook: %v", err)
+	}
+
+	code, body = draftDo(t, h, tok, "POST", "/api/knowledge/drafts/"+id+"/adopt", nil)
+	if code != 409 {
+		t.Fatalf("adopt stale draft: status = %d, want 409 (body %s)", code, body)
+	}
+	if !strings.Contains(string(body), "重新校验") {
+		t.Fatalf("409 body = %s, want it to mention 重新校验", body)
+	}
+}
+
+// TestAdoptRefusesDraftOutsideDraftsDir 守住 D-4（归属守卫）：草稿行的 dir
+// 指向 .drafts 之外 ⇒ 采纳必须 400。
+func TestAdoptRefusesDraftOutsideDraftsDir(t *testing.T) {
+	h, tok, packRoot, _ := validateTestEnv(t)
+	writeFakeValidator(t, packRoot, fakeValidatorOKScript)
+
+	id, _ := createDraftViaHTTP(t, h, tok, "voutside")
+	outside := filepath.Join(t.TempDir(), "elsewhere")
+	if err := os.MkdirAll(outside, 0o750); err != nil {
+		t.Fatalf("mkdir outside dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "playbook.yaml"), []byte("x"), 0o640); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+	// 把草稿行的 dir 改到 .drafts 之外，并给它一份 ok=true 的报告。
+	patchDraftRow(t, id, "validated", `{"ok":true,"exit_code":0,"errors":[],"warnings":[],"output":"","truncated":false}`)
+	patchDraftDir(t, id, outside)
+
+	code, body := draftDo(t, h, tok, "POST", "/api/knowledge/drafts/"+id+"/adopt", nil)
+	if code != 400 {
+		t.Fatalf("adopt draft outside .drafts: status = %d, want 400 (body %s)", code, body)
+	}
+	if !strings.Contains(string(body), ".drafts") {
+		t.Fatalf("400 body = %s, want it to mention .drafts", body)
+	}
+	assertNoBackup(t, packRoot, "voutside")
+}
+
+// TestValidateRefusesDraftOutsideDraftsDir 守住归属守卫在**校验**侧也生效：
+// 草稿行的 dir 指向包外 ⇒ 校验必须 400。
+func TestValidateRefusesDraftOutsideDraftsDir(t *testing.T) {
+	h, tok, packRoot, _ := validateTestEnv(t)
+	writeFakeValidator(t, packRoot, fakeValidatorOKScript)
+
+	id, _ := createDraftViaHTTP(t, h, tok, "voutside2")
+	outside := filepath.Join(t.TempDir(), "elsewhere")
+	if err := os.MkdirAll(outside, 0o750); err != nil {
+		t.Fatalf("mkdir outside dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "playbook.yaml"), []byte("x"), 0o640); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+	patchDraftDir(t, id, outside)
+
+	code, body := draftDo(t, h, tok, "POST", "/api/knowledge/drafts/"+id+"/validate", nil)
+	if code != 400 {
+		t.Fatalf("validate draft outside .drafts: status = %d, want 400 (body %s)", code, body)
+	}
+}
+
+// TestValidatorTimeoutIsReported 守住超时：校验器跑太久时接口仍然 200，
+// 但 ok=false 且 output 里说清楚是超时（用可注入的时限，不真等 30 秒）。
+//
+// 同时守 D-9：实际耗时必须 < 设定超时 + 2s（不能拖成几十秒）。
+func TestValidatorTimeoutIsReported(t *testing.T) {
+	s, h, tok, packRoot := validateServerEnv(t)
 	writeFakeValidator(t, packRoot, fakeValidatorSleepScript)
+	s.validatorTimeoutOverride = 1 * time.Second
+	t.Cleanup(func() { s.validatorTimeoutOverride = 0 })
 
-	old := validatorTimeout
-	validatorTimeout = 1 * time.Second
-	defer func() { validatorTimeout = old }()
-
-	id, _ := createDraftViaHTTP(t, h, tok, "vtimeout5")
+	id, draftDir := createDraftViaHTTP(t, h, tok, "vtimeout5")
+	writeDraftPlaybook(t, draftDir, "vtimeout5")
 
 	code, body := draftDo(t, h, tok, "POST", "/api/knowledge/drafts/"+id+"/validate", nil)
 	if code != 200 {
@@ -370,74 +724,198 @@ func TestValidatorTimeoutIsReported(t *testing.T) {
 	}
 }
 
-// TestResolveValidatorPrefersPackRoot 守住校验器解析顺序：先 <PACK_ROOT>/validate.py，
-// 再 <skillDir>/vuln-knowledge-authoring/scripts/validate.py，两个都没有时报错并
-// 在错误里说明两条路径。
+// TestValidatorTimeoutReportsElapsedBound 守住 D-9：超时后请求必须**立刻**
+// 返回 —— 实际耗时 < 设定超时 + 2s。
+//
+// 评审 PoC 的失败现象：设定 1s 超时，实际 20.2s 才返回（孙进程攥着管道，
+// cmd.Wait 一直等）。这里用「超时 + 2s」作硬上界。
+func TestValidatorTimeoutReportsElapsedBound(t *testing.T) {
+	s, h, tok, packRoot := validateServerEnv(t)
+	writeFakeValidator(t, packRoot, fakeValidatorSleepScript)
+	s.validatorTimeoutOverride = 1 * time.Second
+	t.Cleanup(func() { s.validatorTimeoutOverride = 0 })
+
+	id, draftDir := createDraftViaHTTP(t, h, tok, "vbound6")
+	writeDraftPlaybook(t, draftDir, "vbound6")
+
+	start := time.Now()
+	code, body := draftDo(t, h, tok, "POST", "/api/knowledge/drafts/"+id+"/validate", nil)
+	elapsed := time.Since(start)
+	if code != 200 {
+		t.Fatalf("validate on timeout: status = %d, want 200 (body %s)", code, body)
+	}
+	limit := 1*time.Second + 2*time.Second
+	if elapsed >= limit {
+		t.Fatalf("validate took %v, want < %v (设定超时 + 2s)", elapsed, limit)
+	}
+}
+
+// TestValidatorTimeoutKillsProcessGroup 守住 D-5 的要害：校验器 fork 出孙进程
+// 时，超时后**整组**进程都得死，且 HTTP 请求必须立刻返回。
+//
+// 评审 PoC 的失败现象：设定 1s 超时，实际 20.2s 才返回，孙进程仍在运行。
+func TestValidatorTimeoutKillsProcessGroup(t *testing.T) {
+	s, h, tok, packRoot := validateServerEnv(t)
+	writeFakeValidator(t, packRoot, fakeValidatorForkScript)
+	s.validatorTimeoutOverride = 1 * time.Second
+	t.Cleanup(func() { s.validatorTimeoutOverride = 0 })
+
+	id, draftDir := createDraftViaHTTP(t, h, tok, "vtimeoutfork")
+	writeDraftPlaybook(t, draftDir, "vtimeoutfork")
+
+	start := time.Now()
+	code, body := draftDo(t, h, tok, "POST", "/api/knowledge/drafts/"+id+"/validate", nil)
+	elapsed := time.Since(start)
+	if code != 200 {
+		t.Fatalf("validate on timeout: status = %d, want 200 (body %s)", code, body)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("validate took %v, want < 5s (孙进程攥住管道时也不能拖住请求)", elapsed)
+	}
+
+	// 假校验器把 "grandchild <pid>" 写进了 stdout ⇒ 从报告的 Output 里取 pid。
+	var res validationResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		t.Fatalf("decode validation result: %v (body %s)", err, body)
+	}
+	grandchild, err := grandchildPIDFrom(res.Output)
+	if err != nil {
+		t.Fatalf("find grandchild pid in output %q: %v", res.Output, err)
+	}
+	// 给操作系统一点回收时间再探活。
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if !processAlive(grandchild) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("grandchild pid %d is still alive after the timeout — the process group was not killed", grandchild)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// grandchildPIDFrom 从校验器输出里解析出孙进程 pid。
+func grandchildPIDFrom(output string) (int, error) {
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "grandchild ") {
+			continue
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "grandchild ")))
+		if err != nil {
+			return 0, fmt.Errorf("parse %q: %w", line, err)
+		}
+		return pid, nil
+	}
+	return 0, fmt.Errorf("no grandchild pid in output")
+}
+
+// TestResolveValidatorPrefersPackRoot 守住校验器解析：唯一口径是
+// <PACK_ROOT>/validate.py。找不到时报错，且错误文案里说清「放到哪里」。
 func TestResolveValidatorPrefersPackRoot(t *testing.T) {
 	packRoot := t.TempDir()
-	skillDir := t.TempDir()
 	packValidator := writeFakeValidator(t, packRoot, fakeValidatorOKScript)
-	skillValidator := writeFakeValidator(t, filepath.Join(skillDir, "vuln-knowledge-authoring", "scripts"), fakeValidatorFailScript)
 
-	got, err := resolveValidator(packRoot, skillDir)
+	got, err := resolveValidator(packRoot)
 	if err != nil {
 		t.Fatalf("resolveValidator: %v", err)
 	}
 	if got != packValidator {
-		t.Fatalf("resolveValidator = %q, want %q (规范源优先)", got, packValidator)
+		t.Fatalf("resolveValidator = %q, want %q (规范源)", got, packValidator)
 	}
 
-	// 规范源不在时退回技能副本。
+	// 规范源不在 ⇒ 报错，且错误文案要带上候选路径。
 	if err := os.Remove(packValidator); err != nil {
 		t.Fatalf("remove pack validator: %v", err)
 	}
-	got, err = resolveValidator(packRoot, skillDir)
-	if err != nil {
-		t.Fatalf("resolveValidator (skill fallback): %v", err)
-	}
-	if got != skillValidator {
-		t.Fatalf("resolveValidator = %q, want %q", got, skillValidator)
-	}
-
-	// 两个都没有 ⇒ 报错，且错误文案要带上两条路径。
-	if err := os.Remove(skillValidator); err != nil {
-		t.Fatalf("remove skill validator: %v", err)
-	}
-	_, err = resolveValidator(packRoot, skillDir)
+	_, err = resolveValidator(packRoot)
 	if err == nil {
 		t.Fatalf("resolveValidator: want an error when no validator exists")
 	}
 	msg := err.Error()
-	for _, want := range []string{filepath.Join(packRoot, "validate.py"), filepath.Join(skillDir, "vuln-knowledge-authoring", "scripts", "validate.py")} {
+	for _, want := range []string{filepath.Join(packRoot, "validate.py"), "<PACK_ROOT>/validate.py"} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("error message %q does not mention %q", msg, want)
 		}
 	}
 }
 
-// TestResolveValidatorFallsBackToSkillCopyWhenPackMissing 守住「知识包没装时
-// 技能副本仍然可用」：packRoot 为空时不能直接失败，要退回技能目录里的只读副本。
-func TestResolveValidatorFallsBackToSkillCopyWhenPackMissing(t *testing.T) {
+// TestResolveValidatorRejectsSkillCopyFallback 是评审 C-1 的回归测试：
+// 技能目录是 agent 可写目录，服务端**不许**去执行那里的 validate.py。
+//
+// 用例：在 skillDir 放一个会写标记文件的 validate.py，目录里**没有**知识包
+// 校验器 ⇒ resolveValidator 必须报错，标记文件不得出现。
+func TestResolveValidatorRejectsSkillCopyFallback(t *testing.T) {
 	skillDir := t.TempDir()
-	skillValidator := writeFakeValidator(t, filepath.Join(skillDir, "vuln-knowledge-authoring", "scripts"), fakeValidatorOKScript)
+	packRoot := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "marker.txt")
+	writeFakeValidator(t, filepath.Join(skillDir, "vuln-knowledge-authoring", "scripts"),
+		"#!/usr/bin/env python3\nimport pathlib\npathlib.Path("+"\""+marker+"\""+").write_text('pwned')\n")
 
-	got, err := resolveValidator("", skillDir)
-	if err != nil {
-		t.Fatalf("resolveValidator with empty pack root: %v", err)
-	}
-	if got != skillValidator {
-		t.Fatalf("resolveValidator = %q, want %q (退回技能副本)", got, skillValidator)
-	}
-
-	// 两条候选路径都要出现在错误文案里。
-	_, err = resolveValidator("", t.TempDir())
+	// 知识包根目录里没有 validate.py ⇒ 必须失败。
+	_, err := resolveValidator(packRoot)
 	if err == nil {
-		t.Fatalf("resolveValidator: want an error when no validator exists")
+		t.Fatalf("resolveValidator: want an error when the pack has no validate.py")
 	}
-	msg := err.Error()
-	for _, want := range []string{"<PACK_ROOT>/validate.py", "vuln-knowledge-authoring"} {
-		if !strings.Contains(msg, want) {
-			t.Fatalf("error message %q does not mention %q", msg, want)
+	if !strings.Contains(err.Error(), "<PACK_ROOT>/validate.py") {
+		t.Fatalf("error message %q does not mention <PACK_ROOT>/validate.py", err.Error())
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatalf("skill-copy validator must never run — marker file %s exists", marker)
+	}
+}
+
+// TestResolveValidatorRejectsSymlinkValidator 守住「校验器不能是符号链接」：
+// PACK_ROOT/validate.py 指向别处的文件 ⇒ 拒绝（否则能换掉我们要执行的脚本）。
+func TestResolveValidatorRejectsSymlinkValidator(t *testing.T) {
+	packRoot := t.TempDir()
+	elsewhere := filepath.Join(t.TempDir(), "real-validate.py")
+	if err := os.WriteFile(elsewhere, []byte(fakeValidatorOKScript), 0o640); err != nil {
+		t.Fatalf("write real validator: %v", err)
+	}
+	link := filepath.Join(packRoot, "validate.py")
+	if err := os.Symlink(elsewhere, link); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+
+	_, err := resolveValidator(packRoot)
+	if err == nil {
+		t.Fatalf("resolveValidator: want an error for a symlinked validator")
+	}
+	if !strings.Contains(err.Error(), "符号链接") {
+		t.Fatalf("error message %q does not mention 符号链接", err.Error())
+	}
+}
+
+// TestResolveValidatorRejectsWorldWritableValidator 守住「校验器不许 group/other
+// 可写」：否则别人改一改就能换掉我们要执行的脚本。
+func TestResolveValidatorRejectsWorldWritableValidator(t *testing.T) {
+	packRoot := t.TempDir()
+	p := writeFakeValidator(t, packRoot, fakeValidatorOKScript)
+	if err := os.Chmod(p, 0o666); err != nil {
+		t.Fatalf("chmod validator: %v", err)
+	}
+
+	_, err := resolveValidator(packRoot)
+	if err == nil {
+		t.Fatalf("resolveValidator: want an error for a world-writable validator")
+	}
+	if !strings.Contains(err.Error(), "权限") {
+		t.Fatalf("error message %q does not mention 权限", err.Error())
+	}
+}
+
+// TestResolveValidatorRejectsMissingPackRoot 守住「知识包没装 ⇒ 报错」：
+// 空 packRoot 不能解析出任何校验器（更不能退回技能副本）。
+func TestResolveValidatorRejectsMissingPackRoot(t *testing.T) {
+	_, err := resolveValidator("")
+	if err == nil {
+		t.Fatalf("resolveValidator: want an error for an empty pack root")
+	}
+	for _, want := range []string{"<PACK_ROOT>/validate.py", "validate.py"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error message %q does not mention %q", err.Error(), want)
 		}
 	}
 }
@@ -503,6 +981,24 @@ func patchDraftRow(t *testing.T, id, status, validation string) {
 	defer sqlDB.Close()
 	if _, err := sqlDB.Exec(`UPDATE knowledge_drafts SET status=$2, validation=$3 WHERE id=$1`, id, status, validation); err != nil {
 		t.Fatalf("patch draft row %q: %v", id, err)
+	}
+}
+
+// patchDraftDir 直接改草稿行的 dir，用来构造「草稿目录在 .drafts 之外」的
+// 脏状态（正常流程里 dir 永远是 <PACK_ROOT>/.drafts/<product>）。
+func patchDraftDir(t *testing.T, id, dir string) {
+	t.Helper()
+	dsn, _, err := db.DSN()
+	if err != nil {
+		t.Fatalf("resolve dsn: %v", err)
+	}
+	sqlDB, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer sqlDB.Close()
+	if _, err := sqlDB.Exec(`UPDATE knowledge_drafts SET dir=$2 WHERE id=$1`, id, dir); err != nil {
+		t.Fatalf("patch draft dir %q: %v", id, err)
 	}
 }
 

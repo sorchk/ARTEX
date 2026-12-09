@@ -170,6 +170,39 @@ WHERE id = $1`, id, status, validation)
 	return nil
 }
 
+// ClearKnowledgeDraftValidation clears the stored validation report of one
+// draft and optionally moves the row to another status.
+//
+// Why this exists: UpdateKnowledgeDraft treats an empty validation string as
+// "leave the current report untouched" (the SQL is COALESCE(NULLIF($3, empty),
+// validation)).
+// That is the right default for "attach a report", but it makes it impossible
+// to *drop* a stale report. The concrete failure mode: a draft that was
+// validated OK gets re-validated and fails — if the handler then only rewrites
+// the status, the row keeps a report saying ok=true while its status is
+// editing, and that stale report could still be picked up elsewhere.
+//
+// An empty status leaves the current status untouched (same convention as
+// UpdateKnowledgeDraft). The validation column is always set to NULL.
+func (d *DB) ClearKnowledgeDraftValidation(id, status string) error {
+	res, err := d.Exec(`UPDATE knowledge_drafts
+SET status = COALESCE(NULLIF($2,''), status),
+    validation = NULL,
+    updated_at = now()
+WHERE id = $1`, id, status)
+	if err != nil {
+		return fmt.Errorf("clear knowledge draft validation %q: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("clear knowledge draft validation %q: %w", id, err)
+	}
+	if n == 0 {
+		return fmt.Errorf("clear knowledge draft validation %q: not found", id)
+	}
+	return nil
+}
+
 // DeleteKnowledgeDraft removes one draft row. It returns an error when the
 // row does not exist.
 func (d *DB) DeleteKnowledgeDraft(id string) error {
