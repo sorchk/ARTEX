@@ -3,6 +3,7 @@ import { chatUIMessages } from "./chat-ui-messages";
 import { errorMessages } from "./error-messages";
 import { findingMessages } from "./finding-messages";
 import { inlineEditorMessages } from "./inline-editor-messages";
+import { knowledgeMessages } from "./knowledge-messages";
 import { notifyMessages } from "./notify-messages";
 import { overviewMessages } from "./overview-messages";
 import { scheduleMessages } from "./schedule-messages";
@@ -21,6 +22,7 @@ export const messages = {
   ...notifyMessages,
   ...findingMessages,
   ...inlineEditorMessages,
+  ...knowledgeMessages,
   ...scheduleMessages,
   ...chatUIMessages,
   ...errorMessages,
@@ -55,6 +57,7 @@ export const messages = {
   "nav.assets": ["资产", "Assets"],
   "nav.sync": ["资产同步", "Asset sync"],
   "nav.workspace": ["工作空间", "Workspace"],
+  "nav.knowledge": ["漏洞知识包", "Vuln knowledge pack"],
   "nav.llm": ["LLM", "LLM"],
   "nav.agents": ["Agent", "Agents"],
   "nav.mcp": ["MCP", "MCP"],

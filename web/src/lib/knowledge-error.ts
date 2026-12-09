@@ -69,6 +69,27 @@ function errorParams(err: unknown): Record<string, unknown> {
     : {};
 }
 
+// 503 里**不属于**「未安装知识包」的两类原文：
+//   - 装了包但校验器不可用（`server/knowledge_validate.go:100` 的
+//     「未找到可用的校验器 %s：%s；…」与 `:96` 的「未找到校验器：…」两条措辞）；
+//   - 「数据库未启用」——与知识包无关。
+// 只在这里维护一份，`isKnowledgeNotInstalled` 与 `knowledgeError` 的 503 分支共用，
+// 免得页面的「未安装」判定和文案映射各写一套口径。
+const NOT_INSTALLED_EXCLUSIONS = ["未找到可用的校验器", "未找到校验器", "数据库未启用"] as const;
+
+/**
+ * isKnowledgeNotInstalled 判断一个错误是不是「知识包未安装」。
+ *
+ * 语义与 `knowledgeError` 的 503 分支**完全一致**：只有 `status === 503` 且原文
+ * 不属于上面那两类无关 503 时才算「未安装」。页面用它区分「未安装知识包」空态
+ * 与其它加载失败——不能把 503 当成「0 个产品」的空数据展示。
+ */
+export function isKnowledgeNotInstalled(err: unknown): boolean {
+  if (errorStatus(err) !== 503) return false;
+  const text = errorText(err);
+  return !NOT_INSTALLED_EXCLUSIONS.some((excluded) => text.includes(excluded));
+}
+
 function matchKnownError(status: number | undefined, text: string): string | undefined {
   if (!text) return undefined;
   for (const known of knownErrors) {
@@ -121,7 +142,7 @@ export function knowledgeError(err: unknown, t: KnowledgeTranslate | TFunction):
   // 只匹配后一条会因为「可用的」三个字被「未找到校验器」漏掉，
   // 把「装了包但校验器不可用」误报成「未安装知识包」。
   if (status === 503) {
-    if (text.includes("未找到可用的校验器") || text.includes("未找到校验器") || text.includes("数据库未启用")) {
+    if (!isKnowledgeNotInstalled(err)) {
       return text;
     }
     return translate("knowledge.notInstalled");
