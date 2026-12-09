@@ -42,10 +42,13 @@ var fatalIssueKinds = map[string]bool{
 // IsFatalIssueKind reports whether an issue kind means "this product pack was
 // dropped as a whole".
 //
-// It is the exported form of the table above, for callers outside this package
-// (the server's pack API counts loaded products and validates a write-back):
-// they must not keep a hand-copied list, or a new issue kind added here would
-// silently be mis-classified there.
+// It is the exported form of the table above, so callers outside this package
+// do not have to keep a hand-copied list of fatal kinds (a new kind added here
+// would otherwise be silently mis-classified there).
+//
+// The server's pack API does **not** re-derive the dropped-product set from
+// issue kinds: it reads Pack.SkippedProducts, which Load fills from this very
+// table (评审 N3：一处定义，不许两处).
 func IsFatalIssueKind(kind string) bool {
 	return fatalIssueKinds[kind]
 }

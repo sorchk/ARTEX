@@ -639,14 +639,12 @@ func knowledgeSymlink(t *testing.T, target, link string) {
 	}
 }
 
-// knowledgeProductFatal 报告该产品在包里是否被判作废（出现 fatal 类 issue）。
+// knowledgeProductFatal 报告该产品在包里是否被判作废。
+//
+// 口径与生产路径一致：只看 surface 填好的 Pack.SkippedProducts，不再从
+// Issues 反推（评审 N3：一个概念不许两处定义）。
 func knowledgeProductFatal(p *surface.Pack, product string) bool {
-	for _, is := range p.Issues {
-		if is.Product == product && surface.IsFatalIssueKind(is.Kind) {
-			return true
-		}
-	}
-	return false
+	return knowledgeSkippedProducts(p)[product]
 }
 
 // TestKnowledgePackFilesRejectSymlinkProductDir 守住 Critical-1 的读侧第一道

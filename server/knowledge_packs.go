@@ -744,7 +744,9 @@ func (s *Server) knowledgePackFileWrite(w http.ResponseWriter, r *http.Request) 
 			s.knowledgeRollbackFailed(w, product, backup, "恢复产品目录失败", rerr)
 			return
 		}
-		writeErr(w, http.StatusInternalServerError, "恢复产品目录失败: "+err.Error()+"；写前备份保留在 "+backup)
+		// 回滚成功 ⇒ 备份已经被移回产品目录，那里**没有**备份可留；
+		// 说「备份保留在 X」会让运维照着去找一个不存在的目录。
+		writeErr(w, http.StatusInternalServerError, "恢复产品目录失败: "+err.Error()+"；产品目录已恢复到写回前的状态")
 		return
 	}
 

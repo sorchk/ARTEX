@@ -50,11 +50,6 @@ type capabilityOverrideFile struct {
 // 好让"作者必须过的校验器"和"真正吃文件的加载器"对同一个文件说同一句话。
 var capabilityIDRe = regexp.MustCompile(`^[a-z][a-z0-9]*\.[a-z0-9_]+$`)
 
-// capabilityOverrideProblems 检查一份产品级 capabilities.yaml 的结构问题：
-// 空 id 条目、同一文件里重复出现的 id、id 形状非法。
-//
-// 这些都是「加载器静默容忍、校验器硬拒」的形状。这里不改合并结果（保持既有
-// 语义），只把它们变成 issue——写回接口据此直接回 400，加载期则在包里标出来。
 // overrideMalformedStillLoads 是 override_malformed 一类问题统一的后半句。
 //
 // 这类问题**不会**让产品包整体作废（不是 fatal），包照常加载，只是这一条覆盖
@@ -62,6 +57,11 @@ var capabilityIDRe = regexp.MustCompile(`^[a-z][a-z0-9]*\.[a-z0-9_]+$`)
 // （评审 N6）。
 const overrideMalformedStillLoads = "产品包仍会加载（这条只标红覆盖写法，不会让整包作废）"
 
+// capabilityOverrideProblems 检查一份产品级 capabilities.yaml 的结构问题：
+// 空 id 条目、同一文件里重复出现的 id、id 形状非法。
+//
+// 这些都是「加载器静默容忍、校验器硬拒」的形状。这里不改合并结果（保持既有
+// 语义），只把它们变成 issue——写回接口据此直接回 400，加载期则在包里标出来。
 func capabilityOverrideProblems(product string, caps []Capability) []PackIssue {
 	issues := make([]PackIssue, 0)
 	seen := make(map[string]bool, len(caps))
