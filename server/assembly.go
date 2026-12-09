@@ -169,14 +169,24 @@ func wireAgentAugment(pg *db.DB, skillDir, defaultWorkDir string, hostTools func
 			// the callable set (filterNoShellCommandTools), so advertising it
 			// would only make the model call a tool that can never run.
 			var blockedCustom map[string]bool
+			blockAllCustom := false
 			if a.NoShell {
-				blockedCustom = noShellCommandToolKeys(pg)
+				keys, kerr := noShellCommandToolKeysFromDB(pg)
+				switch {
+				case kerr != nil:
+					// 读不出自定义工具表就无法分辨哪些会拉起命令：别猜，no_shell
+					// agent 本次一律不 admit 延迟的自定义工具（fail-closed）。
+					log.Printf("WARN [tools] agent %q 开了「不执行任何命令」，但读取自定义工具表失败：本次不告知任何延迟自定义工具（fail-closed）: %v", a.Key, kerr)
+					blockAllCustom = true
+				default:
+					blockedCustom = keys
+				}
 			}
 			for name, boundAgents := range deferredBinds {
 				if !contains(boundAgents, a.Key) {
 					continue // only defer names this agent is actually bound to
 				}
-				if blockedCustom[name] {
+				if blockAllCustom || blockedCustom[name] {
 					continue // command/script custom tool on a no_shell agent
 				}
 				allNames = append(allNames, name)       // schema withheld from the prompt
@@ -284,9 +294,27 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 	// without ever referencing a tool that isn't injected (§14.1/§14.2).
 	const bashInteractiveShellNote = "\n\n需要【交互输入】的程序（msfconsole / ssh 交互登录 / mysql、psql、python 等 REPL / 密码或 yes/no 提示 / nc 反弹 shell）不要用 Bash（它没有 stdin、会卡住），改用 shell_open 开交互会话（用完 shell_close）。一次性、非交互命令仍用 Bash。"
 	agent.ToolResolve = func(ctx context.Context, agentKey string, tools []actool.CoreTool) []actool.CoreTool {
+		// The agent row is read ONCE here and reused by both branches below: two
+		// separate GetAgentByKey calls meant two windows where a failed read
+		// silently produced "not no_shell" (i.e. Bash handed out anyway).
+		agentRow, agentErr := pg.GetAgentByKey(agentKey)
+		if agentErr != nil {
+			log.Printf("WARN [tools] 读取 agent %q 失败：本次装配无法判断 no_shell/interactive_shell，按未开启处理（fail-open）: %v",
+				agentKey, agentErr)
+		}
+		noShell := agentRow != nil && agentRow.NoShell
+
 		rows, err := pg.ListTools()
 		if err != nil {
-			log.Printf("[tools] 读取工具表失败，按代码默认放行: %v", err)
+			// Fail-open here would skip the ENTIRE resolve, including the no_shell
+			// filter — a barred agent would get Bash from a DB hiccup. So: if the
+			// agent is known to be no_shell, fail CLOSED (no tools at all).
+			if noShell {
+				log.Printf("WARN [tools] agent %q 开了「不执行任何命令」，但读取工具表失败：本次不下发任何工具（fail-closed）: %v",
+					agentKey, err)
+				return nil
+			}
+			log.Printf("WARN [tools] 读取工具表失败，按代码默认放行（未做绑定过滤；该 agent 是否 no_shell 未知或为 false）: %v", err)
 			return tools
 		}
 		byKey := make(map[string]*db.Tool, len(rows))
@@ -357,7 +385,7 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		// and COUPLE the Bash description addendum so it points at shell_open — and never
 		// dangles when off. See docs/交互式shell设计.md §14.2.
 		if !actool.InteractiveShellDisabled() {
-			if a, err := pg.GetAgentByKey(agentKey); err == nil && a != nil && a.InteractiveShell {
+			if agentRow != nil && agentRow.InteractiveShell {
 				out = append(out, actool.ShellSessionTools()...)
 				for i, t := range out {
 					if t.Name() == "Bash" {
@@ -371,11 +399,16 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		// the interactive shell five-pack. Runs AFTER the interactive_shell branch
 		// so the shell_* tools injected there are removed too, and after the
 		// shell-hint notes (which hang off Bash's description) so nothing is left
-		// pointing at a tool that no longer exists. A DB read failure is fail-open:
-		// keep the tool set rather than silently disarming the agent.
-		if a, err := pg.GetAgentByKey(agentKey); err == nil && a != nil && a.NoShell {
+		// pointing at a tool that no longer exists.
+		//
+		// The custom-tool blocklist is derived from `rows` (the tools table we just
+		// read, which holds custom tools too) instead of a second ListCustomTools
+		// query: that second read could fail on its own and quietly return an empty
+		// blocklist — i.e. a no_shell agent would keep its command/script custom
+		// tools in exactly the situation the filter exists for.
+		if noShell {
 			out = filterNoShellTools(out)
-			out = filterNoShellCommandTools(out, noShellCommandToolKeys(pg))
+			out = filterNoShellCommandTools(out, noShellCommandToolKeys(rows))
 		}
 		return out
 	}
@@ -386,11 +419,23 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 // key, so the name-based blocklist in agent.NoShellToolNames cannot catch them:
 // a no_shell agent bound to a "command" custom tool would otherwise run
 // arbitrary commands — the switch would be a no-op for those tools.
-func noShellCommandToolKeys(pg *db.DB) map[string]bool {
+//
+// rows is the tools table (custom tools included, kind != "builtin"), so this is
+// a pure in-memory derivation: it cannot fail, it cannot race with a second DB
+// read, and it cannot silently degrade to an empty blocklist.
+// noShellCommandToolKeysFromDB is the DB-backed variant for call sites that do
+// not already hold the tools table (ToolAugment). Unlike ToolResolve, which
+// reuses the rows it read anyway, this one can genuinely fail — callers must
+// treat an error as "block everything", never as "block nothing".
+func noShellCommandToolKeysFromDB(pg *db.DB) (map[string]bool, error) {
 	rows, err := pg.ListCustomTools()
 	if err != nil {
-		return map[string]bool{}
+		return nil, err
 	}
+	return noShellCommandToolKeys(rows), nil
+}
+
+func noShellCommandToolKeys(rows []*db.Tool) map[string]bool {
 	keys := make(map[string]bool, len(rows))
 	for _, r := range rows {
 		if r.Kind == "command" || r.Kind == "script" {

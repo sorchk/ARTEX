@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -367,4 +368,49 @@ func a2ID(t *testing.T, pg *db.DB, key string) int64 {
 		t.Fatalf("agent %q missing: %v", key, err)
 	}
 	return a.ID
+}
+
+// TestToolResolveNoShellFailsClosedWhenToolTableUnreadable 守住 F3 的 fail-closed
+// 分支：工具表读不出来时，普通 agent 维持原样（fail-open + 明确 WARN），而
+// **no_shell** 的 agent 宁可不拿任何工具，也绝不因为一次 DB 抖动把 Bash 放出去。
+//
+// 只把 tools 表临时改名：agents 表仍可读，于是「知道这个 agent 是 no_shell」
+// 与「工具表读不出来」两个条件能同时成立 —— 正是评审描述的窗口。
+func TestToolResolveNoShellFailsClosedWhenToolTableUnreadable(t *testing.T) {
+	s, pg := noshellAssemblyFixture(t)
+
+	a, err := pg.GetAgentByKey("knowledge_author")
+	if err != nil || a == nil {
+		t.Fatalf("knowledge_author agent missing: err=%v", err)
+	}
+	if !a.NoShell {
+		t.Fatalf("knowledge_author.no_shell = false, want true (seeded by db)")
+	}
+	base := noshellBaseTools(t, s) // 必须在改名之前取：hostTools 也读 DB
+
+	if _, err := pg.Exec(`ALTER TABLE tools RENAME TO tools_noshell_probe`); err != nil {
+		t.Fatalf("rename tools table: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := pg.Exec(`ALTER TABLE tools_noshell_probe RENAME TO tools`); err != nil {
+			t.Errorf("restore tools table: %v", err)
+		}
+	})
+
+	var logBuf bytes.Buffer
+	prevOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(prevOut) })
+
+	got := agent.ToolResolve(context.Background(), "knowledge_author", base)
+	if len(got) != 0 {
+		t.Fatalf("工具表读不出来时 no_shell agent 仍拿到 %d 个工具（应 fail-closed 一个都不给）: %v", len(got), names(got))
+	}
+	logged := logBuf.String()
+	if !strings.Contains(logged, "fail-closed") {
+		t.Errorf("fail-closed 没有留痕（日志必须能看出放行被拒）: %q", logged)
+	}
+	if !strings.Contains(logged, "knowledge_author") {
+		t.Errorf("日志里没有点名是哪个 agent: %q", logged)
+	}
 }

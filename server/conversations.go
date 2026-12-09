@@ -677,7 +677,18 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	maxDuration := time.Duration(s.agentRunSeconds(c.AgentKey)) * time.Second
 	webSearch := false
 	noShell := false
-	if a, err := pg.GetAgentByKey(c.AgentKey); err == nil && a != nil {
+	a, aerr := pg.GetAgentByKey(c.AgentKey)
+	switch {
+	case aerr != nil:
+		// 读不到 agent 行就不知道 no_shell —— 放行会连运行层 DisallowedTools 兜底
+		// 一起丢掉（chat.go 只在 noShell=true 时才设），等于让可能被禁止执行命令
+		// 的 agent 直接拿到 Bash。fail-closed：这一轮不启动，把错误写给用户。
+		log.Printf("WARN [conv %d] 读取 agent %s 失败，无法判定 no_shell/web_search：本轮不启动（fail-closed）: %v", c.ID, c.AgentKey, aerr)
+		finishReason = "读取 agent 配置失败，本轮未启动: " + aerr.Error()
+		return
+	case a == nil && c.AgentKey != "":
+		log.Printf("WARN [conv %d] agent %s 不存在：本轮无法应用 no_shell/web_search 开关（fail-open）", c.ID, c.AgentKey)
+	default:
 		webSearch = a.WebSearch
 		noShell = a.NoShell
 	}
