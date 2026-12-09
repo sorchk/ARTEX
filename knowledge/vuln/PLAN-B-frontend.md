@@ -25,8 +25,8 @@
 - 演示模式（`NEXT_PUBLIC_MOCK=1`）下 `api.ts` 的 `http()` 会短路到 `mockHandle`，因此知识包相关端点必须在 `web/src/lib/mock/handler.ts` 有 mock 分支，否则演示站整页报错。
 - Agent「无 shell」开关是**危险开关**：默认关闭，关闭时页面上必须有明确说明文案（该 agent 将无法执行任何命令）。
 - **路径口径**：本计划里所有 `/home/sorc/workspaces/ARTEX/...` 一律指**当前 worktree**（`/home/sorc/workspaces/ARTEX/.agents/worktrees/feat-knowledge-vuln-layering`）；worktree 内没有 `web/node_modules`，已软链到主检出的 `web/node_modules`（git 忽略）。
-- **测试跑法**：`npm run test:i18n` 的脚本清单**不含** `src/lib/api-knowledge.test.cjs`；知识包 API 用例必须显式跑 `node --experimental-strip-types --test src/lib/api-knowledge.test.cjs`。
-- **错误映射统一走 `knowledgeError`**（`web/src/lib/knowledge-error.ts`，Task 1 产出）：503 → `knowledge.notInstalled`；已知中文消息 → 对应 i18n 键；映射不到 → 透传原文。页面不得自己解析后端中文。
+- **测试跑法**：Task 1 已把 `src/lib/api-knowledge.test.cjs` 加进 `web/package.json` 的 `test:i18n` 脚本清单，标准流程会跑到它；本地也可用 `node --experimental-strip-types --test src/lib/api-knowledge.test.cjs` 单独跑。
+- **错误映射统一走 `knowledgeError`**（`web/src/lib/knowledge-error.ts`，Task 1 产出）：503（且不是「校验器缺失」/「数据库未启用」这两种无关 503）→ `knowledge.notInstalled`；已知中文消息 → 对应 i18n 键；映射不到 → 透传原文。页面不得自己解析后端中文。页面要判断「未安装」时看**原始错误的 `status === 503`**，不要比对文案字符串。
 - **screen-pages 巡检的附加约束**：新页面切到 zh-CN 后的渲染结果必须与英文态**不同**（`screen-pages.test.cjs` 断言 `assert.notEqual(chinese, english)`）⇒ 首屏就要有本地化文案（标题 + 加载提示），不能等数据回来才出字；切回英文须与首次英文渲染逐字一致。
 - **侧栏条目文案走 i18n**：`getSidebarItems(t)` 渲染 `t(\`nav.${item.id}\`)` ⇒ Task 2 必须提供 `nav.knowledge`（中英各一），Task 8 条目里的中文 `title` 只是兜底字面量。
 
@@ -167,7 +167,7 @@ export interface KnowledgeValidationResult {
 
 后端错误体是中文（`{"error": "未安装知识包"}`）。前端按仓库既有约定处理（`web/src/i18n/errors.ts` 的 `localizedError` 允许把服务端原文作为兜底）：
 
-- **503** ⇒ 知识包未安装 ⇒ 显示 `knowledge.notInstalled`（**不能当成空数据展示成「0 个产品」**）；
+- **503** ⇒ 知识包未安装 ⇒ 显示 `knowledge.notInstalled`（**不能当成空数据展示成「0 个产品」**）；判断依据是原始错误的 `status === 503`（`knowledgeError` 的文案映射另有排除法）；
 - 其它已知中文消息（如「草稿未通过校验，不能采纳」）⇒ 在 `knowledgeError(e, t)` 里按**状态码 + 已知消息**映射到 i18n 键，映射不到时透传原文；
 - 校验结果里的 `errors`/`warnings` 是校验器输出（英文/中文混排），按原文展示，不进 i18n。
 
@@ -207,7 +207,7 @@ export interface KnowledgeValidationResult {
   - 所有 `knowledge*` 返回的数组都要过 `arr()`（Go 把 nil slice 序列化成 `null`）；`knowledgeOverview` 要把 `severity`/`overridden` 兜底成 `{}`、`issues` 兜底成 `[]`；**`metrics` 也要兜底**（Go 可能吐 `null`）：兜底成 `{ window_7d: 零值窗口, window_30d: 零值窗口 }`，零值窗口 = `tasks/rounds/avg_armed/avg_parked/avg_na/missed_signals/orphan_grants/revoked_grants` 全为 `0`。否则任何 `overview.metrics.window_7d` 访问都会崩。
    - **错误映射（Task 1 产出，Task 2 起统一用它）**：新建 `web/src/lib/knowledge-error.ts`，导出
      `export function knowledgeError(err: unknown, t: (key: string, opts?: Record<string, unknown>) => string): string`
-     行为：`err` 是带 `status` 的 `ApiError` 且 `status === 503` ⇒ 返回 `t("knowledge.notInstalled")`；否则按**状态码 + 已知中文消息**映射到 i18n 键（如「草稿未通过校验，不能采纳」→ `knowledge.drafts.adoptFailed` 之类）；映射不到时透传服务端原文（沿用 `web/src/i18n/errors.ts` 的 `localizedError` 兜底惯例）。**Task 2 起的所有任务都从 `@/lib/knowledge-error` 导入它，不得各自解析后端中文。**
+     行为：`err` 是带 `status` 的 `ApiError` 且 `status === 503` ⇒ 返回 `t("knowledge.notInstalled")`（**排除法**：原文含「未找到校验器」或「数据库未启用」时属另外两种 503，透传原文）；否则按**状态码 + 已知中文消息**映射到 i18n 键（如「草稿未通过校验，不能采纳」→ `knowledge.drafts.adoptFailed` 之类）；映射不到时透传服务端原文（沿用 `web/src/i18n/errors.ts` 的 `localizedError` 兜底惯例）。**Task 2 起的所有任务都从 `@/lib/knowledge-error` 导入它，不得各自解析后端中文。**
 - Produces（`web/src/lib/types.ts`）：上面「契约校正」一节的类型清单，原样加到文件末尾。
 
   ~~（初稿的 TS 接口清单已废弃：字段名与后端对不上。）~~
