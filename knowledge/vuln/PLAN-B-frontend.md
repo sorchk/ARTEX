@@ -25,6 +25,147 @@
 - 演示模式（`NEXT_PUBLIC_MOCK=1`）下 `api.ts` 的 `http()` 会短路到 `mockHandle`，因此知识包相关端点必须在 `web/src/lib/mock/handler.ts` 有 mock 分支，否则演示站整页报错。
 - Agent「无 shell」开关是**危险开关**：默认关闭，关闭时页面上必须有明确说明文案（该 agent 将无法执行任何命令）。
 
+## 契约校正（2026-12-09，与 Plan A 落地代码逐字段核对）
+
+Plan A 落地后，后端的 DTO 与本计划初稿里的 TS 接口**不一致**。本节是**权威契约**：下面各任务的描述里凡与本节冲突的字段名/形状，一律以本节为准。
+
+来源（Go 侧实现，逐个读过，不是照初稿推的）：
+
+- `server/knowledge_packs.go:63-232`——overview / packs / detail / files 的 DTO
+- `server/knowledge_drafts.go:180-263`——草稿行与 CRUD
+- `server/knowledge_validate.go:331-604`——校验与采纳的请求/响应
+- `server/task_knowledge_metrics.go:13-103`——度量与开/关对比
+- `db/knowledge_drafts.go:29-38`——草稿行字段
+- 错误体统一是 `{"error": "<中文>"}`（`server/server.go:4974` 的 `writeErr`）；「未安装知识包」= **503**
+
+### 与初稿的差异（逐条）
+
+| 位置 | 初稿假设 | 实际契约 |
+|---|---|---|
+| overview 的产品数 | `products: number` | `products_loaded: number`（已加载）+ `products_total: number`（包内总数） |
+| 产品列表 | `GET /knowledge/packs` 返回数组 | 返回对象 `{loaded, total, products: [...]}` |
+| 产品条目的 entries | `entries: number`（计数） | `entries: KnowledgeEntry[]`（数组，长度即计数） |
+| 产品条目的 CVE | `vuln_list` | `vulns` |
+| 利用面字段 | 含 `requires`/`grants`/`evidence_template`/`references`/`sources` | **后端没有这些字段**，只有 `entry`/`name`/`surface`/`cves`/`severity_hint`/`product`/`source_file` |
+| CVE 字段 | `cve/product/severity/summary/surface/refs` | `cve/product/severity/surface/summary/playbook_entry/affected_versions`（**没有** `refs`） |
+| 度量时间窗 | `metrics.windows: [...]` | `metrics.window_7d` 与 `metrics.window_30d` 两个对象（字段 `tasks`/`rounds`/`avg_armed`/`avg_parked`/`avg_na`/`missed_signals`/`orphan_grants`/`revoked_grants`） |
+| 开/关对比 | 挂在 `overview.metrics.comparison` | **overview.metrics 里没有 comparison**；对比在独立端点 `GET /knowledge/comparison` |
+| 开/关对比组的字段名 | snake_case | 已修：`db.KnowledgeComparisonGroup` 与 `db.KnowledgeRoundMetrics` 原先没有 JSON 标签（Go 会吐 Go 字段名），现已补成 snake_case，并有 Go 测试盯住 |
+| 文件清单 | `{path,size}[]` | `{product, files:[{path,size,editable}]}` |
+| 文件写回 | — | `PUT /knowledge/packs/{product}/files/{path}`，请求体 `{content}`，响应 `{path,size,backup}`（backup 只是**目录名**） |
+| 采纳响应 | `{adopted, backup}` | `{adopted: true, backup: "<目录名>"}`（一致） |
+| 丢弃响应 | `{...}` | **204 无响应体**；目录被兄弟草稿共用时不删目录，带响应头 `X-Knowledge-Dir-Kept: 1` |
+| 草稿状态 | editing/validated/adopted/discarded | **没有 discarded**（丢弃是删行）；实际只有 `editing`/`validated`/`adopted`，校验失败会把 `validated` 降回 `editing` 并清空旧报告 |
+| 校验响应 | `{ok,exit_code,errors,warnings,output,truncated}` | 一致 |
+
+### 权威 TS 类型（**替换** Task 1 Interfaces 里的那份）
+
+```ts
+export interface KnowledgeIssue {
+  product: string;
+  kind: string;
+  ref: string;
+  message: string;
+}
+export interface KnowledgeEntry {
+  entry: string;
+  name: string;
+  surface: string;
+  cves: string[];
+  severity_hint: string;
+  product: string;
+  source_file: string;
+}
+export interface KnowledgeVuln {
+  cve: string;
+  product: string;
+  severity: string;
+  surface: string;
+  summary: string;
+  playbook_entry: string;
+  affected_versions: string[];
+}
+export interface KnowledgePack {
+  product: string;
+  entries: KnowledgeEntry[];
+  vulns: KnowledgeVuln[];
+  severity: Record<string, number>;
+  overrides: string[];
+  issues: KnowledgeIssue[];
+}
+export interface KnowledgePacks {
+  loaded: number;
+  total: number;
+  products: KnowledgePack[];
+}
+export interface KnowledgeWindowMetrics {
+  tasks: number;
+  rounds: number;
+  avg_armed: number;
+  avg_parked: number;
+  avg_na: number;
+  missed_signals: number;
+  orphan_grants: number;
+  revoked_grants: number;
+}
+export interface KnowledgeOverview {
+  layout: string;
+  products_loaded: number;
+  products_total: number;
+  entries: number;
+  capabilities: number;
+  signals: number;
+  vulns: number;
+  techs: number;
+  severity: Record<string, number>;
+  overridden: Record<string, string[]>;
+  issues: KnowledgeIssue[];
+  metrics: { window_7d: KnowledgeWindowMetrics; window_30d: KnowledgeWindowMetrics };
+}
+export interface KnowledgeComparisonGroup {
+  tasks: number;
+  rounds: number;
+  avg_armed: number;
+  avg_parked: number;
+  avg_na: number;
+  avg_version_unknown_ratio: number;
+  avg_findings: number;
+  avg_confirmed_findings: number;
+  total_missed_signals: number;
+  total_orphan_grants: number;
+}
+export interface KnowledgeComparison {
+  enabled: KnowledgeComparisonGroup;
+  disabled: KnowledgeComparisonGroup;
+}
+export interface KnowledgeDraft {
+  id: string;
+  product: string;
+  conversation_id: string;
+  status: "editing" | "validated" | "adopted";
+  dir: string;
+  validation: string;
+  created_at: string;
+  updated_at: string;
+}
+export interface KnowledgeValidationResult {
+  ok: boolean;
+  exit_code: number;
+  errors: string[];
+  warnings: string[];
+  output: string;
+  truncated: boolean;
+}
+```
+
+### 错误处理口径
+
+后端错误体是中文（`{"error": "未安装知识包"}`）。前端按仓库既有约定处理（`web/src/i18n/errors.ts` 的 `localizedError` 允许把服务端原文作为兜底）：
+
+- **503** ⇒ 知识包未安装 ⇒ 显示 `knowledge.notInstalled`（**不能当成空数据展示成「0 个产品」**）；
+- 其它已知中文消息（如「草稿未通过校验，不能采纳」）⇒ 在 `knowledgeError(e, t)` 里按**状态码 + 已知消息**映射到 i18n 键，映射不到时透传原文；
+- 校验结果里的 `errors`/`warnings` 是校验器输出（英文/中文混排），按原文展示，不进 i18n。
+
 ## Review Focus
 
 规格只暗示、却容易被实现漏掉的五种情形；每条都已在下方任务里配了对应测试：
@@ -46,104 +187,22 @@
 
 **Interfaces:**
 - Consumes: `http<T>()`（`web/src/lib/api.ts:252`）、`get/post/put/patch/del`（`:362-370`）、`arr<T>()`（`:373`）、`ApiError`（`:241`）。
-- Produces（`web/src/lib/types.ts`，命名与 Plan A Task 12 的 DTO 对齐）：
+- ⚠️ **本任务下面的 TS 接口清单与 `api.knowledge*` 方法清单已被上面的「契约校正」取代**（初稿写于 Plan A 落地之前，字段名/形状与后端对不上）。实现时以「契约校正」一节的类型与方法为准：
+  - `knowledgeOverview()` → `GET /knowledge/overview` → `KnowledgeOverview`；
+  - `knowledgePacks()` → `GET /knowledge/packs` → `KnowledgePacks`（**对象**，含 `loaded`/`total`/`products`，不是数组）；
+  - `knowledgePack(product)` → `GET /knowledge/packs/{product}` → `KnowledgePack`；
+  - `knowledgeDrafts()` → `GET /knowledge/drafts` → `KnowledgeDraft[]`；
+  - `knowledgeCreateDraft(product, conversationId?)` → `POST /knowledge/drafts`，体 `{product, conversation_id}`；
+  - `knowledgeValidateDraft(id)` → `POST /knowledge/drafts/{id}/validate` → `KnowledgeValidationResult`；
+  - `knowledgeAdoptDraft(id)` → `POST /knowledge/drafts/{id}/adopt` → `{adopted: boolean; backup: string}`；
+  - `knowledgeDiscardDraft(id)` → `POST /knowledge/drafts/{id}/discard` → **204 无体**（`post<void>`）；
+  - `knowledgeComparison()` → `GET /knowledge/comparison` → `KnowledgeComparison`；
+  - 文件清单/读/写三个方法（`knowledgePackFiles`/`knowledgePackFile`）**本计划没有页面用**（没有文件编辑器 UI），**不实现**。
+  - 所有 `knowledge*` 返回的数组都要过 `arr()`（Go 把 nil slice 序列化成 `null`）；`knowledgeOverview` 要把 `severity`/`overridden` 兜底成 `{}`、`issues` 兜底成 `[]`。
+- Produces（`web/src/lib/types.ts`）：上面「契约校正」一节的类型清单，原样加到文件末尾。
 
-  ```ts
-  export interface KnowledgeOverview {
-    layout: string;
-    products: number;
-    entries: number;
-    capabilities: number;
-    signals: number;
-    vulns: number;
-    techs: number;
-    severity: Record<string, number>;
-    overridden: Record<string, string[]>;
-    issues: KnowledgeIssue[];
-    metrics: KnowledgeMetrics;
-  }
-  export interface KnowledgeIssue {
-    product: string;
-    kind: string;
-    ref: string;
-    message: string;
-  }
-  export interface KnowledgeMetrics {
-    // 7 天 / 30 天两组
-    windows: { days: number; tasks: number; rounds: number; avg_armed: number; avg_parked: number; avg_na: number; missed_signals: number; orphan_grants: number; revoked_grants: number }[];
-    comparison: { enabled: KnowledgeComparisonGroup; disabled: KnowledgeComparisonGroup };
-  }
-  export interface KnowledgeComparisonGroup {
-    tasks: number; rounds: number; avg_armed: number; avg_parked: number; avg_na: number;
-    avg_version_unknown_ratio: number; avg_findings: number; avg_confirmed_findings: number;
-    total_missed_signals: number; total_orphan_grants: number;
-  }
-  export interface KnowledgePackSummary {
-    product: string;
-    entries: number;
-    vulns: number;
-    severity: Record<string, number>;
-    overrides: string[];
-    issues: KnowledgeIssue[];
-  }
-  export interface KnowledgeEntry {
-    entry: string;
-    name: string;
-    surface: string;
-    cves: string[];
-    severity_hint: string;
-    requires: { all_of?: {cap:string;scope:string}[]; any_of?: {cap:string;scope:string}[][]; none_of?: {cap:string;scope:string}[]; version?: {product:string;ranges:string[]} };
-    unknown_version_policy: string;
-    grants: { cap: string; scope: string }[];
-    evidence_template: string;
-    references: string[];
-    sources?: { url: string; fetched_at: string; kind: string; verified: boolean }[];
-  }
-  export interface KnowledgePackDetail extends KnowledgePackSummary {
-    entry_list: KnowledgeEntry[];
-    vuln_list: { cve: string; product: string; severity: string; summary: string; surface: string; refs: string[] }[];
-  }
-  export interface KnowledgeDraft {
-    id: string;
-    product: string;
-    conversation_id: string;
-    status: "editing" | "validated" | "adopted" | "discarded";
-    dir: string;
-    validation: string;
-    created_at: string;
-    updated_at: string;
-  }
-  export interface KnowledgeValidationResult {
-    ok: boolean;
-    exit_code: number;
-    errors: string[];
-    warnings: string[];
-    output: string;
-    truncated: boolean;
-  }
-  ```
+  ~~（初稿的 TS 接口清单已废弃：字段名与后端对不上。）~~
 
-- Produces（`web/src/lib/api.ts`，加在 `export const api = {…}` 内，agents 段附近）：
-
-  ```ts
-  // ---- 漏洞知识包 ----
-  knowledgeOverview: () => get<KnowledgeOverview>("/knowledge/overview"),
-  knowledgePacks: () => get<KnowledgePackSummary[]>("/knowledge/packs"),
-  knowledgePack: (product: string) => get<KnowledgePackDetail>(`/knowledge/packs/${encodeURIComponent(product)}`),
-  knowledgePackFiles: (product: string) => get<{ path: string; size: number }[]>(`/knowledge/packs/${encodeURIComponent(product)}/files`),
-  knowledgePackFile: (product: string, path: string) =>
-    get<{ path: string; content: string }>(`/knowledge/packs/${encodeURIComponent(product)}/files/${encodeURIComponent(path)}`),
-  knowledgeDrafts: () => get<KnowledgeDraft[]>("/knowledge/drafts"),
-  knowledgeCreateDraft: (product: string, conversationId?: string) =>
-    post<KnowledgeDraft>("/knowledge/drafts", { product, conversation_id: conversationId ?? "" }),
-  knowledgeValidateDraft: (id: string) => post<KnowledgeValidationResult>(`/knowledge/drafts/${encodeURIComponent(id)}/validate`, {}),
-  knowledgeAdoptDraft: (id: string) => post<{ adopted: boolean; backup: string }>(`/knowledge/drafts/${encodeURIComponent(id)}/adopt`, {}),
-  knowledgeDiscardDraft: (id: string) => post<void>(`/knowledge/drafts/${encodeURIComponent(id)}/discard`, {}),
-  knowledgeComparison: () => get<{ enabled: KnowledgeComparisonGroup; disabled: KnowledgeComparisonGroup }>("/knowledge/comparison"),
-  ```
-
-  所有 `knowledge*` 返回的数组都要过 `arr()`（Go 把 nil slice 序列化成 `null`）。
-  `knowledgeOverview` 需要包一层：`get<KnowledgeOverview>` 后 `overview.issues = arr(overview.issues)`、`overview.severity = overview.severity ?? {}`、`overview.overridden = overview.overridden ?? {}`。
 
 - [ ] **Step 1: 写失败测试**
 
@@ -151,17 +210,31 @@
 
 ```js
 test("knowledge overview tolerates null collections from the Go serializer", async () => {
-  const api = client(false, { layout: "layered", products: 1, entries: 2, capabilities: 3, signals: 4, vulns: 5, techs: 6, severity: null, overridden: null, issues: null, metrics: null });
+  const api = client(false, {
+    layout: "layered",
+    products_loaded: 1,
+    products_total: 2,
+    entries: 2,
+    capabilities: 3,
+    signals: 4,
+    vulns: 5,
+    techs: 6,
+    severity: null,
+    overridden: null,
+    issues: null,
+    metrics: null,
+  });
   const overview = await api.knowledgeOverview();
   assert.deepEqual(overview.severity, {});
   assert.deepEqual(overview.overridden, {});
   assert.deepEqual(overview.issues, []);
 });
 
-test("knowledge packs list never returns null for an empty pack directory", async () => {
-  const api = client(false, null);
-  // /knowledge/packs 返回 null 时必须归一成 []
-  assert.deepEqual(await api.knowledgePacks(), []);
+test("knowledge packs list keeps its object shape and never returns a null product list", async () => {
+  const api = client(false, { loaded: 0, total: 0, products: null });
+  const packs = await api.knowledgePacks();
+  assert.deepEqual(packs.products, []);
+  assert.equal(packs.total, 0);
 });
 ```
 
@@ -175,9 +248,9 @@ cd /home/sorc/workspaces/ARTEX/web && node --experimental-strip-types --test src
 
 - [ ] **Step 3: 实现**
 
-- `web/src/lib/types.ts`：把上面 9 个 interface 原样加到文件末尾（紧跟 `Task` 相关类型之后即可，文件是唯一 types 文件）。
-- `web/src/lib/api.ts`：把上面 14 个方法加进 `export const api = {…}`，并在文件顶部 import 新类型（`import type { … } from "@/lib/types";` — 注意 `api.ts` 现有类型 import 是具名的，补进已有 import 语句）。
-- 归一化位置：在 `api.knowledgeOverview` 里 `.then()` 兜底；`knowledgePacks` / `knowledgeDrafts` 用 `.then((r) => arr(r))`。
+- `web/src/lib/types.ts`：把「契约校正」一节的类型清单原样加到文件末尾（文件是唯一 types 文件）。
+- `web/src/lib/api.ts`：把「契约校正」一节列的 9 个 `knowledge*` 方法加进 `export const api = {…}`，并在文件顶部 import 新类型（`import type { … } from "@/lib/types";` — 注意 `api.ts` 现有类型 import 是具名的，补进已有 import 语句）。
+- 归一化位置：`knowledgeOverview` 用 `.then()` 把 `severity`/`overridden` 兜底成 `{}`、`issues` 兜底成 `[]`；`knowledgePacks` 把 `products` 兜底成 `[]`（保留 `loaded`/`total`）；`knowledgeDrafts` 用 `.then((r) => arr(r))`。
 
 - [ ] **Step 4: 运行测试确认通过**
 
@@ -219,6 +292,7 @@ git commit -m "feat(web): 知识包只读与草稿 API 客户端
       "knowledge.title": ["漏洞知识包", "Vuln knowledge pack"],
       "knowledge.description": ["按产品组织的利用面、能力词表与 CVE 快照。", "Exploit surfaces, capability vocabulary and CVE snapshots, organised per product."],
       "knowledge.stats.products": ["知识包（产品）数", "Knowledge packs"],
+      "knowledge.stats.productsHint": ["共 {{total}} 个，其中 {{loaded}} 个已加载", "{{loaded}} of {{total}} loaded"],
       "knowledge.stats.entries": ["利用面总数", "Exploit surfaces"],
       "knowledge.stats.capabilities": ["能力词条数", "Capability entries"],
       "knowledge.stats.signals": ["判定信号规则数", "Signal rules"],
@@ -251,7 +325,9 @@ git commit -m "feat(web): 知识包只读与草稿 API 客户端
     - `const { t: translate, liveT } = useLiveTranslation();`
     - state：`const [overview, setOverview] = React.useState<KnowledgeOverview | null>(null);` `const [loading, setLoading] = React.useState(true);` `const [error, setError] = React.useState<string | null>(null);`
     - `load` = `React.useCallback(() => { setLoading(true); api.knowledgeOverview().then((o) => { setOverview(o); setError(null); }).catch((e) => { setError(knowledgeError(e, liveT)); }).finally(() => setLoading(false)); }, [liveT]);`，`React.useEffect(() => { load(); }, [load]);`
-    - 渲染：标题 + 描述；`loading` → `<Spinner />` + `translate("knowledge.loading")`；`error` → `<Alert variant="destructive">` 显示 `translate("knowledge.loadFailed", { message: error })`；`overview === null` → `<Empty>` 显示 `knowledge.empty.title` / `knowledge.empty.description`；否则 → 统计卡网格（6 张 `StatTile`：products / entries / capabilities / signals / vulns / techs）+ `SeverityBar` + 布局标记（`knowledge.layout.layered` / `knowledge.layout.legacy`）。
+    - 渲染：标题 + 描述；`loading` → `<Spinner />` + `translate("knowledge.loading")`；`error` → `<Alert variant="destructive">` 显示 `translate("knowledge.loadFailed", { message: error })`；**503（未安装知识包）→ 显示 `knowledge.notInstalled` 提示**（不能当成「0 个产品」的空数据）；`overview === null` → `<Empty>` 显示 `knowledge.empty.title` / `knowledge.empty.description`；否则 → 统计卡网格 + `SeverityBar` + 布局标记（`knowledge.layout.layered` / `knowledge.layout.legacy`）。
+    - 统计卡（6 张 `StatTile`）：`overview.products_loaded`（产品数，hint 里带 `overview.products_total`）/ `overview.entries` / `overview.capabilities` / `overview.signals` / `overview.vulns` / `overview.techs`。
+      ⚠️ 后端字段是 `products_loaded` + `products_total` 两个数（初稿写的 `products` 不存在）。
     - **本任务只做统计卡与空态**；产品列表与抽屉在 Task 3，明细在 Task 4，度量区在 Task 5。
 
 - [ ] **Step 1: 写失败测试**
@@ -319,7 +395,8 @@ git commit -m "feat(web): 知识包页骨架与统计卡
     }
     export function PackTable({ packs, onOpen, generating, onGenerate }: PackTableProps) { … }
     ```
-    列：产品名 / 利用面数 / CVE 数 / 严重度分布（`SeverityBar` 简化版：只显示 `high`/`medium`/`low` 计数）/ 覆盖能力数（`overrides.length`）/ 状态（有 issue → 红色 `Badge` + issue 摘要）/ 操作（「查看」按钮 → `onOpen(product)`；「生成知识包」按钮 → `onGenerate(product)`）。
+    列：产品名 / 利用面数（`pack.entries.length`）/ CVE 数（`pack.vulns.length`）/ 严重度分布（`SeverityBar` 简化版：只显示 `high`/`medium`/`low` 计数）/ 覆盖能力数（`pack.overrides.length`）/ 状态（有 issue → 红色 `Badge` + issue 摘要）/ 操作（「查看」按钮 → `onOpen(product)`；「生成知识包」按钮 → `onGenerate(product)`）。
+    ⚠️ `api.knowledgePacks()` 返回的是**对象** `{loaded, total, products}`，列表要取 `products`；每个产品条目自带完整的 `entries`/`vulns` 数组，计数用 `.length`。
     **有 issue 的产品行整行标红**（`<TableRow className="text-rose-600">`），并在状态列列出 issue 的 `message`（最多 3 条，超出显示「还有 N 条」）。
     `packs.length === 0` → `<Empty>` + `knowledge.packs.empty`。
   - `page.tsx` 增加：`const [packs, setPacks] = React.useState<KnowledgePackSummary[]>([]);`，在 `load()` 里并行请求 `api.knowledgePacks()`（失败只 `toast.error`，不让整页崩），渲染 `<PackTable …/>`。
@@ -401,8 +478,9 @@ git commit -m "feat(web): 知识包产品列表与问题标红
     export function PackDetailSheet({ product, onOpenChange }: PackDetailSheetProps) { … }
     ```
     行为：`product === null` → 渲染 `<Sheet open={false}>`（不请求）。`product` 变化 → `useEffect` 里 `api.knowledgePack(product)` 拉明细，`loading` 显示 `Spinner`；失败 → `Alert variant="destructive"` 显示 `knowledge.detail.loadFailed`；成功 → 三个 `Tabs`：
-    - `knowledge.detail.tab.entries`「利用面」：每条 entry 一张 `Card`（`CardHeader` 放 entry 名 + `severity_hint` `Badge` + `surface` 标签；`CardContent` 放 CVE 列表、`requires` 摘要、`grants` 列表、来源证据 `sources`（每条一行：URL + `kind` + `fetched_at` + `verified` 徽章）、`references`）。
-    - `knowledge.detail.tab.vulns`「CVE」：表格列 CVE / 严重度 / 利用面 / 摘要。
+    - `knowledge.detail.tab.entries`「利用面」：每条 entry 一张 `Card`（`CardHeader` 放 entry 名 + `severity_hint` `Badge` + `surface` 标签；`CardContent` 放 CVE 列表（`cves`）与来源文件（`source_file`））。
+      ⚠️ 后端的利用面**没有** `requires`/`grants`/`evidence_template`/`references`/`sources` 字段（初稿假设有，实际没有）——不要去读不存在的字段，页面只展示 `entry`/`name`/`surface`/`cves`/`severity_hint`/`product`/`source_file`。
+    - `knowledge.detail.tab.vulns`「CVE」：表格列 CVE / 严重度 / 利用面（`surface`）/ 摘要（`summary`）/ 受影响版本（`affected_versions`，有值时显示）。
     - `knowledge.detail.tab.overrides`「覆盖与影响面」：本产品 `overrides` 列表；`overview.overridden[product]`（由父组件传入或自行再取 overview）显示「被 N 个产品覆盖」。
   - `page.tsx` 增加 `const [detailProduct, setDetailProduct] = React.useState<string | null>(null);`，`<PackTable onOpen={setDetailProduct} …/>` 之下渲染 `<PackDetailSheet product={detailProduct} onOpenChange={(o) => { if (!o) setDetailProduct(null); }} />`。
   - 新增 i18n 键：
@@ -483,7 +561,8 @@ git commit -m "feat(web): 知识包产品明细抽屉
     }
     export function MetricsPanel({ metrics, onFillGap }: MetricsPanelProps) { … }
     ```
-    内容：7 天 / 30 天两行表（任务数、轮次、平均 armed、平均 parked、平均 na、漏判候选 missed_signals、过授 orphan_grants、收回 revoked_grants）；再一行「开/关知识包对比」（`metrics.comparison.enabled` vs `disabled`：任务数、平均 armed、平均漏洞数、漏判总数、过授总数）。
+    内容：7 天 / 30 天两行表（`metrics.window_7d` 与 `metrics.window_30d`：任务数、轮次、平均 armed、平均 parked、平均 na、漏判候选 missed_signals、过授 orphan_grants、收回 revoked_grants）；再一行「开/关知识包对比」（**来自独立端点** `api.knowledgeComparison()` 的 `enabled` vs `disabled`：任务数、平均 armed、平均漏洞数、漏判总数、过授总数）。
+    ⚠️ `overview.metrics` 里**没有** `comparison`；对比数据要单独调 `GET /knowledge/comparison`（父组件取好转成 prop 传进来，或组件自己取）。
     **漏判候选 > 0** 时高亮（`text-rose-600`），并给一个按钮 `knowledge.metrics.fillGap`「带缺口生成知识包」→ `onFillGap("")`（产品名留空，由用户在弹窗里填）。
   - `web/src/app/(main)/function/knowledge/_components/generate-dialog.tsx`：
     ```tsx
@@ -584,7 +663,8 @@ git commit -m "feat(web): 知识包实战度量区与生成草稿弹窗
     }
     export function DraftList({ drafts, onChanged, onOpenChat }: DraftListProps) { … }
     ```
-    每行：产品名 / 状态（`editing`→灰、`validated`→绿、`adopted`→蓝、`discarded`→灰）/ 更新时间 / 操作按钮：
+    每行：产品名 / 状态（`editing`→灰、`validated`→绿、`adopted`→蓝）/ 更新时间 / 操作按钮：
+    ⚠️ 后端**没有** `discarded` 状态（丢弃是删行），前端也不必处理它。
     - 「校验」→ `api.knowledgeValidateDraft(id)` → 结果存本地 state 展开显示：错误清单（`Alert variant="destructive"`，逐条 `errors`）、警告清单（次要色）、`ok=true` 时显示绿色「校验通过」→ `onChanged()`。
     - 「采纳」→ 仅当 `status === "validated"` 时可用 → `AlertDialog` 二次确认（文案：采纳会把草稿合并进产品目录并备份原目录）→ `api.knowledgeAdoptDraft(id)` → 成功 `toast.success(translate("knowledge.draft.adopted", { backup }))` → `onChanged()`；失败 `toast.error`。
     - 「丢弃」→ `AlertDialog` 确认 → `api.knowledgeDiscardDraft(id)` → `onChanged()`。
@@ -783,7 +863,7 @@ Agent 编辑器新增 no_shell 开关，与后端 agents.no_shell 对齐；
       return (method: string, path: string, query: URLSearchParams, body: Record<string, unknown>) => unknown { … };
     }
     ```
-    内容：两个产品包（`weblogic`、`bladex`）各带 2–3 条 entry、severity 分布、CVE 列表；overview 返回 6 项计数 + severity + metrics（7/30 天两组 + comparison）；drafts 返回两条（一条 `validated`、一条 `editing`）。**空集合必须返回 `[]` 而不是 `null`**（`api.ts` 侧的 `arr()` 会兜底，但 mock 自己也要守规矩）。
+    内容：两个产品包（`weblogic`、`bladex`）各带 2–3 条 entry、severity 分布、CVE 列表；overview 返回 `products_loaded`/`products_total` 等计数 + severity + `metrics.window_7d`/`metrics.window_30d`；`GET /knowledge/packs` 返回**对象** `{loaded, total, products}`；`GET /knowledge/comparison` 返回 `{enabled, disabled}`；drafts 返回两条（一条 `validated`、一条 `editing`）。**空集合必须返回 `[]` 而不是 `null`**（`api.ts` 侧的 `arr()` 会兜底，但 mock 自己也要守规矩）。
   - `web/src/lib/mock/handler.ts`：在 `route()` 里加分支
     ```ts
     if (seg[0] === "knowledge") return mockKnowledge(m, path, q, b);

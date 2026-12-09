@@ -14,20 +14,24 @@ import (
 // 详见 knowledge/vuln/DESIGN-v2.md §2.9。
 
 // KnowledgeRoundMetrics is one measured planner round.
+//
+// JSON 标签是公开 API 的一部分（GET /api/tasks/{id}/knowledge/metrics 的
+// rounds 数组）：没有标签时 Go 会吐出 Go 字段名（TaskID/Round/…），和仓库
+// 里其它 DTO 的 snake_case 口径分家，前端只能照着 Go 字段名写。
 type KnowledgeRoundMetrics struct {
-	TaskID              int64
-	Round               int
-	GrantedCount        int
-	ArmedCount          int
-	ParkedCount         int
-	NACount             int
-	VersionUnknownCount int
-	VersionUnknownRatio float64
-	MissedSignalCount   int
-	OrphanGrantCount    int
-	RevokedGrantCount   int
-	Detail              json.RawMessage
-	CreatedAt           time.Time
+	TaskID              int64           `json:"task_id"`
+	Round               int             `json:"round"`
+	GrantedCount        int             `json:"granted_count"`
+	ArmedCount          int             `json:"armed_count"`
+	ParkedCount         int             `json:"parked_count"`
+	NACount             int             `json:"na_count"`
+	VersionUnknownCount int             `json:"version_unknown_count"`
+	VersionUnknownRatio float64         `json:"version_unknown_ratio"`
+	MissedSignalCount   int             `json:"missed_signal_count"`
+	OrphanGrantCount    int             `json:"orphan_grant_count"`
+	RevokedGrantCount   int             `json:"revoked_grant_count"`
+	Detail              json.RawMessage `json:"detail"`
+	CreatedAt           time.Time       `json:"created_at"`
 }
 
 // RecordKnowledgeRoundMetrics stores one round's metrics. The round number
@@ -179,17 +183,21 @@ func (s *AssetStore) CountRevokedGrants(taskID int64) (int, error) {
 }
 
 // KnowledgeComparisonGroup aggregates one side of the on/off comparison.
+//
+// JSON 标签是公开 API 的一部分（GET /api/knowledge/comparison 的
+// enabled/disabled）：没有标签时 Go 会吐出 Go 字段名（Tasks/AvgArmed/…），
+// 和仓库里其它 DTO 的 snake_case 口径分家。
 type KnowledgeComparisonGroup struct {
-	Tasks                  int
-	Rounds                 int
-	AvgArmed               float64
-	AvgParked              float64
-	AvgNA                  float64
-	AvgVersionUnknownRatio float64
-	AvgFindings            float64
-	AvgConfirmedFindings   float64
-	TotalMissedSignals     int
-	TotalOrphanGrants      int
+	Tasks                  int     `json:"tasks"`
+	Rounds                 int     `json:"rounds"`
+	AvgArmed               float64 `json:"avg_armed"`
+	AvgParked              float64 `json:"avg_parked"`
+	AvgNA                  float64 `json:"avg_na"`
+	AvgVersionUnknownRatio float64 `json:"avg_version_unknown_ratio"`
+	AvgFindings            float64 `json:"avg_findings"`
+	AvgConfirmedFindings   float64 `json:"avg_confirmed_findings"`
+	TotalMissedSignals     int     `json:"total_missed_signals"`
+	TotalOrphanGrants      int     `json:"total_orphan_grants"`
 }
 
 // KnowledgeComparison compares tasks with the knowledge pack enabled

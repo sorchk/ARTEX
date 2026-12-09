@@ -181,3 +181,67 @@ func TestTaskKnowledgeMetricsLimit(t *testing.T) {
 		t.Fatalf("a malformed limit must fall back to the default, got %d rounds", len(fallback.Rounds))
 	}
 }
+
+// TestKnowledgeMetricsJSONUsesSnakeCase locks the wire format of the two
+// knowledge-metric endpoints.
+//
+// db.KnowledgeRoundMetrics 与 db.KnowledgeComparisonGroup 早先没有 JSON 标签，
+// 于是 Go 直接吐出 Go 字段名（TaskID / AvgArmed / …）。前端只能照着 Go 字段名
+// 写，与仓库里其它 DTO 的 snake_case 口径分家。这条测试盯住键名：一旦有人
+// 删掉标签，前端立刻断。
+func TestKnowledgeMetricsJSONUsesSnakeCase(t *testing.T) {
+	raw, err := json.Marshal(knowledgeComparison{
+		Enabled:  db.KnowledgeComparisonGroup{Tasks: 3, AvgArmed: 1.5, TotalMissedSignals: 2},
+		Disabled: db.KnowledgeComparisonGroup{Tasks: 1, AvgNA: 0.5},
+	})
+	if err != nil {
+		t.Fatalf("marshal comparison: %v", err)
+	}
+	var cmp map[string]map[string]any
+	if err := json.Unmarshal(raw, &cmp); err != nil {
+		t.Fatalf("unmarshal comparison: %v", err)
+	}
+	for _, key := range []string{"enabled", "disabled"} {
+		if _, ok := cmp[key]; !ok {
+			t.Fatalf("comparison 缺少 %q 键：%s", key, raw)
+		}
+	}
+	for _, key := range []string{"tasks", "rounds", "avg_armed", "avg_parked", "avg_na",
+		"avg_version_unknown_ratio", "avg_findings", "avg_confirmed_findings",
+		"total_missed_signals", "total_orphan_grants"} {
+		if _, ok := cmp["enabled"][key]; !ok {
+			t.Errorf("enabled 组缺少 snake_case 键 %q：%s", key, raw)
+		}
+	}
+	for _, key := range []string{"Tasks", "Rounds", "AvgArmed", "AvgNA"} {
+		if _, ok := cmp["enabled"][key]; ok {
+			t.Errorf("enabled 组仍暴露 Go 字段名 %q：%s", key, raw)
+		}
+	}
+
+	roundsRaw, err := json.Marshal([]db.KnowledgeRoundMetrics{{
+		TaskID: 7, Round: 2, ArmedCount: 1, ParkedCount: 3, NACount: 4,
+		MissedSignalCount: 5, OrphanGrantCount: 6, RevokedGrantCount: 7,
+	}})
+	if err != nil {
+		t.Fatalf("marshal rounds: %v", err)
+	}
+	var rounds []map[string]any
+	if err := json.Unmarshal(roundsRaw, &rounds); err != nil {
+		t.Fatalf("unmarshal rounds: %v", err)
+	}
+	if len(rounds) != 1 {
+		t.Fatalf("期望 1 条轮次，实际 %d：%s", len(rounds), roundsRaw)
+	}
+	for _, key := range []string{"task_id", "round", "armed_count", "parked_count", "na_count",
+		"missed_signal_count", "orphan_grant_count", "revoked_grant_count"} {
+		if _, ok := rounds[0][key]; !ok {
+			t.Errorf("轮次缺少 snake_case 键 %q：%s", key, roundsRaw)
+		}
+	}
+	for _, key := range []string{"TaskID", "Round", "ArmedCount"} {
+		if _, ok := rounds[0][key]; ok {
+			t.Errorf("轮次仍暴露 Go 字段名 %q：%s", key, roundsRaw)
+		}
+	}
+}
