@@ -147,6 +147,44 @@ FROM knowledge_drafts ORDER BY created_at DESC LIMIT $1`, limit)
 	return out, nil
 }
 
+// ListKnowledgeDraftsByDir returns every draft row that refers to dir, newest
+// first. Rows in status 'discarded' are excluded: a discarded draft is a
+// tombstone and must not keep a directory alive.
+//
+// 为什么需要这个查询：两个草稿**共用**一个目录是设计行为（同一产品重复创建
+// 复用 .drafts/<product>），所以删除目录前必须知道还有没有别的行指着它——
+// 否则丢弃其中一份会把另一份的 playbook.yaml / vulns.jsonl 一起删掉。
+//
+// SQL 只按 dir 列做等值过滤，绝对化/词法清理后的比较由调用方做（PG 里算不了
+// filepath.Clean 的语义）。
+func (d *DB) ListKnowledgeDraftsByDir(dir string) ([]KnowledgeDraft, error) {
+	if dir == "" {
+		return []KnowledgeDraft{}, nil
+	}
+	rows, err := d.Query(`SELECT id, product, conversation_id, status, dir, validation, created_at, updated_at
+FROM knowledge_drafts WHERE dir=$1 AND status <> 'discarded'
+ORDER BY created_at DESC, updated_at DESC`, dir)
+	if err != nil {
+		return nil, fmt.Errorf("list knowledge drafts by dir %q: %w", dir, err)
+	}
+	defer rows.Close()
+	out := []KnowledgeDraft{}
+	for rows.Next() {
+		var dr KnowledgeDraft
+		var conversationID, validation sql.NullString
+		if err := rows.Scan(&dr.ID, &dr.Product, &conversationID, &dr.Status, &dr.Dir, &validation, &dr.CreatedAt, &dr.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("list knowledge drafts by dir %q: %w", dir, err)
+		}
+		dr.ConversationID = conversationID.String
+		dr.Validation = validation.String
+		out = append(out, dr)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list knowledge drafts by dir %q: %w", dir, err)
+	}
+	return out, nil
+}
+
 // UpdateKnowledgeDraft updates the status and the validation report of one
 // draft. An empty status or validation leaves the current value untouched
 // (so "only attach the report" does not reset the state). It returns an

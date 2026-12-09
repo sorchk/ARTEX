@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -361,6 +362,11 @@ func classifyDraftDir(packRoot, dir string) (draftDirOwnership, error) {
 // 目录删除只允许发生在 <PACK_ROOT>/.drafts/<product>（单层产品目录）之内；
 // 包外路径、.drafts 自身、嵌套路径、经符号链接指向包外的路径一律拒绝（400），
 // 此时**行与目录都不删**。目录本就不存在时只删行。
+//
+// 共用目录：同一产品重复创建草稿**复用**同一个目录（见 createKnowledgeDraft），
+// 所以「删目录」前必须确认没有**别的**活着的草稿行还指着它——否则丢弃 A 会把
+// B 的 playbook.yaml / vulns.jsonl 一起删掉，而 B 仍是 editing 状态。
+// 有同目录兄弟行 ⇒ 只删行、留下目录（响应头 X-Knowledge-Dir-Kept: 1 说明原因）。
 func (s *Server) discardKnowledgeDraft(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -376,6 +382,8 @@ func (s *Server) discardKnowledgeDraft(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "草稿不存在")
 		return
 	}
+	// keptSiblings 是「还指着同一个目录、所以目录故意没删」的兄弟草稿行。
+	var keptSiblings []db.KnowledgeDraft
 	if dr.Dir != "" {
 		packRoot := config.KnowledgeDir()
 		if packRoot == "" {
@@ -399,7 +407,16 @@ func (s *Server) discardKnowledgeDraft(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, 500, "校验草稿目录失败: "+err.Error())
 				return
 			}
-			if err := os.RemoveAll(absDir); err != nil {
+			// 还有别的活草稿行指着这个目录 ⇒ 目录不能删（行照常删）。
+			siblings, err := knowledgeDraftsSharingDir(pg, id, dr.Dir, absDir)
+			if err != nil {
+				// 判断不出来就不删：宁可不清理目录，也不能误删兄弟草稿的文件。
+				writeErr(w, 500, "读取同目录草稿失败: "+err.Error())
+				return
+			}
+			if len(siblings) > 0 {
+				keptSiblings = siblings
+			} else if err := os.RemoveAll(absDir); err != nil {
 				writeErr(w, 500, "删除草稿目录失败: "+err.Error())
 				return
 			}
@@ -414,5 +431,56 @@ func (s *Server) discardKnowledgeDraft(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "删除草稿失败: "+err.Error())
 		return
 	}
+	if len(keptSiblings) > 0 {
+		ids := make([]string, 0, len(keptSiblings))
+		for _, sib := range keptSiblings {
+			ids = append(ids, sib.ID)
+		}
+		log.Printf("[knowledge] 丢弃草稿 %s：目录 %s 被草稿 %s 共用，已保留目录不删",
+			id, dr.Dir, strings.Join(ids, "、"))
+		// 204 不能带响应体，所以用响应头把「目录已保留及其原因」说清楚。
+		w.Header().Set("X-Knowledge-Dir-Kept", "1")
+		w.Header().Set("X-Knowledge-Dir-Kept-By", strings.Join(ids, ","))
+	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// knowledgeDraftsSharingDir 返回除 selfID 之外、仍然指向 absDir 的草稿行。
+//
+// 「同一目录被多行共用」是设计行为（重复创建同产品草稿复用 .drafts/<product>，
+// 见 createKnowledgeDraft），所以删目录前必须问一句：还有没有别人在用。
+//
+// 目录身份一律按**绝对化 + 词法清理**后的路径比较，不比较原始字符串：同一个
+// 目录可能被写成 `<root>/.drafts/x`、`<root>/.drafts/./x` 等不同字面量。
+// 查询用原始串与绝对串两个键取并集（SQL 里算不了 filepath.Clean 的语义），
+// 再在 Go 侧统一按绝对路径过滤。
+func knowledgeDraftsSharingDir(pg *db.DB, selfID, rawDir, absDir string) ([]db.KnowledgeDraft, error) {
+	if absDir == "" {
+		return nil, nil
+	}
+	seenID := map[string]bool{}
+	seenKey := map[string]bool{}
+	out := []db.KnowledgeDraft{}
+	for _, key := range []string{absDir, rawDir} {
+		if key == "" || seenKey[key] {
+			continue
+		}
+		seenKey[key] = true
+		rows, err := pg.ListKnowledgeDraftsByDir(key)
+		if err != nil {
+			return nil, err
+		}
+		for _, dr := range rows {
+			if dr.ID == selfID || dr.Dir == "" || seenID[dr.ID] {
+				continue
+			}
+			other, aerr := draftAbsPath(dr.Dir)
+			if aerr != nil || other != absDir {
+				continue
+			}
+			seenID[dr.ID] = true
+			out = append(out, dr)
+		}
+	}
+	return out, nil
 }
