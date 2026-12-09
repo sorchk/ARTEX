@@ -285,6 +285,13 @@ function sameDeps(a, b) {
   if (!a || !b || a.length !== b.length) return false;
   return a.every((value, index) => Object.is(value, b[index]));
 }
+// 挂载循环的帧数上限。健康路径实测 2 帧（首帧 + 取数 settle 后的一帧）。
+// 超过上限说明状态一直没稳定下来——真实 React 在 `Maximum update depth exceeded`
+// 时会抛错，这里也必须**显式失败**：静默 return 会把「无限重渲染」这类生产缺陷
+// 吞掉（复审 Minor-2）。上限留出余量（错误分支、清理函数等路径可能多一两帧）。
+const MAX_MOUNT_FRAMES = 8;
+const HEALTHY_MOUNT_FRAMES = 3;
+
 async function mountPage() {
   pageState.mode = "mount";
   pageState.pending = [];
@@ -300,8 +307,8 @@ async function mountPage() {
     for (const entry of pageState.committed) entry.cleanup = entry.effect();
 
     // 后续帧：等 promise 链 flush，setState 打脏标 → 重渲染 → 重跑变化的 effect。
-    // 上限 6 帧足够走完 load 的 then/finally 与错误分支；超限直接失败，避免死循环。
-    for (let frame = 0; frame < 6; frame++) {
+    let frame = 0;
+    for (; frame < MAX_MOUNT_FRAMES; frame++) {
       await sleep(0);
       if (!pageState.dirty) break;
       pageState.dirty = false;
@@ -319,6 +326,14 @@ async function mountPage() {
         next[i].cleanup = next[i].effect();
       }
       pageState.committed = next;
+    }
+    // 帧数用尽仍然是脏的 ⇒ 状态永远稳定不下来（等价于 React 的
+    // 「Maximum update depth exceeded」）。**不许静默返回**：抛错让用例变红。
+    if (pageState.dirty) {
+      throw new Error(
+        `mountPage exceeded ${MAX_MOUNT_FRAMES} frames without reaching a stable state ` +
+          `(renders=${pageState.renders}); this usually means an unconditional setState in an effect`,
+      );
     }
     return html;
   } finally {
@@ -615,7 +630,56 @@ test("a lookalike message behind HTTP 500 is not treated as not-installed on the
   // 是把它当服务端原文透传出来的），所以不能拿它做区分。真正的分支标志是未安装
   // 分支独有的说明文案 knowledge.empty.description——它只在那条分支渲染。
   assert.doesNotMatch(text, /no knowledge pack directory configured/, text);
-  assert.equal(statCards(text).length, 0);
+  assert.equal(statCards(renderPage()).length, 0, "the failure branch must not render stat cards");
+});
+
+test("a 500 whose raw text equals the current language's not-installed wording is still a failure", async () => {
+  // R40 / 复审 Medium-1：上一轮的 lookalike fixture 是英文原文 + zh-CN 语言，
+  // 于是 `knowledgeError(e, liveT)`（透传英文原文）与 `liveT("knowledge.notInstalled")`
+  // （zh 文案）**不相等** ⇒ 「映射文案反判」与正确判据同值 ⇒ 那个 brief 点名写法的
+  // 缺口仍然隐形。
+  //
+  // 这里让两者**必然同语**：语言钉到 zh-CN，服务端原文就是 zh 的未安装文案
+  // 「未安装知识包」（knowledge.notInstalled 的 zh 值，逐字相同）。于是：
+  //   - 正确判据（基于原始 error 的 status）⇒ 500 不是未安装 ⇒ false ⇒ 走失败分支 ✔
+  //   - 错判据（映射文案反判）⇒ knowledgeError 返回该原文 === liveT("knowledge.notInstalled")
+  //     ⇒ true ⇒ 走未安装分支 ⇒ 变红 ✔
+  await useLanguage("zh-CN");
+  const zhNotInstalled = i18n.t("knowledge.notInstalled");
+  assert.equal(zhNotInstalled, "未安装知识包", "fixture 必须与 knowledge.notInstalled 的 zh 文案逐字相同");
+
+  resetPage();
+  const lookalikeErr = apiError(500, zhNotInstalled);
+  await runLoad(lookalikeErr);
+
+  // ① 生产位置判据：500 一律不是未安装，且 err 保留原始引用。
+  const slot = pageErrorSlot();
+  assert.ok(slot, "page.tsx must store a load error");
+  assert.equal(slot.err, lookalikeErr);
+  assert.equal(slot.notInstalled, false, "HTTP 500 must never be classified as not-installed, whatever its text says");
+
+  // ② 渲染断言：走「加载失败」分支（告警里带着这段原文），不是「未安装」分支。
+  //    未安装分支的标题恰好也是这几个字，所以只认分支独有的标志：
+  //    未安装分支渲染 knowledge.empty.description 与普通 Alert；失败分支渲染
+  //    destructive 告警且带「加载知识包失败：」前缀。
+  const html = renderPage();
+  const text = visible(html);
+  assert.ok(text.includes(`加载知识包失败：${zhNotInstalled}`), text);
+  assert.doesNotMatch(text, /服务端未配置知识包目录/, text);
+  assert.match(html, /text-destructive/);
+  assert.equal(statCards(html).length, 0, "the failure branch must not render stat cards");
+
+  // 对称用例（en）：fixture 用 en 原文 + en 语言，错判据同样会翻成 true。
+  await useLanguage("en");
+  const enNotInstalled = i18n.t("knowledge.notInstalled");
+  assert.equal(enNotInstalled, "Knowledge pack is not installed");
+  resetPage();
+  const enLookalike = apiError(500, enNotInstalled);
+  await runLoad(enLookalike);
+  assert.equal(pageErrorSlot().notInstalled, false, "HTTP 500 must stay a failure in en too");
+  const enHtml = renderPage();
+  assert.ok(visible(enHtml).includes(`Could not load the knowledge pack: ${enNotInstalled}`), visible(enHtml));
+  assert.doesNotMatch(visible(enHtml), /no knowledge pack directory configured/, visible(enHtml));
 });
 
 test("mounting the page fetches once via useEffect and renders the six cards", async () => {
@@ -644,6 +708,18 @@ test("mounting the page fetches once via useEffect and renders the six cards", a
   // 真挂载：渲染 → 提交 useEffect → 等 promise → setState → 重渲染。
   resetPage();
   const html = await mountPage();
+
+  // R42：渲染帧数必须落在健康区间。无限重渲染会在 mountPage 里因超过
+  // MAX_MOUNT_FRAMES 直接抛错（不会走到这里）；这里再加一条上界断言，
+  // 防止「帧数虚高但恰好收敛」的退化（例如 effect 每次都重跑但最终稳定）。
+  assert.ok(
+    pageState.renders <= HEALTHY_MOUNT_FRAMES,
+    `healthy mount should settle within ${HEALTHY_MOUNT_FRAMES} renders, got ${pageState.renders}`,
+  );
+  assert.ok(
+    pageState.renders >= 2,
+    `mount must render at least twice (initial + post-fetch), got ${pageState.renders}`,
+  );
 
   // 自动取数：恰好调用 1 次（useEffect 的 deps 是 [load]，load 来自 useCallback，
   // 引用稳定，所以不该重复触发；多帧重渲染也不能让它再调一次）。
