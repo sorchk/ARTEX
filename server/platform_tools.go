@@ -213,6 +213,12 @@ func (s *Server) toolCreateCustomTool() actool.CoreTool {
 			if exist, _ := s.m.pg.GetTool(a.Key); exist != nil {
 				return actool.Errorf("该 key 已存在: " + a.Key), nil
 			}
+			// 与 HTTP 侧 pgCreateCustomTool 同一条规则：不能把 command/script
+			// 绑给开启了 no_shell 的 agent（否则那个 agent 仍能执行命令）。
+			// 这条路径是模型可调的平台工具，早失败比运行期被剔除更早暴露问题。
+			if err := checkNoShellCustomBinding(s.m.pg, a.Kind, a.Agents); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
 			if err := s.m.pg.CreateCustomTool(toDBTool(a)); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -235,6 +241,10 @@ func (s *Server) toolUpdateCustomTool() actool.CoreTool {
 			}
 			if a.Kind == "http" && !hasSchemaProps(a.Schema) {
 				return actool.Errorf("http 工具必须提供参数 JSON Schema(不能留空)"), nil
+			}
+			// 同 create：command/script 不能绑给 no_shell 的 agent。
+			if err := checkNoShellCustomBinding(s.m.pg, a.Kind, a.Agents); err != nil {
+				return actool.Errorf(err.Error()), nil
 			}
 			if err := s.m.pg.UpdateCustomTool(toDBTool(a)); err != nil {
 				return actool.Errorf(err.Error()), nil

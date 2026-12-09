@@ -32,7 +32,14 @@ func noshellAssemblyFixture(t *testing.T) (*Server, *db.DB) {
 	cancel()
 	td := t.TempDir()
 	s := New(ctx, m, td, td, td)
-	t.Cleanup(func() { agent.ToolResolve = nil })
+	// ToolResolve 与 ToolAugment 都是**全局**钩子：New 会同时装上这两个。
+	// 只复位 ToolResolve 会把指向已 Close 的 manager/pg 的 ToolAugment 闭包
+	// 留给同包后续测试（server/assembly_test.go、server/finding_workflow_test.go
+	// 都会用到）—— 是个 flake 缝。两个一起复位。
+	t.Cleanup(func() {
+		agent.ToolResolve = nil
+		agent.ToolAugment = nil
+	})
 	return s, m.pg
 }
 
@@ -199,5 +206,74 @@ func TestCustomToolRejectsNoShellAgentBinding(t *testing.T) {
 	}
 	if err := checkNoShellCustomBinding(pg, "command", []string{"no_such_agent"}); err != nil {
 		t.Errorf("unknown agent key must not be rejected: %v", err)
+	}
+}
+
+// TestPlatformCustomToolRejectsNoShellAgentBinding 守住「模型可调的平台工具」
+// 这条路径也守同一条绑定规则（复审 rr-task8-r1 的 Minor 1）。
+//
+// create_custom_tool / update_custom_tool 是**模型可调**的：Auto 默认绑着
+// 这两个 key，模型可以自己造工具、自己绑 agent。绑定层若只在 HTTP 侧拦，
+// 模型就能绕过它把命令工具绑给 knowledge_author（执行仍会被装配层拦，
+// 但「绑定层早失败」这条承诺在模型路径上就是假的）。
+func TestPlatformCustomToolRejectsNoShellAgentBinding(t *testing.T) {
+	s, pg := noshellAssemblyFixture(t)
+
+	const key = "noshell_probe_platform"
+	t.Cleanup(func() { _ = pg.DeleteCustomTool(key) })
+
+	// create：command 工具绑给 no_shell 的 knowledge_author ⇒ 必须报错且不落库。
+	in, _ := json.Marshal(map[string]any{
+		"key":         key,
+		"kind":        "command",
+		"description": "probe",
+		"agents":      []string{"knowledge_author"},
+		"exec":        map[string]any{"command": "echo", "args": []string{"hi"}},
+	})
+	res, err := s.toolCreateCustomTool().Call(context.Background(), in, nil)
+	if err != nil {
+		t.Fatalf("create_custom_tool: unexpected transport error: %v", err)
+	}
+	if !res.IsError {
+		t.Fatalf("create_custom_tool must reject a command tool bound to a no_shell agent (result=%+v)", res)
+	}
+	if exist, _ := pg.GetTool(key); exist != nil {
+		t.Fatalf("rejected custom tool %q must not be stored", key)
+	}
+
+	// update：先建一个绑给普通 agent 的 command 工具，再试图改绑到 no_shell agent。
+	in2, _ := json.Marshal(map[string]any{
+		"key":         key,
+		"kind":        "command",
+		"description": "probe",
+		"agents":      []string{"worker"},
+		"exec":        map[string]any{"command": "echo", "args": []string{"hi"}},
+	})
+	res, err = s.toolCreateCustomTool().Call(context.Background(), in2, nil)
+	if err != nil || res.IsError {
+		t.Fatalf("create_custom_tool for a normal agent must succeed: err=%v result=%+v", err, res)
+	}
+	in3, _ := json.Marshal(map[string]any{
+		"key":         key,
+		"kind":        "command",
+		"description": "probe",
+		"agents":      []string{"knowledge_author"},
+		"exec":        map[string]any{"command": "echo", "args": []string{"hi"}},
+	})
+	res, err = s.toolUpdateCustomTool().Call(context.Background(), in3, nil)
+	if err != nil {
+		t.Fatalf("update_custom_tool: unexpected transport error: %v", err)
+	}
+	if !res.IsError {
+		t.Fatalf("update_custom_tool must reject re-binding a command tool to a no_shell agent (result=%+v)", res)
+	}
+	stored, _ := pg.GetTool(key)
+	if stored == nil {
+		t.Fatalf("custom tool %q disappeared", key)
+	}
+	for _, a := range stored.Agents {
+		if a == "knowledge_author" {
+			t.Fatalf("stored custom tool %q must not be bound to the no_shell agent (agents=%v)", key, stored.Agents)
+		}
 	}
 }
