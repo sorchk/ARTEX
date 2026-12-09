@@ -1,0 +1,4 @@
+# 差分夹具的基线 signals.yaml：空规则，只提供「基线存在」这件事本身。
+version: 1
+techs: []
+caps: []

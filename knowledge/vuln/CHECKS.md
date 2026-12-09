@@ -21,9 +21,10 @@
 | 20 | 区间重叠与开闭区间混用 | error / warn | playbooks × vulns |
 | 21 | `probe_group` 引用必须存在 | error | playbooks |
 
-分层布局（`<product>/playbook.yaml` 存在即自动启用，判定规则见 §11）另有 **8 项**（编号 22–29，
-27–29 是「同一个 id 只能有一个定义」的门禁），只在分层模式下生效。老布局（`--layout legacy`）
-**不跑**这八项，输出与引入分层支持之前逐字节一致。
+分层布局（`<product>/playbook.yaml` 存在即自动启用，判定规则见 §11）另有 **9 项**（编号 22–30，
+27–29 是「同一个 id 只能有一个定义」的门禁，30 是「声明了就得有条目」），只在分层模式下生效。
+老布局（`--layout legacy`）
+**不跑**这九项，输出与引入分层支持之前逐字节一致。
 
 | 编号 | 检查 | 级别 | 数据来源 |
 |---|---|---|---|
@@ -35,6 +36,7 @@
 | 27 | 覆盖文件内部结构（同一文件里重复 id） | error | `<product>/capabilities.yaml` 的 `capabilities[]` |
 | 28 | 跨产品口径冲突（同一 id 被两个产品改成不同内容） | error | 各产品 `capabilities.yaml` × 基线词表 |
 | 29 | 技术规则越界声明（`<product>/signals.yaml` 里写别的产品的 tech） | error | `<product>/signals.yaml` 的 `techs[]` × 目录名 |
+| 30 | 覆盖声明悬空（`<product>/signals.yaml` 的 `overrides` 声明了却没有对应条目） | error | `<product>/signals.yaml` 的 `overrides[]` × `caps[]` |
 
 `--strict` 把 warn 升级为 error。**阶段 0 验收线是「零 error」**，warn 允许存在但每条都要有解释。
 
@@ -617,3 +619,70 @@ entries:
 作者照着提示补了 `name_patterns` 还是不生效。评审复现过一个真实 fixture 就是这么被掩盖的。
 
 **级别**：error。**计数键**：`override_undeclared`（与 Go 侧 `IssueOverrideUndeclared` 同名同类）。
+
+---
+
+## 19. 检查 30：覆盖声明悬空（signals 侧）
+
+**规则**：`<product>/signals.yaml` 的 `overrides[]` 声明了某个 id，但同一文件的 `caps[]` 里
+没有这条条目 → **error**（报错位置 `<product>/signals.yaml:overrides`），
+该条声明被丢弃。
+
+继承的表达方式是「别写」，不是「声明一条空的」。更常见的是删条目时忘了删声明。
+
+**只查产品目录内的 signals.yaml**：基线 `signals.yaml`（`<pack_root>/signals.yaml`）里的
+`overrides` 不是「产品覆盖声明」——Go 侧对基线根本不跑 `mergeSignalOverrides`
+（那个函数只处理产品覆盖文件），两边必须一致。
+
+**两条精度要求**（照 Go 侧 `surface/packsignal.go` 的 `mergeSignalOverrides`）：
+- (a) `reason` 为空的声明**也要**算进来（Go 的 `declaredIDs` 收全部非空 id）；
+- (b) 参考集只取 **`caps` 的 id**（Go 的 `inFile` 来自 `f.Caps`），**不掺** `techs` 的 id。
+
+**为什么单列一条**：Go 加载器与 Python 校验器在这一条上曾经**口径不一致**——Go 报「声明了
+却没有条目」，Python 不报，于是同一个知识包在两侧得到不同的结论。评审复现过一个真实
+fixture（`tests/data/18b`）：Go 侧报 2 条 `override_undeclared`，Python 侧只报 1 条。
+现在两侧由共享期望清单钉住（见 §21），改口径会有一边先红。
+
+**级别**：error。**计数键**：`override_undeclared`（与 Go 侧 `IssueOverrideUndeclared` 同名同类）。
+
+---
+
+## 20. 两侧口径差距（Go-only / Python-only 诊断）
+
+两个引擎不是同一份逻辑的两次实现：**Go 加载器**在运行时判定「这个产品包能不能进内存」，
+**Python 校验器**在离线时判定「这份知识包写错了没有」。有些口径天然只属于一边，
+下表把它们写明，避免下一个人把「一边报一边不报」当成 bug 去查半天。
+
+| issue / 计数键 | 只有哪边 | 含义 | 为什么只在一边 |
+|---|---|---|---|
+| `signal_override_rejected` | **Go-only** | 产品级 signals 里覆盖基线 signal（无产品维度，会全局影响事实匹配）被拒：除非授予的是本产品私有能力，或在 `overrides` 里显式声明 `allow_cross_product` + 非空 `reason` | 这是**加载期策略**（阶段 4），依赖加载器才知道「这条 signal 在基线里」；离线校验器没有加载后的视图 |
+| `override_undeclared`（`reason` 为空那条分支） | **Go-only** | 覆盖声明缺 `reason` → 视为未声明 | 同上：判据是「声明本身有没有背书」，只有加载器在合并时才算 |
+| `product_load_failed` / `layout` | **Go-only** | playbook / vulns 读不了、目录像产品却缺 playbook.yaml | 加载期错误；Python 侧对应的是 YAML 解析失败（不单独计数） |
+| `missing_evidence` | **Python-only** | entry 的 `sources` 证据不足（检查 26） | Go 加载器只把 `sources` 读进结构，**不判证据充分性**——那是内容审核，不是加载门禁 |
+| `range_problem` / `probe_group_broken` 等 | **Python-only** | 区间重叠、probe_group 引用（检查 20 / 21） | 同上：这些是给作者看的告警，不影响包能否加载 |
+
+**纪律**：Go-only 的口径**不得**被偷偷补进 Python（那是加载期策略），Python-only 的口径
+**不得**被偷偷补进 Go（那是内容审核）。要改就是改本表。
+
+---
+
+## 21. 跨引擎口径对齐（共享期望清单）
+
+`tests/data/*_expected.json` 是**两个引擎共用的期望清单**：Go 侧
+`surface/packparity_test.go` 与 Python 侧 `tests/test_parity.py` 读同一份文件，
+对同一份夹具包断言同样的结论。
+
+```
+knowledge/vuln/tests/data/18b_expected.json   ← 期望清单（唯一真相）
+knowledge/vuln/tests/data/18b/                ← 夹具包（最小分层布局）
+surface/packparity_test.go                     ← Go 侧读清单
+knowledge/vuln/tests/test_parity.py            ← Python 侧读清单
+```
+
+**为什么**：18b 那次分歧之所以能整整活过一轮没人发现，就是因为两边各写各的断言、
+从不对账。共享清单把「两个引擎对同一个包说什么」变成一条可执行的断言：
+谁改了口径、或者两个引擎结论不一致，都有一边先红。
+
+**新增夹具的做法**：在 `tests/data/` 下建夹具目录（夹具**不要**放进知识包根目录，
+否则会被当成产品目录），在 `*_expected.json` 里写下期望的 `(产品, 口径, 消息片段)`，
+然后两侧各加一条读同一份清单的断言。

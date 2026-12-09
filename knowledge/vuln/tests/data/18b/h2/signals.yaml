@@ -1,0 +1,13 @@
+# 差分夹具 h2：两条会同时被 Go 与 Python 判为 override_undeclared 的毛病——
+#   1) tech 规则挂在别的产品名下（log4j2）；
+#   2) overrides 声明了 t_probe，但本文件的 caps 里没有这条条目。
+version: 1
+overrides:
+  - id: t_probe
+    reason: 探针
+techs:
+  - id: t_probe
+    product: log4j2
+    name: 探针技术
+    grants:
+      - cap: exec.cmd

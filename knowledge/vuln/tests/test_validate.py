@@ -882,5 +882,135 @@ class ForeignTechRuleTest(_TempPack):
         self.assertEqual(rep.counts["override_undeclared"], 0, rep.errors)
 
 
+class SignalOverrideDeclarationTest(_TempPack):
+    """检查 22 的 signals 侧：overrides 声明了却没有对应的 caps 条目。
+
+    Go 侧 surface/packsignal.go 的 mergeSignalOverrides 会把「声明了却没条目」
+    报成 override_undeclared（并因此判废该产品包）。早先 Python 侧完全没读
+    signals.yaml 的 overrides，于是同一个包在 Go 眼里 2 条问题、在 Python 眼里
+    1 条 —— fixture 18b 上暴露出来的口径分歧。
+
+    这里把两侧钉在同一口径上：声明必须与 caps 条目一一对应。
+    """
+
+    # 产品自己的 signals.yaml：声明了 t_probe，但 caps 里没有这条 ⇒ 悬空声明。
+    DANGLING = """\
+version: 1
+overrides:
+  - id: t_probe
+    reason: 探针
+techs:
+  - id: t_alpha
+    product: alpha
+    name_patterns: ["alpha"]
+    version_patterns: ['alpha (\\d+\\.\\d+\\.\\d+)']
+    grants:
+      - cap: net.tcp_open
+        scope: network
+caps:
+  - id: sig_net_tcp_open
+    cap: net.tcp_open
+    scope: network
+    match: 端口开放
+    exclude: 未开放/不可达
+    fields: [summary, detail, evidence]
+    evidence_required: false
+"""
+
+    # fixture 18b 的原样：越界 tech（另一个产品）＋ 由它造成的悬空声明。
+    # Go 侧这两条都会报（2 条 issue），Python 侧必须同样是 2 条。
+    FOREIGN_PLUS_DANGLING = """\
+version: 1
+overrides:
+  - id: t_probe
+    reason: 探针
+techs:
+  - id: t_probe
+    product: log4j2
+    name: 探针技术
+    grants:
+      - cap: net.tcp_open
+"""
+
+    def _build(self, product_signals: str) -> Path:
+        self.write("capabilities.yaml", BASE_CAPS)
+        self.write("signals.yaml", BASE_SIGNALS)
+        self.write("alpha/signals.yaml", product_signals)
+        self.write(
+            "alpha/playbook.yaml",
+            _playbook("alpha", "net.tcp_open", "alpha_entry", "CVE-2020-0001"),
+        )
+        self.write("alpha/vulns.jsonl", _vuln("alpha", "CVE-2020-0001", "alpha_entry") + "\n")
+        return self.root
+
+    def test_dangling_declaration_is_error(self) -> None:
+        """声明了 t_probe 却没写这条规则 ⇒ 必须报错，并点名 t_probe。"""
+        root = self._build(self.DANGLING)
+
+        rep = validate.validate_pack(root)
+
+        dangling = [e for e in rep.errors if "t_probe" in e]
+        self.assertEqual(len(dangling), 1, rep.errors)
+        self.assertIn("overrides 声明了 t_probe", dangling[0])
+        self.assertIn("没有该条目", dangling[0])
+        self.assertEqual(rep.counts["override_undeclared"], 1, rep.errors)
+
+    def test_matching_declaration_is_clean(self) -> None:
+        """声明与 caps 条目一一对应 ⇒ 不报这条。"""
+        root = self._build(
+            """\
+version: 1
+overrides:
+  - id: sig_net_tcp_open
+    reason: 覆盖这条判定规则
+techs:
+  - id: t_alpha
+    product: alpha
+    name_patterns: ["alpha"]
+    grants:
+      - cap: net.tcp_open
+        scope: network
+caps:
+  - id: sig_net_tcp_open
+    cap: net.tcp_open
+    scope: network
+    match: 端口开放
+    exclude: 未开放/不可达
+    fields: [summary, detail, evidence]
+    evidence_required: false
+"""
+        )
+
+        rep = validate.validate_pack(root)
+
+        self.assertFalse([e for e in rep.errors if "t_probe" in e], rep.errors)
+        self.assertFalse(
+            [e for e in rep.errors if "但 signals.yaml 里没有该条目" in e], rep.errors
+        )
+
+    def test_base_signals_overrides_not_treated_as_declaration(self) -> None:
+        """基线 signals.yaml 里的 overrides 不是「产品覆盖声明」，不许因此报错。
+
+        Go 侧对基线根本不跑 mergeSignalOverrides（那个函数只处理产品覆盖文件），
+        Python 侧若在这里也查，两边就会因为同一个包红成不同的样子。
+        """
+        root = self._build(self.DANGLING)
+        self.write(
+            "signals.yaml",
+            BASE_SIGNALS
+            + """\
+overrides:
+  - id: sig_base_thing
+    reason: 基线里的声明不是产品覆盖声明
+""",
+        )
+
+        rep = validate.validate_pack(root)
+
+        self.assertFalse(
+            [e for e in rep.errors if "sig_base_thing" in e], rep.errors
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,7 @@
+# 差分夹具用的最小能力词表：只放一条能力，够 h2 的 tech 规则挂上去。
+capabilities:
+  - id: exec.cmd
+    name: 执行命令
+    category: exec
+    scopes:
+      - asset

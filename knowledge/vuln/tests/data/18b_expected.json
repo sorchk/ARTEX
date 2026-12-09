@@ -1,0 +1,23 @@
+{
+  "cases": [
+    {
+      "name": "18b-dangling-signal-override",
+      "dir": "18b",
+      "issues": [
+        {
+          "product": "h2",
+          "kind": "override_undeclared",
+          "message_contains": "tech 只能由属主产品自己覆盖"
+        },
+        {
+          "product": "h2",
+          "kind": "override_undeclared",
+          "message_contains": "overrides 声明了 t_probe"
+        }
+      ],
+      "kind_totals": {
+        "override_undeclared": 2
+      }
+    }
+  ]
+}

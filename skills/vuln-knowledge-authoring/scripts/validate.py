@@ -44,7 +44,7 @@ CHECKS.md，再改本实现与数据。
         区间含非数字后缀 [warn]
     21. probe_group 引用必须存在                                              [error]
 
-分层布局（`<product>/playbook.yaml` 存在即启用）另有 5 项（22–26），只在分层模式下运行：
+分层布局（`<product>/playbook.yaml` 存在即启用）另有 9 项（22–30），只在分层模式下运行：
     22. 覆盖声明缺失：产品覆盖文件里与基线不同的条目必须在 overrides 里声明 id +
         非空 reason；未声明＝手滑漂移，报错并拒绝该产品包                    [error]
     23. 覆盖影响面：被覆盖的能力若被声明方以外的产品引用（entry.requires/grants、
@@ -58,7 +58,16 @@ CHECKS.md，再改本实现与数据。
         kind 在 vendor_advisory/cve_db/blog/poc_repo 之内、fetched_at 可解析为
         ISO8601；缺 verified: true 只告警（待核）。完全没写 sources 键只告警
         （迁移期口径：存量基线 entry 还没有这个字段）                       [error/warn]
-老布局（`--layout legacy`）不跑 22–26，输出与引入分层支持之前逐字节一致。
+    27. 覆盖文件内部结构：同一文件里 capabilities[] 出现重复 id                [error]
+    28. 跨产品口径冲突：同一 id 被两个产品改成不同内容                      [error]
+    29. 技术规则越界声明：<product>/signals.yaml 的 techs[] 里显式写了别的产品
+        （省略 product 时按属主产品补齐，不算越界）                          [error]
+    30. 覆盖声明悬空（signals 侧）：<product>/signals.yaml 的 overrides[] 声明了
+        某个 id，但同一文件的 caps[] 里没有这条条目（基线 signals.yaml 不查）  [error]
+老布局（`--layout legacy`）不跑 22–30，输出与引入分层支持之前逐字节一致。
+
+两侧口径差距（Go-only / Python-only 诊断）见 CHECKS.md §20；跨引擎对账用共享期望清单
+（tests/data/*_expected.json，见 §21）。
 
 退出码: 0 = 全通过；1 = 有错误（--strict 时有警告也算）；2 = 用法/环境问题。
 """
@@ -549,6 +558,38 @@ def check_signals(
                 where,
                 "evidence_required 为 true，但 fields 不含 evidence（永远不可能满足）",
             )
+
+    # 检查 22（signals 侧）：overrides 声明了却没有对应的 caps 条目 —— 与 Go 侧
+    # surface/packsignal.go 的 mergeSignalOverrides 同口径。继承的表达方式是
+    # 「别写」，不是「声明一条空的」；声明与条目必须一一对应。
+    #
+    # 只在**产品目录内**的 signals.yaml 上查（default_product 不为 None）：基线
+    # signals.yaml 里的 overrides 不是「产品覆盖声明」，Go 侧对基线根本不跑
+    # mergeSignalOverrides（那个函数只处理产品覆盖文件），两边必须一致。
+    #
+    # 两条精度要求（照 Go 侧）：
+    #   (a) reason 为空的声明**也要**算进来（Go 的 declaredIDs 收全部非空 id）；
+    #   (b) 参考集只取 **caps** 的 id（Go 的 inFile 来自 f.Caps），不掺 techs 的 id。
+    if default_product is not None:
+        decl_ids = sorted(
+            {
+                str(d.get("id") or "").strip()
+                for d in (data.get("overrides") or [])
+                if isinstance(d, dict) and str(d.get("id") or "").strip()
+            }
+        )
+        cap_ids = {
+            str(cap.get("id") or "").strip()
+            for cap in (data.get("caps") or [])
+            if isinstance(cap, dict) and str(cap.get("id") or "").strip()
+        }
+        for cid in decl_ids:
+            if cid not in cap_ids:
+                rep.error(
+                    f"{_where(path)}:overrides",
+                    f"overrides 声明了 {cid}，但 signals.yaml 里没有该条目",
+                )
+                rep.count("override_undeclared")
 
     return products
 
