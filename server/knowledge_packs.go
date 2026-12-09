@@ -278,29 +278,25 @@ func knowledgePackProducts(p *surface.Pack) []string {
 	return out
 }
 
-// knowledgeSkippedProducts 用 issue 反推被整体作废的产品集合。
+// knowledgeSkippedProducts 取「被判作废的产品集合」。
 //
-// 口径就是 surface 的「fatal 类 issue」——名单在 surface 里（fatalIssueKinds），
-// 这里只调导出的判定函数。之前这里手抄了一份 7 项名单，surface 新增类别时
-// 会静默漏判（Task 12 评审 Minor-2）。
+// 口径在 surface 一处（Pack.SkippedProducts，由 Load 填好）：之前这里手抄了
+// 一份「从 issue 反推」的算法，同一个概念两处定义，迟早分家（评审 N3）。
 func knowledgeSkippedProducts(p *surface.Pack) map[string]bool {
 	out := map[string]bool{}
-	for _, is := range p.Issues {
-		if is.Product == "" || !surface.IsFatalIssueKind(is.Kind) {
-			continue
-		}
-		out[is.Product] = true
+	for _, product := range p.SkippedProducts {
+		out[product] = true
 	}
 	return out
 }
 
 // knowledgePackProductFatal 报告该产品在包里是否被判作废（出现了 fatal 类 issue）。
 //
-// 与 knowledgeSkippedProducts 同一口径，只是针对单个产品：写回之后的"这条
-// 写入有没有把这个产品写废"就是问这一个问题。
+// 与 knowledgeSkippedProducts 同一口径（surface 的 SkippedProducts），只是针对
+// 单个产品：写回之后的"这条写入有没有把这个产品写废"就是问这一个问题。
 func knowledgePackProductFatal(p *surface.Pack, product string) bool {
-	for _, is := range p.Issues {
-		if is.Product == product && surface.IsFatalIssueKind(is.Kind) {
+	for _, skipped := range p.SkippedProducts {
+		if skipped == product {
 			return true
 		}
 	}
@@ -320,6 +316,18 @@ func knowledgeNewlySkipped(before, after map[string]bool) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// knowledgeNewlySkippedMessage 说明"作废集合变大"的报错文案。
+//
+// baselineKnown=false 表示写前基线没能加载：此时报出的作废产品可能写前就那样，
+// 不能一口咬定是这次写入造成的（评审 N2）。话要说准，否则用户会去查错的方向。
+func knowledgeNewlySkippedMessage(added []string, baselineKnown bool) string {
+	names := strings.Join(added, "、")
+	if !baselineKnown {
+		return "写回后有产品包被判作废（写前基线未能加载，无法判断是不是这次写入造成的）：" + names + "，已回滚"
+	}
+	return "写回后这些产品包被判作废：" + names + "，已回滚"
 }
 
 // knowledgeSeverityCounts 按 severity_hint 统计利用面数量（空串归 unknown）。
@@ -713,8 +721,13 @@ func (s *Server) knowledgePackFileWrite(w http.ResponseWriter, r *http.Request) 
 	//
 	// 读不动就当基线为空：写前读不动的包本来也写不进来（下面的写后重载同样
 	// 会失败并回滚），这里不能因此拦下写入。
+	//
+	// 但基线读不到这件事必须记下来：基线为空时，"作废集合变大"可能是**写前
+	// 就那样**，不能把锅扣在这次写入头上（评审 N2）。
+	baselineKnown := true
 	skippedBefore := map[string]bool{}
 	if base, lerr := surface.Load(packRoot); lerr != nil {
+		baselineKnown = false
 		log.Printf("WARN [knowledge] 写回前读取知识包失败，无法比较作废产品集合（仍会校验被写产品自身）: %v", lerr)
 	} else {
 		skippedBefore = knowledgeSkippedProducts(base)
@@ -774,7 +787,7 @@ func (s *Server) knowledgePackFileWrite(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		log.Printf("[knowledge] 写回 %s/%s 让其它产品被判作废: %v", product, name, added)
-		writeErr(w, http.StatusConflict, "写回后这些产品包被判作废："+strings.Join(added, "、")+"，已回滚")
+		writeErr(w, http.StatusConflict, knowledgeNewlySkippedMessage(added, baselineKnown))
 		return
 	}
 

@@ -272,7 +272,6 @@ func (p *Pack) loadLayered(dir string) error {
 	// Pack.Issues 里让页面标红。loadProduct 阶段已回滚的失败产品在这里只是
 	// 再过滤一次（没有残留条目）。
 	skipped := p.skippedProducts()
-	p.SkippedProducts = skippedProductNames(skipped)
 	loaded := products
 	if len(skipped) > 0 {
 		p.Entries = withoutSkippedEntries(p.Entries, skipped)

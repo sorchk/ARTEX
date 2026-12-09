@@ -55,6 +55,13 @@ var capabilityIDRe = regexp.MustCompile(`^[a-z][a-z0-9]*\.[a-z0-9_]+$`)
 //
 // 这些都是「加载器静默容忍、校验器硬拒」的形状。这里不改合并结果（保持既有
 // 语义），只把它们变成 issue——写回接口据此直接回 400，加载期则在包里标出来。
+// overrideMalformedStillLoads 是 override_malformed 一类问题统一的后半句。
+//
+// 这类问题**不会**让产品包整体作废（不是 fatal），包照常加载，只是这一条覆盖
+// 的写法有问题。消息里必须把这句写明，否则用户看到"标红"就以为整包没了
+// （评审 N6）。
+const overrideMalformedStillLoads = "产品包仍会加载（这条只标红覆盖写法，不会让整包作废）"
+
 func capabilityOverrideProblems(product string, caps []Capability) []PackIssue {
 	issues := make([]PackIssue, 0)
 	seen := make(map[string]bool, len(caps))
@@ -65,7 +72,7 @@ func capabilityOverrideProblems(product string, caps []Capability) []PackIssue {
 				Product: product,
 				Kind:    IssueOverrideMalformed,
 				Ref:     fmt.Sprintf("capabilities[%d]", i),
-				Message: "能力条目缺少 id：这条条目会被静默忽略，请补上 id 或删掉它",
+				Message: "能力条目缺少 id：这条条目会被静默忽略，请补上 id 或删掉它；" + overrideMalformedStillLoads,
 			})
 			continue
 		}
@@ -74,7 +81,7 @@ func capabilityOverrideProblems(product string, caps []Capability) []PackIssue {
 				Product: product,
 				Kind:    IssueOverrideMalformed,
 				Ref:     id,
-				Message: "能力 id " + id + " 形状非法（应为 <domain>.<name>，如 db.query_read）",
+				Message: "能力 id " + id + " 形状非法（应为 <domain>.<name>，如 db.query_read）；" + overrideMalformedStillLoads,
 			})
 		}
 		if seen[id] {
@@ -82,7 +89,7 @@ func capabilityOverrideProblems(product string, caps []Capability) []PackIssue {
 				Product: product,
 				Kind:    IssueOverrideMalformed,
 				Ref:     id,
-				Message: "能力 id " + id + " 在本文件里重复出现：只有最后一条会生效",
+				Message: "能力 id " + id + " 在本文件里重复出现：只有最后一条会生效；" + overrideMalformedStillLoads,
 			})
 			continue
 		}

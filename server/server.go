@@ -4409,6 +4409,11 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.BrowserScreenshot != nil {
 		if err := s.setReporterBrowserScreenshotVisibility(*req.BrowserScreenshot); err != nil {
+			// no_shell 的 agent 绑不了 MCP：这是请求不合法，不是服务端故障。
+			if errors.Is(err, db.ErrNoShellMCPBinding) {
+				writeErr(w, 400, err.Error())
+				return
+			}
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -4560,6 +4565,18 @@ func (s *Server) setReporterBrowserScreenshotVisibility(enabled bool) error {
 	reporter, err := s.m.pg.GetAgentByKey("reporter")
 	if err != nil || reporter == nil {
 		return err
+	}
+	if enabled {
+		// reporter 开了「不执行任何命令」时，浏览器 MCP 绑不上去（连 MCP 会
+		// 拉起子进程）。先说人话、并在改动 MCP 参数**之前**返回：否则用户
+		// 只会看到一条 DB 原始错误，还以为服务端坏了（评审 N4）。
+		noShell, err := s.m.pg.AgentNoShell(reporter.ID)
+		if err != nil {
+			return err
+		}
+		if noShell {
+			return fmt.Errorf("%w：reporter 开启了「不执行任何命令」，不能给它绑定浏览器 MCP；请先关掉该 agent 的「不执行任何命令」，再打开浏览器截图", db.ErrNoShellMCPBinding)
+		}
 	}
 	servers, err := s.m.pg.ListMCP()
 	if err != nil {

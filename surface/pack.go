@@ -238,6 +238,9 @@ type Pack struct {
 	// SkippedProducts lists the product directories that were discovered but
 	// skipped because of a fatal issue, in ascending name order. 只报告，不参与
 	// 加载：它存在的意义就是让「跳过」这件事对消费者可见。
+	//
+	// 这是「被作废的产品集合」的**唯一定义**（两种布局都由 Load 填好）：
+	// 调用方直接用它，不要再从 Issues 反推一份（评审 N3）。
 	SkippedProducts []string
 	// Issues records what was skipped or rejected while loading. A bad
 	// product is one issue, never a failed load.
@@ -554,6 +557,9 @@ func Load(dir string) (*Pack, error) {
 	if err != nil {
 		return nil, err
 	}
+	// SkippedProducts 由 surface 统一给出（两种布局同一口径）。调用方不再
+	// 自己从 Issues 里反推一份——同一个概念两处定义，迟早分家（评审 N3）。
+	p.SkippedProducts = skippedProductNames(p.skippedProducts())
 	return p, nil
 }
 
