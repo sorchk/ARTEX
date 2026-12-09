@@ -49,10 +49,10 @@ func TestProductDirNamesSkipsContainerDirs(t *testing.T) {
 func TestContainerDirOverrideDoesNotVoidRealProduct(t *testing.T) {
 	root := baseImpactPack(t)
 	writeImpactProduct(t, root, "alpha", "")
-	writeFile(t, filepath.Join(root, "alpha", "capabilities.yaml"), overrideC1("alpha 版 c1", true))
+	writeFile(t, filepath.Join(root, "alpha", "capabilities.yaml"), overrideC1("alpha 版 t.c1", true))
 	// 容器目录里的覆盖文件：内容与 alpha 的覆盖不同（真正的冲突内容），
 	// 但它不是产品覆盖，不该参与判定。
-	writeFile(t, filepath.Join(root, "tests", "capabilities.yaml"), overrideC1("tests 版 c1", true))
+	writeFile(t, filepath.Join(root, "tests", "capabilities.yaml"), overrideC1("tests 版 t.c1", true))
 
 	p, err := Load(root)
 	if err != nil {
@@ -122,8 +122,8 @@ func TestSkippedProductEntriesUseDirectoryIdentity(t *testing.T) {
 	root := baseImpactPack(t)
 	writeImpactProduct(t, root, "alpha", "")
 	writeImpactProduct(t, root, "beta", "")
-	writeFile(t, filepath.Join(root, "alpha", "capabilities.yaml"), overrideC1("alpha 版 c1", true))
-	writeFile(t, filepath.Join(root, "beta", "capabilities.yaml"), overrideC1("beta 版 c1", true))
+	writeFile(t, filepath.Join(root, "alpha", "capabilities.yaml"), overrideC1("alpha 版 t.c1", true))
+	writeFile(t, filepath.Join(root, "beta", "capabilities.yaml"), overrideC1("beta 版 t.c1", true))
 
 	p, err := Load(root)
 	if err != nil {

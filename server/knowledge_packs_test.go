@@ -1034,3 +1034,65 @@ func collectPascalKeys(v any, prefix string, forbidden map[string]bool, bad *[]s
 		}
 	}
 }
+
+// TestKnowledgePackFileWriteRejectsMalformedCapabilitiesOverride 守住写回前的
+// 结构自检（F9）：加载器对空 id / 重复 id / id 形状非法是静默容忍的，校验器
+// 是硬拒，所以写回接口必须先 400，别让这些内容进磁盘。
+func TestKnowledgePackFileWriteRejectsMalformedCapabilitiesOverride(t *testing.T) {
+	h, tok, packRoot := draftTestEnv(t)
+	knowledgePackFixture(t, packRoot, map[string]knowledgeFixtureProduct{
+		"alpha": {Severity: "high"},
+	})
+	target := filepath.Join(packRoot, "alpha", "capabilities.yaml")
+
+	cases := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{
+			name:    "空 id 条目",
+			content: "version: 1\ncapabilities:\n  - name: 没有 id\n    scopes: [host]\n",
+			want:    "缺少 id",
+		},
+		{
+			name:    "同一文件里重复 id",
+			content: "version: 1\ncapabilities:\n  - id: cap.dup\n    name: 一\n    scopes: [host]\n  - id: cap.dup\n    name: 二\n    scopes: [host]\n",
+			want:    "重复出现",
+		},
+		{
+			name:    "id 形状非法",
+			content: "version: 1\ncapabilities:\n  - id: BadId\n    name: 形状\n    scopes: [host]\n",
+			want:    "形状非法",
+		},
+	}
+	for _, c := range cases {
+		code, body := draftDo(t, h, tok, "PUT", "/api/knowledge/packs/alpha/files/capabilities.yaml",
+			map[string]string{"content": c.content})
+		if code != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400 (body %s)", c.name, code, body)
+			continue
+		}
+		if !strings.Contains(string(body), c.want) {
+			t.Errorf("%s: 文案应包含 %q，实际 %s", c.name, c.want, body)
+		}
+		if _, err := os.Stat(target); !os.IsNotExist(err) {
+			t.Errorf("%s: 被拒的写入不该落盘 (err=%v)", c.name, err)
+		}
+	}
+
+	// 合法内容仍要能写进去（别把门守成 400 一切）。
+	good := "version: 1\ncapabilities:\n  - id: cap.extra\n    name: 合法\n    scopes: [host]\n"
+	code, body := draftDo(t, h, tok, "PUT", "/api/knowledge/packs/alpha/files/capabilities.yaml",
+		map[string]string{"content": good})
+	if code != http.StatusOK {
+		t.Fatalf("合法内容应写成功: status = %d (body %s)", code, body)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("读回写后的 capabilities.yaml 失败: %v", err)
+	}
+	if string(got) != good {
+		t.Errorf("写入内容不对:\n got %q\nwant %q", got, good)
+	}
+}

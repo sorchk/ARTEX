@@ -785,6 +785,23 @@ func knowledgeValidateWriteContent(name, product, content string) error {
 			}
 		}
 	}
+	if name == "capabilities.yaml" {
+		// 结构自检与加载期同源（surface.CheckCapabilityOverrideContent 就是
+		// 加载器用的那个函数）：空 id 条目、同一文件里重复的 id、id 形状非法
+		// 这三种，加载器静默容忍、校验器硬拒——写回接口必须先拦住，不能让
+		// 它们进磁盘，否则作者在 validate.py 看到绿、写回之后条目却被丢了。
+		issues, err := surface.CheckCapabilityOverrideContent(product, content)
+		if err != nil {
+			return err
+		}
+		if len(issues) > 0 {
+			msgs := make([]string, 0, len(issues))
+			for _, is := range issues {
+				msgs = append(msgs, is.Message)
+			}
+			return fmt.Errorf("capabilities.yaml 结构不合规：%s", strings.Join(msgs, "；"))
+		}
+	}
 	if name == "playbook.yaml" {
 		// 产品身份只有一个口径：product 字段必须与目录名完全一致（大小写敏感、
 		// 不归一化），与 surface/packlayer.go 的 loadProduct 一致。

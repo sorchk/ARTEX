@@ -1,8 +1,12 @@
 package surface
 
 import (
+	"fmt"
+	"regexp"
 	"sort"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
 // 漏洞知识包阶段 2：产品覆盖文件的解析与六态合并。
@@ -38,6 +42,67 @@ type capabilityOverrideFile struct {
 	Version      int            `yaml:"version"`
 	Overrides    []OverrideDecl `yaml:"overrides"`
 	Capabilities []Capability   `yaml:"capabilities"`
+}
+
+// capabilityIDRe 是能力 id 的形状：<domain>.<name>。
+//
+// 规范源是 knowledge/vuln/validate.py 的 ID_RE，这里把同一把尺子拿到 Go 侧，
+// 好让"作者必须过的校验器"和"真正吃文件的加载器"对同一个文件说同一句话。
+var capabilityIDRe = regexp.MustCompile(`^[a-z][a-z0-9]*\.[a-z0-9_]+$`)
+
+// capabilityOverrideProblems 检查一份产品级 capabilities.yaml 的结构问题：
+// 空 id 条目、同一文件里重复出现的 id、id 形状非法。
+//
+// 这些都是「加载器静默容忍、校验器硬拒」的形状。这里不改合并结果（保持既有
+// 语义），只把它们变成 issue——写回接口据此直接回 400，加载期则在包里标出来。
+func capabilityOverrideProblems(product string, caps []Capability) []PackIssue {
+	issues := make([]PackIssue, 0)
+	seen := make(map[string]bool, len(caps))
+	for i, c := range caps {
+		id := strings.TrimSpace(c.ID)
+		if id == "" {
+			issues = append(issues, PackIssue{
+				Product: product,
+				Kind:    IssueOverrideMalformed,
+				Ref:     fmt.Sprintf("capabilities[%d]", i),
+				Message: "能力条目缺少 id：这条条目会被静默忽略，请补上 id 或删掉它",
+			})
+			continue
+		}
+		if !capabilityIDRe.MatchString(id) {
+			issues = append(issues, PackIssue{
+				Product: product,
+				Kind:    IssueOverrideMalformed,
+				Ref:     id,
+				Message: "能力 id " + id + " 形状非法（应为 <domain>.<name>，如 db.query_read）",
+			})
+		}
+		if seen[id] {
+			issues = append(issues, PackIssue{
+				Product: product,
+				Kind:    IssueOverrideMalformed,
+				Ref:     id,
+				Message: "能力 id " + id + " 在本文件里重复出现：只有最后一条会生效",
+			})
+			continue
+		}
+		seen[id] = true
+	}
+	return issues
+}
+
+// CheckCapabilityOverrideContent 对一份产品级 capabilities.yaml 的**内容**做结构
+// 自检，返回与加载期完全同一套判定产生的 issue（同一个函数，不另抄一份）。
+//
+// 写回接口（PUT /api/knowledge/packs/{product}/files/{path}）用它挡住会让加载器
+// 和校验器各说各话的内容：作者不该在 validate.py 那里看到绿、写回之后才发现
+// 条目被丢了。
+func CheckCapabilityOverrideContent(product, content string) ([]PackIssue, error) {
+	var f capabilityOverrideFile
+	if err := yaml.Unmarshal([]byte(content), &f); err != nil {
+		return nil, fmt.Errorf("内容不是合法 YAML: %v", err)
+	}
+	return capabilityOverrideProblems(product, f.Capabilities), nil
 }
 
 // loadCapabilityOverrides 读一个产品的覆盖文件。
@@ -89,6 +154,9 @@ func mergeCapabilityOverrides(base map[string]Capability, decls []OverrideDecl, 
 		}
 		declared[d.ID] = d
 	}
+
+	// 结构问题（空 id / 重复 id / id 形状）只报告，不改变合并结果。
+	issues = append(issues, capabilityOverrideProblems(product, caps)...)
 
 	effective = make(map[string]Capability, len(base)+len(caps))
 	baseOrder := make([]string, 0, len(base))

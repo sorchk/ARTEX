@@ -20,7 +20,7 @@ func writeFile(t *testing.T, path, body string) {
 }
 
 const (
-	testCapabilitiesYAML = "version: 1\ncapabilities:\n  - id: c1\n    name: 基线能力\n    scopes: [web]\n"
+	testCapabilitiesYAML = "version: 1\ncapabilities:\n  - id: t.c1\n    name: 基线能力\n    scopes: [web]\n"
 	testSignalsYAML      = "version: 1\ntechs: []\ncaps: []\n"
 	testPlaybookYAML     = "product: alpha\nentries:\n  - entry: alpha-1\n    name: A1\n    surface: web\n"
 	testVulnsJSONL       = `{"cve":"CVE-2020-0001","product":"alpha","severity":"high"}` + "\n"
@@ -59,8 +59,8 @@ func TestLoadLayeredLayout(t *testing.T) {
 	if p.Vulns[0].CVE != "CVE-2020-0001" {
 		t.Errorf("CVE id 错误: %q", p.Vulns[0].CVE)
 	}
-	if _, ok := p.Capability("c1"); !ok {
-		t.Error("根层基线能力 c1 应可查到")
+	if _, ok := p.Capability("t.c1"); !ok {
+		t.Error("根层基线能力 t.c1 应可查到")
 	}
 	if len(p.Issues) != 0 {
 		t.Errorf("干净的包不应有 issue，实际 %+v", p.Issues)
@@ -306,16 +306,16 @@ func TestLoadLegacyIgnoresDocDirs(t *testing.T) {
 func TestLoadLayeredAndLegacyParity(t *testing.T) {
 	const capabilitiesYAML = "version: 1\n" +
 		"capabilities:\n" +
-		"  - id: c1\n    name: 基线能力\n    scopes: [web]\n" +
-		"  - id: c2\n    name: 第二能力\n    scopes: [asset]\n"
+		"  - id: t.c1\n    name: 基线能力\n    scopes: [web]\n" +
+		"  - id: t.c2\n    name: 第二能力\n    scopes: [asset]\n"
 	const signalsYAML = "version: 1\n" +
 		"techs:\n" +
 		"  - product: alpha\n" +
 		"    name_patterns: [\"Alpha\"]\n" +
 		"    grants:\n" +
-		"      - cap: c1\n        scope: web\n" +
+		"      - cap: t.c1\n        scope: web\n" +
 		"caps:\n" +
-		"  - id: s1\n    cap: c2\n    scope: asset\n    match: \"alpha admin\"\n"
+		"  - id: s1\n    cap: t.c2\n    scope: asset\n    match: \"alpha admin\"\n"
 	const playbookYAML = "product: alpha\n" +
 		"entries:\n" +
 		"  - entry: alpha-1\n    name: A1\n    surface: web\n" +
@@ -436,12 +436,12 @@ techs:
     name_patterns: ["Alpha Server"]
     version_patterns: ["Alpha/([0-9.]+)"]
     grants:
-      - cap: c1
+      - cap: t.c1
   - product: gamma
     name_patterns: ["Gamma Server"]
     version_patterns: ["Gamma/([0-9.]+)"]
     grants:
-      - cap: c1
+      - cap: t.c1
 caps: []
 `)
 	writeFile(t, filepath.Join(root, "alpha", "playbook.yaml"), testPlaybookYAML)

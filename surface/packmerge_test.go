@@ -9,26 +9,26 @@ import (
 	"testing"
 )
 
-// overrideCapabilitiesYAML 是一份典型的产品覆盖文件：c1 被显式覆盖（带 reason），
-// p1 是产品私有能力。
+// overrideCapabilitiesYAML 是一份典型的产品覆盖文件：t.c1 被显式覆盖（带 reason），
+// t.p1 是产品私有能力。
 const overrideCapabilitiesYAML = `version: 1
 overrides:
-  - id: c1
-    reason: 产品把 c1 的适用范围扩到 db
+  - id: t.c1
+    reason: 产品把 t.c1 的适用范围扩到 db
     allow_cross_product: true
 capabilities:
-  - id: c1
+  - id: t.c1
     name: 产品能力
     scopes: [web, db]
-  - id: p1
+  - id: t.p1
     name: 私有能力
     scopes: [web]
 `
 
-// baseCapabilities 是测试用的基线词表：只有 c1。
+// baseCapabilities 是测试用的基线词表：只有 t.c1。
 func baseCapabilities() map[string]Capability {
 	return map[string]Capability{
-		"c1": {ID: "c1", Name: "基线能力", Scopes: []string{"web"}},
+		"t.c1": {ID: "t.c1", Name: "基线能力", Scopes: []string{"web"}},
 	}
 }
 
@@ -59,7 +59,7 @@ func TestLoadCapabilityOverrides(t *testing.T) {
 		t.Fatalf("overrides 应有 1 条，实际 %d 条", len(f.Overrides))
 	}
 	d := f.Overrides[0]
-	if d.ID != "c1" || d.Reason == "" || !d.AllowCrossProduct {
+	if d.ID != "t.c1" || d.Reason == "" || !d.AllowCrossProduct {
 		t.Errorf("override 声明解析错误: %+v", d)
 	}
 	if len(f.Capabilities) != 2 {
@@ -101,7 +101,7 @@ func TestMergeCapabilityOverrides_SixStates(t *testing.T) {
 		if !reflect.DeepEqual(eff, base) {
 			t.Errorf("有效表应等于基线全量，实际 %+v", eff)
 		}
-		if want := []string{"c1"}; !reflect.DeepEqual(order, want) {
+		if want := []string{"t.c1"}; !reflect.DeepEqual(order, want) {
 			t.Errorf("order 应为 %v，实际 %v", want, order)
 		}
 
@@ -109,7 +109,7 @@ func TestMergeCapabilityOverrides_SixStates(t *testing.T) {
 		if _, exists := p.ProductCapabilities["alpha"]; exists {
 			t.Error("没有覆盖文件的产品不应在 ProductCapabilities 里出现键")
 		}
-		c, found := p.CapabilityFor("alpha", "c1")
+		c, found := p.CapabilityFor("alpha", "t.c1")
 		if !found || c.Name != "基线能力" {
 			t.Errorf("CapabilityFor 应回落到基线，实际 %+v found=%v", c, found)
 		}
@@ -117,7 +117,7 @@ func TestMergeCapabilityOverrides_SixStates(t *testing.T) {
 
 	t.Run("条目与基线逐字段相同即幂等", func(t *testing.T) {
 		base := baseCapabilities()
-		caps := []Capability{{ID: "c1", Name: "基线能力", Scopes: []string{"web"}}}
+		caps := []Capability{{ID: "t.c1", Name: "基线能力", Scopes: []string{"web"}}}
 
 		eff, _, issues, ok := mergeCapabilityOverrides(base, nil, caps, "alpha")
 		if !ok {
@@ -126,8 +126,8 @@ func TestMergeCapabilityOverrides_SixStates(t *testing.T) {
 		if len(issues) != 0 {
 			t.Errorf("等同继承不应有 override_* issue，实际 %+v", issues)
 		}
-		if eff["c1"].Name != "基线能力" {
-			t.Errorf("等同继承应沿用基线条目，实际 %+v", eff["c1"])
+		if eff["t.c1"].Name != "基线能力" {
+			t.Errorf("等同继承应沿用基线条目，实际 %+v", eff["t.c1"])
 		}
 
 		p := emptyPack()
@@ -139,8 +139,8 @@ func TestMergeCapabilityOverrides_SixStates(t *testing.T) {
 
 	t.Run("内容不同且已声明即显式覆盖", func(t *testing.T) {
 		base := baseCapabilities()
-		decls := []OverrideDecl{{ID: "c1", Reason: "产品把 c1 的适用范围扩到 db"}}
-		caps := []Capability{{ID: "c1", Name: "产品能力", Scopes: []string{"web", "db"}}}
+		decls := []OverrideDecl{{ID: "t.c1", Reason: "产品把 t.c1 的适用范围扩到 db"}}
+		caps := []Capability{{ID: "t.c1", Name: "产品能力", Scopes: []string{"web", "db"}}}
 
 		eff, _, issues, ok := mergeCapabilityOverrides(base, decls, caps, "alpha")
 		if !ok {
@@ -149,19 +149,19 @@ func TestMergeCapabilityOverrides_SixStates(t *testing.T) {
 		if len(issues) != 0 {
 			t.Errorf("显式覆盖不应有 issue，实际 %+v", issues)
 		}
-		if got := eff["c1"].Name; got != "产品能力" {
-			t.Errorf("有效表里 c1 应为产品版本，实际 %q", got)
+		if got := eff["t.c1"].Name; got != "产品能力" {
+			t.Errorf("有效表里 t.c1 应为产品版本，实际 %q", got)
 		}
-		if got := base["c1"].Name; got != "基线能力" {
+		if got := base["t.c1"].Name; got != "基线能力" {
 			t.Errorf("合并不得改动传入的基线，实际 %q", got)
 		}
 
 		p := emptyPack()
 		p.recordCapabilityOverrides("alpha", eff)
-		if want := []string{"alpha"}; !reflect.DeepEqual(p.Overridden["c1"], want) {
-			t.Errorf("Overridden[\"c1\"] 应为 %v，实际 %v", want, p.Overridden["c1"])
+		if want := []string{"alpha"}; !reflect.DeepEqual(p.Overridden["t.c1"], want) {
+			t.Errorf("Overridden[\"t.c1\"] 应为 %v，实际 %v", want, p.Overridden["t.c1"])
 		}
-		c, found := p.CapabilityFor("alpha", "c1")
+		c, found := p.CapabilityFor("alpha", "t.c1")
 		if !found || c.Name != "产品能力" {
 			t.Errorf("CapabilityFor 应优先查产品表，实际 %+v found=%v", c, found)
 		}
@@ -169,7 +169,7 @@ func TestMergeCapabilityOverrides_SixStates(t *testing.T) {
 
 	t.Run("内容不同但未声明即漂移", func(t *testing.T) {
 		base := baseCapabilities()
-		caps := []Capability{{ID: "c1", Name: "手滑改的名字", Scopes: []string{"web"}}}
+		caps := []Capability{{ID: "t.c1", Name: "手滑改的名字", Scopes: []string{"web"}}}
 
 		_, _, issues, ok := mergeCapabilityOverrides(base, nil, caps, "alpha")
 		if ok {
@@ -179,8 +179,8 @@ func TestMergeCapabilityOverrides_SixStates(t *testing.T) {
 			t.Fatalf("应只有 1 条 issue，实际 %+v", issues)
 		}
 		got := issues[0]
-		if got.Kind != IssueOverrideUndeclared || got.Ref != "c1" || got.Product != "alpha" {
-			t.Errorf("issue 应为 override_undeclared/Ref=c1/Product=alpha，实际 %+v", got)
+		if got.Kind != IssueOverrideUndeclared || got.Ref != "t.c1" || got.Product != "alpha" {
+			t.Errorf("issue 应为 override_undeclared/Ref=t.c1/Product=alpha，实际 %+v", got)
 		}
 		if !strings.Contains(got.Message, "未在 overrides 中声明") {
 			t.Errorf("issue 文案应说明未声明，实际 %q", got.Message)
@@ -189,15 +189,15 @@ func TestMergeCapabilityOverrides_SixStates(t *testing.T) {
 
 	t.Run("reason 为空的声明视为未声明", func(t *testing.T) {
 		base := baseCapabilities()
-		decls := []OverrideDecl{{ID: "c1", Reason: "   "}}
-		caps := []Capability{{ID: "c1", Name: "产品能力", Scopes: []string{"web"}}}
+		decls := []OverrideDecl{{ID: "t.c1", Reason: "   "}}
+		caps := []Capability{{ID: "t.c1", Name: "产品能力", Scopes: []string{"web"}}}
 
 		_, _, issues, ok := mergeCapabilityOverrides(base, decls, caps, "beta")
 		if ok {
 			t.Fatal("reason 为空的声明必须判产品失败")
 		}
-		if len(issues) != 1 || issues[0].Kind != IssueOverrideUndeclared || issues[0].Ref != "c1" {
-			t.Fatalf("应有一条 override_undeclared/Ref=c1，实际 %+v", issues)
+		if len(issues) != 1 || issues[0].Kind != IssueOverrideUndeclared || issues[0].Ref != "t.c1" {
+			t.Fatalf("应有一条 override_undeclared/Ref=t.c1，实际 %+v", issues)
 		}
 		if !strings.Contains(issues[0].Message, "reason") {
 			t.Errorf("issue 文案应说明缺 reason，实际 %q", issues[0].Message)
@@ -206,7 +206,7 @@ func TestMergeCapabilityOverrides_SixStates(t *testing.T) {
 
 	t.Run("基线没有的 id 即产品私有能力", func(t *testing.T) {
 		base := baseCapabilities()
-		caps := []Capability{{ID: "p1", Name: "私有能力", Scopes: []string{"web"}}}
+		caps := []Capability{{ID: "t.p1", Name: "私有能力", Scopes: []string{"web"}}}
 
 		eff, order, issues, ok := mergeCapabilityOverrides(base, nil, caps, "alpha")
 		if !ok {
@@ -215,13 +215,13 @@ func TestMergeCapabilityOverrides_SixStates(t *testing.T) {
 		if len(issues) != 0 {
 			t.Errorf("产品私有能力不应有 issue，实际 %+v", issues)
 		}
-		if _, exists := eff["p1"]; !exists {
-			t.Errorf("有效表应含私有能力 p1，实际 %+v", eff)
+		if _, exists := eff["t.p1"]; !exists {
+			t.Errorf("有效表应含私有能力 t.p1，实际 %+v", eff)
 		}
-		if _, exists := eff["c1"]; !exists {
+		if _, exists := eff["t.c1"]; !exists {
 			t.Errorf("有效表应保留基线全量，实际 %+v", eff)
 		}
-		if want := []string{"c1", "p1"}; !reflect.DeepEqual(order, want) {
+		if want := []string{"t.c1", "t.p1"}; !reflect.DeepEqual(order, want) {
 			t.Errorf("order 应为 %v，实际 %v", want, order)
 		}
 
@@ -237,7 +237,7 @@ func TestMergeCapabilityOverrides_SixStates(t *testing.T) {
 // 但文件里没有该条目」的声明缺失态。
 func TestMergeCapabilityOverrides_DeclaredButAbsent(t *testing.T) {
 	base := baseCapabilities()
-	decls := []OverrideDecl{{ID: "c2", Reason: "打算覆盖 c2"}}
+	decls := []OverrideDecl{{ID: "t.c2", Reason: "打算覆盖 t.c2"}}
 
 	_, _, issues, ok := mergeCapabilityOverrides(base, decls, nil, "alpha")
 	if ok {
@@ -247,8 +247,8 @@ func TestMergeCapabilityOverrides_DeclaredButAbsent(t *testing.T) {
 		t.Fatalf("应只有 1 条 issue，实际 %+v", issues)
 	}
 	got := issues[0]
-	if got.Kind != IssueOverrideUndeclared || got.Ref != "c2" || got.Product != "alpha" {
-		t.Errorf("issue 应为 override_undeclared/Ref=c2/Product=alpha，实际 %+v", got)
+	if got.Kind != IssueOverrideUndeclared || got.Ref != "t.c2" || got.Product != "alpha" {
+		t.Errorf("issue 应为 override_undeclared/Ref=t.c2/Product=alpha，实际 %+v", got)
 	}
 	if !strings.Contains(got.Message, "文件里没有该条目") {
 		t.Errorf("issue 文案应说明文件里没有该条目，实际 %q", got.Message)
@@ -259,20 +259,20 @@ func TestMergeCapabilityOverrides_DeclaredButAbsent(t *testing.T) {
 // GrantedBy/Grants 去空格后比较。
 func TestCapabilityContentEqual(t *testing.T) {
 	a := Capability{
-		ID:        "c1",
+		ID:        "t.c1",
 		Name:      "基线能力",
 		Category:  "web",
 		Scopes:    []string{"web", "db"},
-		Implies:   []string{"c2", "c3"},
+		Implies:   []string{"t.c2", "c3"},
 		GrantedBy: "tech.x",
 		Grants:    "c9",
 	}
 	same := Capability{
-		ID:        "c1",
+		ID:        "t.c1",
 		Name:      "基线能力",
 		Category:  "web",
 		Scopes:    []string{"db", "web"},
-		Implies:   []string{"c3", "c2"},
+		Implies:   []string{"c3", "t.c2"},
 		GrantedBy: "  tech.x ",
 		Grants:    " c9\n",
 	}
@@ -281,15 +281,15 @@ func TestCapabilityContentEqual(t *testing.T) {
 	}
 
 	changed := []Capability{
-		{ID: "c1", Name: "另一个名字", Category: "web", Scopes: []string{"web", "db"}, Implies: []string{"c2", "c3"}, GrantedBy: "tech.x", Grants: "c9"},
-		{ID: "c1", Name: "基线能力", Category: "net", Scopes: []string{"web", "db"}, Implies: []string{"c2", "c3"}, GrantedBy: "tech.x", Grants: "c9"},
-		{ID: "c1", Name: "基线能力", Category: "web", Scopes: []string{"web"}, Implies: []string{"c2", "c3"}, GrantedBy: "tech.x", Grants: "c9"},
-		{ID: "c1", Name: "基线能力", Category: "web", Scopes: []string{"web", "db"}, Implies: []string{"c2"}, GrantedBy: "tech.x", Grants: "c9"},
-		{ID: "c1", Name: "基线能力", Category: "web", Scopes: []string{"web", "db"}, Implies: []string{"c2", "c3"}, GrantedBy: "tech.y", Grants: "c9"},
-		{ID: "c1", Name: "基线能力", Category: "web", Scopes: []string{"web", "db"}, Implies: []string{"c2", "c3"}, GrantedBy: "tech.x", Grants: "c8"},
-		{ID: "c1", Name: "基线能力", Category: "web", Scopes: []string{"web", "db"}, Implies: []string{"c2", "c3"}, GrantedBy: "tech.x", Grants: "c9", Negative: true},
-		{ID: "c1", Name: "基线能力", Category: "web", Scopes: []string{"web", "db"}, Implies: []string{"c2", "c3"}, GrantedBy: "tech.x", Grants: "c9", Deprecated: true},
-		{ID: "c2", Name: "基线能力", Category: "web", Scopes: []string{"web", "db"}, Implies: []string{"c2", "c3"}, GrantedBy: "tech.x", Grants: "c9"},
+		{ID: "t.c1", Name: "另一个名字", Category: "web", Scopes: []string{"web", "db"}, Implies: []string{"t.c2", "c3"}, GrantedBy: "tech.x", Grants: "c9"},
+		{ID: "t.c1", Name: "基线能力", Category: "net", Scopes: []string{"web", "db"}, Implies: []string{"t.c2", "c3"}, GrantedBy: "tech.x", Grants: "c9"},
+		{ID: "t.c1", Name: "基线能力", Category: "web", Scopes: []string{"web"}, Implies: []string{"t.c2", "c3"}, GrantedBy: "tech.x", Grants: "c9"},
+		{ID: "t.c1", Name: "基线能力", Category: "web", Scopes: []string{"web", "db"}, Implies: []string{"t.c2"}, GrantedBy: "tech.x", Grants: "c9"},
+		{ID: "t.c1", Name: "基线能力", Category: "web", Scopes: []string{"web", "db"}, Implies: []string{"t.c2", "c3"}, GrantedBy: "tech.y", Grants: "c9"},
+		{ID: "t.c1", Name: "基线能力", Category: "web", Scopes: []string{"web", "db"}, Implies: []string{"t.c2", "c3"}, GrantedBy: "tech.x", Grants: "c8"},
+		{ID: "t.c1", Name: "基线能力", Category: "web", Scopes: []string{"web", "db"}, Implies: []string{"t.c2", "c3"}, GrantedBy: "tech.x", Grants: "c9", Negative: true},
+		{ID: "t.c1", Name: "基线能力", Category: "web", Scopes: []string{"web", "db"}, Implies: []string{"t.c2", "c3"}, GrantedBy: "tech.x", Grants: "c9", Deprecated: true},
+		{ID: "t.c2", Name: "基线能力", Category: "web", Scopes: []string{"web", "db"}, Implies: []string{"t.c2", "c3"}, GrantedBy: "tech.x", Grants: "c9"},
 	}
 	for i, b := range changed {
 		if capabilityContentEqual(a, b) {
@@ -319,10 +319,109 @@ func TestLoadInitializesOverrideMaps(t *testing.T) {
 	if _, exists := p.ProductCapabilities["alpha"]; exists {
 		t.Error("没有覆盖文件的产品不应在 ProductCapabilities 里出现键")
 	}
-	if c, found := p.CapabilityFor("alpha", "c1"); !found || c.Name != "基线能力" {
+	if c, found := p.CapabilityFor("alpha", "t.c1"); !found || c.Name != "基线能力" {
 		t.Errorf("CapabilityFor 应回落到基线，实际 %+v found=%v", c, found)
 	}
 	if _, found := p.CapabilityFor("alpha", "nope"); found {
 		t.Error("未知能力 id 不应查到")
+	}
+}
+
+// TestCapabilityOverrideProblemsAreLoud 守住 F9：加载器对产品覆盖文件里的
+// 「空 id / 同一文件里重复 id / id 形状非法」三种形状是静默容忍的（丢条、
+// 后者胜、照收），而校验器（validate.py）对三种都是硬错。这里要求 Go 侧
+// 至少说出来：每种都产出一条 override_malformed issue。
+//
+// 同时钉住"不改合并结果"：这些 issue 不是 fatal，产品照样加载，既有语义
+// （空 id 忽略、重复 id 后者胜）保持不变——改结果会改掉活包的词表。
+func TestCapabilityOverrideProblemsAreLoud(t *testing.T) {
+	root := baseSignalPack(t)
+	writeSignalProducts(t, root, "alpha")
+	writeFile(t, filepath.Join(root, "alpha", "capabilities.yaml"), `version: 1
+capabilities:
+  - name: 没有 id 的条目
+    scopes: [web]
+  - id: t.dup
+    name: 第一次
+    scopes: [web]
+  - id: t.dup
+    name: 第二次
+    scopes: [web]
+  - id: BadId
+    name: 形状非法
+    scopes: [web]
+`)
+
+	p, err := Load(root)
+	if err != nil {
+		t.Fatalf("加载失败: %v", err)
+	}
+
+	var got []string
+	for _, is := range p.Issues {
+		if is.Kind != IssueOverrideMalformed {
+			t.Errorf("不该有其它类别 issue，实际 %+v", is)
+			continue
+		}
+		if is.Product != "alpha" {
+			t.Errorf("issue 应记在 alpha 上，实际 %+v", is)
+		}
+		got = append(got, is.Ref)
+	}
+	want := []string{"capabilities[0]", "t.dup", "BadId"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("结构 issue 的 Ref 应为 %v，实际 %v（全部 issue: %+v）", want, got, p.Issues)
+	}
+
+	// 不改合并结果：alpha 照样在包里，重复 id 仍然是后者胜。
+	if skipped := p.skippedProducts(); len(skipped) != 0 {
+		t.Errorf("结构 issue 不该让产品作废，实际跳过 %v", skipped)
+	}
+	eff, ok := p.ProductCapabilities["alpha"]
+	if !ok {
+		t.Fatal("alpha 的有效词表应存在")
+	}
+	if c, ok := eff["t.dup"]; !ok || c.Name != "第二次" {
+		t.Errorf("重复 id 仍是后者胜（既有语义），实际 %+v", c)
+	}
+	if _, ok := eff["BadId"]; !ok {
+		t.Error("形状非法的条目仍按既有语义进词表（只报告不丢弃）")
+	}
+	if _, ok := eff[""]; ok {
+		t.Error("空 id 条目仍按既有语义被忽略")
+	}
+}
+
+// TestCheckCapabilityOverrideContentMatchesLoader 守住"写回接口与加载期同一把
+// 尺子"：同一个函数判定，内容级检查与 Load 产出的结构 issue 必须一一对应。
+func TestCheckCapabilityOverrideContentMatchesLoader(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		want    int
+	}{
+		{"合法", "version: 1\ncapabilities:\n  - id: t.ok\n    name: ok\n    scopes: [web]\n", 0},
+		{"空 id", "version: 1\ncapabilities:\n  - name: 没有 id\n    scopes: [web]\n", 1},
+		{"重复 id", "version: 1\ncapabilities:\n  - id: t.d\n    name: a\n  - id: t.d\n    name: b\n", 1},
+		{"形状非法", "version: 1\ncapabilities:\n  - id: BadId\n    name: x\n", 1},
+		{"没有 capabilities 段", "version: 1\noverrides: []\n", 0},
+	}
+	for _, c := range cases {
+		issues, err := CheckCapabilityOverrideContent("alpha", c.content)
+		if err != nil {
+			t.Fatalf("%s: 解析失败: %v", c.name, err)
+		}
+		if len(issues) != c.want {
+			t.Errorf("%s: issue 数 = %d, want %d (%+v)", c.name, len(issues), c.want, issues)
+		}
+		for _, is := range issues {
+			if is.Kind != IssueOverrideMalformed || is.Product != "alpha" || is.Message == "" {
+				t.Errorf("%s: issue 形状不对: %+v", c.name, is)
+			}
+		}
+	}
+
+	if _, err := CheckCapabilityOverrideContent("alpha", "capabilities: ["); err == nil {
+		t.Error("坏 YAML 应报错（写回接口据此回 400）")
 	}
 }

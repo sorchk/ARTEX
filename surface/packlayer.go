@@ -50,6 +50,13 @@ const (
 	IssueSignalOverrideRejected = "signal_override_rejected"
 	// IssueProductLoadFailed 表示该产品包加载失败，已被整体跳过。
 	IssueProductLoadFailed = "product_load_failed"
+	// IssueOverrideMalformed 表示产品覆盖文件本身有结构问题（空 id 条目、
+	// 同一文件里重复的 id、id 形状非法）。
+	//
+	// 刻意**不是** fatal：这三种情况的合并结果是既有的、写明的语义（空 id
+	// 忽略、重复 id 后者胜），改成整包跳过会改掉活包的词表；这里只要求它
+	// "说出来"——校验器对这三种都是硬错，作者不该在 Go 侧看到一片安静。
+	IssueOverrideMalformed = "override_malformed"
 )
 
 // PackIssue 是一次加载中被跳过/降级的地方。它是页面标红的依据：坏产品不再

@@ -14,13 +14,13 @@ import (
 // 编译结果是私有字段，只比对 Match / NamePatterns 是看不出正则还是旧的。
 // 所以断言一律走运行时入口（p.ProductMatch、signalHit）。
 
-// baseSignalPack 写一个分层包的根层基线：能力 c1、tech alpha/beta 各一条、
-// 信号 s1 授予 c1。
+// baseSignalPack 写一个分层包的根层基线：能力 t.c1、tech alpha/beta 各一条、
+// 信号 s1 授予 t.c1。
 func baseSignalPack(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, "capabilities.yaml"),
-		"version: 1\ncapabilities:\n  - id: c1\n    name: 基线能力\n    scopes: [web]\n")
+		"version: 1\ncapabilities:\n  - id: t.c1\n    name: 基线能力\n    scopes: [web]\n")
 	writeFile(t, filepath.Join(root, "signals.yaml"), `version: 1
 techs:
   - product: alpha
@@ -29,7 +29,7 @@ techs:
     name_patterns: ['beta-baseline']
 caps:
   - id: s1
-    cap: c1
+    cap: t.c1
     scope: web
     match: 'baseline-match'
     exclude: 'not-found'
@@ -74,7 +74,7 @@ techs:
     name_patterns: ['alpha-baseline']
 caps:
   - id: s1
-    cap: c1
+    cap: t.c1
     scope: web
     match: 'baseline-match'
     exclude: 'not-found'
@@ -235,7 +235,7 @@ func TestSignalOverrideRejectedByDefault(t *testing.T) {
 		writeFile(t, filepath.Join(root, "alpha", "signals.yaml"), `version: 1
 caps:
   - id: s1
-    cap: c1
+    cap: t.c1
     scope: web
     match: 'alpha-match'
     exclude: 'not-found'
@@ -278,7 +278,7 @@ overrides:
     reason: 想适配 alpha 的事实文案
 caps:
   - id: s1
-    cap: c1
+    cap: t.c1
     scope: web
     match: 'alpha-match'
     exclude: 'not-found'
@@ -324,7 +324,7 @@ overrides:
     allow_cross_product: true
 caps:
   - id: s1
-    cap: c1
+    cap: t.c1
     scope: web
     match: 'alpha-match'
     exclude: 'not-found'
@@ -353,7 +353,7 @@ caps:
 		writeFile(t, filepath.Join(root, "alpha", "signals.yaml"), `version: 1
 caps:
   - id: alpha-extra-sig
-    cap: c1
+    cap: t.c1
     scope: web
     match: 'alpha-match'
     exclude: 'not-found'
@@ -379,11 +379,11 @@ func TestSignalOverrideAllowedForPrivateCapability(t *testing.T) {
 	root := baseSignalPack(t)
 	writeSignalProducts(t, root, "alpha", "beta")
 	writeFile(t, filepath.Join(root, "alpha", "capabilities.yaml"),
-		"version: 1\ncapabilities:\n  - id: p1\n    name: alpha 私有能力\n    scopes: [web]\n")
+		"version: 1\ncapabilities:\n  - id: t.p1\n    name: alpha 私有能力\n    scopes: [web]\n")
 	writeFile(t, filepath.Join(root, "alpha", "signals.yaml"), `version: 1
 caps:
   - id: alpha-private-sig
-    cap: p1
+    cap: t.p1
     scope: web
     match: 'alpha-private-marker'
     exclude: 'not-found'
@@ -404,7 +404,7 @@ caps:
 		t.Fatalf("信号规则应为 2 条（基线 1 + 追加 1），实际 %d 条: %+v", len(p.Signals), p.Signals)
 	}
 	added := p.Signals[1]
-	if added.ID != "alpha-private-sig" || added.Cap != "p1" {
+	if added.ID != "alpha-private-sig" || added.Cap != "t.p1" {
 		t.Fatalf("产品私有 signal 应追加在末尾，实际 %+v", added)
 	}
 	if _, ok := signalHit(added, "观察到 alpha-private-marker"); !ok {
@@ -432,7 +432,7 @@ overrides:
     allow_cross_product: true
 caps:
   - id: s1
-    cap: c1
+    cap: t.c1
     scope: web
     match: 'alpha-match'
     exclude: 'not-found'
@@ -470,18 +470,18 @@ caps:
 // **新增**的 signal。
 //
 // 基线 signal 被所有产品消费——判定侧对全体事实跑同一套规则，命中就授予那个
-// cap，与事实属于哪个产品无关。所以把基线的 s1 从「授予 c1」改成「授予本产品
-// 私有能力 p1」，等于让所有产品的 c1 判定静默失效，只是没人报错：改动的痕迹
+// cap，与事实属于哪个产品无关。所以把基线的 s1 从「授予 t.c1」改成「授予本产品
+// 私有能力 t.p1」，等于让所有产品的 t.c1 判定静默失效，只是没人报错：改动的痕迹
 // 只出现在声明方的目录里，现象却出现在别人的判定结果里。基线 signal 因此只能
 // 走条件 ② 显式背书。
 func TestSignalOverrideBaselinePrivateCapNeedsAck(t *testing.T) {
-	// alphaPrivateCap 给 alpha 加一条基线没有的能力 p1。
-	alphaPrivateCap := "version: 1\ncapabilities:\n  - id: p1\n    name: alpha 私有能力\n    scopes: [web]\n"
-	// hijackS1 把基线的 s1 改成授予 p1（match 保持不变，只换 cap）。
+	// alphaPrivateCap 给 alpha 加一条基线没有的能力 t.p1。
+	alphaPrivateCap := "version: 1\ncapabilities:\n  - id: t.p1\n    name: alpha 私有能力\n    scopes: [web]\n"
+	// hijackS1 把基线的 s1 改成授予 t.p1（match 保持不变，只换 cap）。
 	hijackS1 := `version: 1
 caps:
   - id: s1
-    cap: p1
+    cap: t.p1
     scope: web
     match: 'baseline-match'
     exclude: 'not-found'
@@ -508,10 +508,10 @@ caps:
 		if !p.skippedProducts()["alpha"] {
 			t.Error("被拒的产品包应整体作废")
 		}
-		// 别人（beta）的判定必须原封不动：s1 仍然授予基线的 c1。
+		// 别人（beta）的判定必须原封不动：s1 仍然授予基线的 t.c1。
 		s1, ok := signalByID(p, "s1")
-		if !ok || s1.Cap != "c1" {
-			t.Errorf("被拒的改动不该生效，s1 应仍授予 c1，实际 %+v", s1)
+		if !ok || s1.Cap != "t.c1" {
+			t.Errorf("被拒的改动不该生效，s1 应仍授予 t.c1，实际 %+v", s1)
 		}
 		if want := []string{"beta"}; !reflect.DeepEqual(entryProducts(p), want) {
 			t.Errorf("应只剩 beta 的利用面 %v，实际 %v", want, entryProducts(p))
@@ -525,11 +525,11 @@ caps:
 		writeFile(t, filepath.Join(root, "alpha", "signals.yaml"), `version: 1
 overrides:
   - id: s1
-    reason: s1 要改成授予 alpha 的 p1，已知会让所有产品不再从这条规则拿到 c1
+    reason: s1 要改成授予 alpha 的 t.p1，已知会让所有产品不再从这条规则拿到 t.c1
     allow_cross_product: true
 caps:
   - id: s1
-    cap: p1
+    cap: t.p1
     scope: web
     match: 'baseline-match'
     exclude: 'not-found'
@@ -544,7 +544,7 @@ caps:
 			t.Errorf("显式背书后不该有 issue，实际 %+v", p.Issues)
 		}
 		s1, ok := signalByID(p, "s1")
-		if !ok || s1.Cap != "p1" {
+		if !ok || s1.Cap != "t.p1" {
 			t.Fatalf("显式背书后覆盖应生效，实际 %+v", s1)
 		}
 		if want := []string{"alpha"}; !reflect.DeepEqual(p.OverriddenSignals["s1"], want) {
@@ -588,25 +588,25 @@ func TestTechOverrideGrantsGate(t *testing.T) {
 	t.Run("授予别的产品覆盖过的能力被拒", func(t *testing.T) {
 		root := baseSignalPack(t)
 		writeSignalProducts(t, root, "alpha", "beta")
-		// beta 把基线的 c1 改成自己的口径（阶段 3 放行：当时没有任何 entry / tech
-		// 引用 c1，影响面里没有 alpha）。
+		// beta 把基线的 t.c1 改成自己的口径（阶段 3 放行：当时没有任何 entry / tech
+		// 引用 t.c1，影响面里没有 alpha）。
 		writeFile(t, filepath.Join(root, "beta", "capabilities.yaml"), `version: 1
 overrides:
-  - id: c1
-    reason: beta 需要自己的 c1 口径
+  - id: t.c1
+    reason: beta 需要自己的 t.c1 口径
 capabilities:
-  - id: c1
-    name: c1 的 beta 口径
+  - id: t.c1
+    name: t.c1 的 beta 口径
     scopes: [web]
 `)
-		// alpha 的 tech 覆盖开始授予 c1：它的判定从此依赖 beta 覆盖过的能力，
+		// alpha 的 tech 覆盖开始授予 t.c1：它的判定从此依赖 beta 覆盖过的能力，
 		// 而阶段 3 算影响面时这条 grant 还不存在。
 		writeFile(t, filepath.Join(root, "alpha", "signals.yaml"), `version: 1
 techs:
   - product: alpha
     name_patterns: ['alpha-override']
     grants:
-      - cap: c1
+      - cap: t.c1
         scope: web
 `)
 
@@ -619,8 +619,8 @@ techs:
 		if len(issues) != 1 {
 			t.Fatalf("tech 覆盖授予别人覆盖过的能力应被拒，实际 issue: %+v", p.Issues)
 		}
-		if issues[0].Product != "alpha" || issues[0].Ref != "c1" {
-			t.Errorf("issue 应记在 alpha 授予的 c1 上，实际 %+v", issues[0])
+		if issues[0].Product != "alpha" || issues[0].Ref != "t.c1" {
+			t.Errorf("issue 应记在 alpha 授予的 t.c1 上，实际 %+v", issues[0])
 		}
 		if !strings.Contains(issues[0].Message, "beta") {
 			t.Errorf("issue 文案应点出覆盖方 beta，实际 %q", issues[0].Message)
@@ -643,13 +643,13 @@ techs:
 		root := baseSignalPack(t)
 		writeSignalProducts(t, root, "alpha", "beta")
 		writeFile(t, filepath.Join(root, "beta", "capabilities.yaml"),
-			"version: 1\ncapabilities:\n  - id: p2\n    name: beta 私有能力\n    scopes: [web]\n")
+			"version: 1\ncapabilities:\n  - id: t.p2\n    name: beta 私有能力\n    scopes: [web]\n")
 		writeFile(t, filepath.Join(root, "alpha", "signals.yaml"), `version: 1
 techs:
   - product: alpha
     name_patterns: ['alpha-override']
     grants:
-      - cap: p2
+      - cap: t.p2
         scope: web
 `)
 
@@ -662,8 +662,8 @@ techs:
 		if len(issues) != 1 {
 			t.Fatalf("tech 覆盖不能引用别人的私有能力，实际 issue: %+v", p.Issues)
 		}
-		if issues[0].Product != "alpha" || issues[0].Ref != "p2" {
-			t.Errorf("issue 应记在 alpha 授予的 p2 上，实际 %+v", issues[0])
+		if issues[0].Product != "alpha" || issues[0].Ref != "t.p2" {
+			t.Errorf("issue 应记在 alpha 授予的 t.p2 上，实际 %+v", issues[0])
 		}
 		if !strings.Contains(issues[0].Message, "beta") {
 			t.Errorf("issue 文案应点出私有能力属主 beta，实际 %q", issues[0].Message)
@@ -673,8 +673,8 @@ techs:
 		}
 	})
 
-	// 只有「新增」的 grant 才是阶段 3 没看见的部分。基线 tech 本来就授予 c1 时，
-	// 这条耦合影响面门禁早就算过了（它读的就是 p.Techs）：beta 的 c1 覆盖要么因为
+	// 只有「新增」的 grant 才是阶段 3 没看见的部分。基线 tech 本来就授予 t.c1 时，
+	// 这条耦合影响面门禁早就算过了（它读的就是 p.Techs）：beta 的 t.c1 覆盖要么因为
 	// 波及 alpha 而被拒，要么带着背书通过。此时 alpha 只是顺手改一下指纹正则、
 	// 沿用原有 grant，不该被同一件事再罚一次。
 	t.Run("沿用基线既有 grant 不算新增耦合", func(t *testing.T) {
@@ -684,13 +684,13 @@ techs:
   - product: alpha
     name_patterns: ['alpha-baseline']
     grants:
-      - cap: c1
+      - cap: t.c1
         scope: web
   - product: beta
     name_patterns: ['beta-baseline']
 caps:
   - id: s1
-    cap: c1
+    cap: t.c1
     scope: web
     match: 'baseline-match'
     exclude: 'not-found'
@@ -698,12 +698,12 @@ caps:
 		writeSignalProducts(t, root, "alpha", "beta")
 		writeFile(t, filepath.Join(root, "beta", "capabilities.yaml"), `version: 1
 overrides:
-  - id: c1
-    reason: beta 需要自己的 c1 口径，已知 alpha 的 tech 也授予它
+  - id: t.c1
+    reason: beta 需要自己的 t.c1 口径，已知 alpha 的 tech 也授予它
     allow_cross_product: true
 capabilities:
-  - id: c1
-    name: c1 的 beta 口径
+  - id: t.c1
+    name: t.c1 的 beta 口径
     scopes: [web]
 `)
 		writeFile(t, filepath.Join(root, "alpha", "signals.yaml"), `version: 1
@@ -711,7 +711,7 @@ techs:
   - product: alpha
     name_patterns: ['alpha-override']
     grants:
-      - cap: c1
+      - cap: t.c1
         scope: web
 `)
 
@@ -733,13 +733,13 @@ techs:
 		root := baseSignalPack(t)
 		writeSignalProducts(t, root, "alpha", "beta")
 		writeFile(t, filepath.Join(root, "alpha", "capabilities.yaml"),
-			"version: 1\ncapabilities:\n  - id: p1\n    name: alpha 私有能力\n    scopes: [web]\n")
+			"version: 1\ncapabilities:\n  - id: t.p1\n    name: alpha 私有能力\n    scopes: [web]\n")
 		writeFile(t, filepath.Join(root, "alpha", "signals.yaml"), `version: 1
 techs:
   - product: alpha
     name_patterns: ['alpha-override']
     grants:
-      - cap: p1
+      - cap: t.p1
         scope: web
 `)
 
@@ -758,7 +758,7 @@ techs:
 		if !ok {
 			t.Fatal("alpha 的 tech 应存在")
 		}
-		if len(tech.Grants) != 1 || tech.Grants[0].Cap != "p1" {
+		if len(tech.Grants) != 1 || tech.Grants[0].Cap != "t.p1" {
 			t.Errorf("tech 覆盖应生效并带上 grant，实际 %+v", tech.Grants)
 		}
 	})
@@ -781,7 +781,7 @@ techs:
     name_patterns: ['beta-baseline']
 caps:
   - id: s1
-    cap: c1
+    cap: t.c1
     scope: web
     match: 'baseline-match'
     exclude: 'not-found'

@@ -11,12 +11,12 @@ import (
 // 手工拼 Pack 反而绕过了真正要验证的接线（loadLayered → applyProductVocabularies
 // → 摘掉被跳过的包）。
 
-// baseImpactPack 写一个分层包的根层基线：只有能力 c1，信号表为空。
+// baseImpactPack 写一个分层包的根层基线：只有能力 t.c1，信号表为空。
 func baseImpactPack(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, "capabilities.yaml"),
-		"version: 1\ncapabilities:\n  - id: c1\n    name: 基线能力\n    scopes: [web]\n")
+		"version: 1\ncapabilities:\n  - id: t.c1\n    name: 基线能力\n    scopes: [web]\n")
 	writeFile(t, filepath.Join(root, "signals.yaml"), "version: 1\ntechs: []\ncaps: []\n")
 	return root
 }
@@ -36,14 +36,14 @@ func requiresAllOf(capID string) string {
 	return "    requires:\n      all_of:\n        - {cap: " + capID + ", scope: web}\n"
 }
 
-// overrideC1 生成一份覆盖基线能力 c1 的文件；name 决定它与基线不同，从而
+// overrideC1 生成一份覆盖基线能力 t.c1 的文件；name 决定它与基线不同，从而
 // 构成一次真正的覆盖。ack=true 时覆盖头显式背书跨产品影响。
 func overrideC1(name string, ack bool) string {
-	head := "version: 1\noverrides:\n  - id: c1\n    reason: 产品需要调整 c1 的口径\n"
+	head := "version: 1\noverrides:\n  - id: t.c1\n    reason: 产品需要调整 t.c1 的口径\n"
 	if ack {
 		head += "    allow_cross_product: true\n"
 	}
-	return head + "capabilities:\n  - id: c1\n    name: " + name + "\n    scopes: [web, db]\n"
+	return head + "capabilities:\n  - id: t.c1\n    name: " + name + "\n    scopes: [web, db]\n"
 }
 
 // issuesOfKind 摘出某一类 issue，便于断言条数与内容。
@@ -74,8 +74,8 @@ func TestCrossProductOverrideConflict(t *testing.T) {
 	for _, product := range []string{"alpha", "beta", "gamma"} {
 		writeImpactProduct(t, root, product, "")
 	}
-	writeFile(t, filepath.Join(root, "alpha", "capabilities.yaml"), overrideC1("alpha 版 c1", true))
-	writeFile(t, filepath.Join(root, "beta", "capabilities.yaml"), overrideC1("beta 版 c1", true))
+	writeFile(t, filepath.Join(root, "alpha", "capabilities.yaml"), overrideC1("alpha 版 t.c1", true))
+	writeFile(t, filepath.Join(root, "beta", "capabilities.yaml"), overrideC1("beta 版 t.c1", true))
 
 	p, err := Load(root)
 	if err != nil {
@@ -99,7 +99,7 @@ func TestCrossProductOverrideConflict(t *testing.T) {
 		t.Errorf("冲突 issue 应分别记在两个产品上 %v，实际 %v", want, gotProducts)
 	}
 	for _, is := range conflicts {
-		if is.Ref != "c1" {
+		if is.Ref != "t.c1" {
 			t.Errorf("冲突 issue 的 Ref 应为被覆盖的能力 id，实际 %q", is.Ref)
 		}
 	}
@@ -119,8 +119,8 @@ func TestOverrideWithCrossProductImpactNeedsExplicitAck(t *testing.T) {
 	t.Run("跨产品影响未背书时跳过声明方", func(t *testing.T) {
 		root := baseImpactPack(t)
 		writeImpactProduct(t, root, "alpha", "")
-		writeImpactProduct(t, root, "beta", requiresAllOf("c1"))
-		writeFile(t, filepath.Join(root, "alpha", "capabilities.yaml"), overrideC1("alpha 版 c1", false))
+		writeImpactProduct(t, root, "beta", requiresAllOf("t.c1"))
+		writeFile(t, filepath.Join(root, "alpha", "capabilities.yaml"), overrideC1("alpha 版 t.c1", false))
 
 		p, err := Load(root)
 		if err != nil {
@@ -139,8 +139,8 @@ func TestOverrideWithCrossProductImpactNeedsExplicitAck(t *testing.T) {
 		if len(impacts) != 1 {
 			t.Fatalf("应有 1 条 override_impact，实际 %d 条: %+v", len(impacts), impacts)
 		}
-		if impacts[0].Product != "alpha" || impacts[0].Ref != "c1" {
-			t.Errorf("issue 应记在 alpha 的 c1 上，实际 %+v", impacts[0])
+		if impacts[0].Product != "alpha" || impacts[0].Ref != "t.c1" {
+			t.Errorf("issue 应记在 alpha 的 t.c1 上，实际 %+v", impacts[0])
 		}
 		if !strings.Contains(impacts[0].Message, "beta") {
 			t.Errorf("issue 文案应点名受影响的产品 beta，实际 %q", impacts[0].Message)
@@ -160,8 +160,8 @@ func TestOverrideWithCrossProductImpactNeedsExplicitAck(t *testing.T) {
 	t.Run("显式背书后放行", func(t *testing.T) {
 		root := baseImpactPack(t)
 		writeImpactProduct(t, root, "alpha", "")
-		writeImpactProduct(t, root, "beta", requiresAllOf("c1"))
-		writeFile(t, filepath.Join(root, "alpha", "capabilities.yaml"), overrideC1("alpha 版 c1", true))
+		writeImpactProduct(t, root, "beta", requiresAllOf("t.c1"))
+		writeFile(t, filepath.Join(root, "alpha", "capabilities.yaml"), overrideC1("alpha 版 t.c1", true))
 
 		p, err := Load(root)
 		if err != nil {
@@ -174,13 +174,13 @@ func TestOverrideWithCrossProductImpactNeedsExplicitAck(t *testing.T) {
 		if len(issuesOfKind(p, IssueOverrideImpact)) != 0 {
 			t.Errorf("显式背书后不应有 override_impact，实际 %+v", p.Issues)
 		}
-		if want := []string{"alpha"}; !reflect.DeepEqual(p.Overridden["c1"], want) {
-			t.Errorf("Overridden[\"c1\"] 应为 %v，实际 %v", want, p.Overridden["c1"])
+		if want := []string{"alpha"}; !reflect.DeepEqual(p.Overridden["t.c1"], want) {
+			t.Errorf("Overridden[\"t.c1\"] 应为 %v，实际 %v", want, p.Overridden["t.c1"])
 		}
 		if want := []string{"alpha", "beta"}; !reflect.DeepEqual(entryProducts(p), want) {
 			t.Errorf("两个产品的利用面都应留在包里 %v，实际 %v", want, entryProducts(p))
 		}
-		if c, found := p.CapabilityFor("alpha", "c1"); !found || c.Name != "alpha 版 c1" {
+		if c, found := p.CapabilityFor("alpha", "t.c1"); !found || c.Name != "alpha 版 t.c1" {
 			t.Errorf("alpha 的有效表应生效，实际 %+v found=%v", c, found)
 		}
 	})
@@ -191,9 +191,9 @@ func TestOverrideWithCrossProductImpactNeedsExplicitAck(t *testing.T) {
 func TestPrivateCapabilitySharedByOtherProduct(t *testing.T) {
 	root := baseImpactPack(t)
 	writeImpactProduct(t, root, "alpha", "")
-	writeImpactProduct(t, root, "beta", requiresAllOf("p1"))
+	writeImpactProduct(t, root, "beta", requiresAllOf("t.p1"))
 	writeFile(t, filepath.Join(root, "alpha", "capabilities.yaml"),
-		"version: 1\ncapabilities:\n  - id: p1\n    name: alpha 私有能力\n    scopes: [web]\n")
+		"version: 1\ncapabilities:\n  - id: t.p1\n    name: alpha 私有能力\n    scopes: [web]\n")
 
 	p, err := Load(root)
 	if err != nil {
@@ -212,8 +212,8 @@ func TestPrivateCapabilitySharedByOtherProduct(t *testing.T) {
 	if len(shared) != 1 {
 		t.Fatalf("应有 1 条 private_cap_shared，实际 %d 条: %+v", len(shared), shared)
 	}
-	if shared[0].Product != "beta" || shared[0].Ref != "p1" {
-		t.Errorf("issue 应记在引用方 beta 的 p1 上，实际 %+v", shared[0])
+	if shared[0].Product != "beta" || shared[0].Ref != "t.p1" {
+		t.Errorf("issue 应记在引用方 beta 的 t.p1 上，实际 %+v", shared[0])
 	}
 	if !strings.Contains(shared[0].Message, "alpha") {
 		t.Errorf("issue 文案应点名私有能力属主 alpha，实际 %q", shared[0].Message)
@@ -222,7 +222,7 @@ func TestPrivateCapabilitySharedByOtherProduct(t *testing.T) {
 	if want := []string{"alpha"}; !reflect.DeepEqual(entryProducts(p), want) {
 		t.Errorf("只剩 alpha 的利用面 %v，实际 %v", want, entryProducts(p))
 	}
-	if got, exists := p.ProductCapabilities["alpha"]["p1"]; !exists || got.Name != "alpha 私有能力" {
+	if got, exists := p.ProductCapabilities["alpha"]["t.p1"]; !exists || got.Name != "alpha 私有能力" {
 		t.Errorf("alpha 的私有能力应留在产品表里，实际 %+v exists=%v", got, exists)
 	}
 }
@@ -234,8 +234,8 @@ func TestIdenticalCrossProductOverrideIsNotConflict(t *testing.T) {
 	writeImpactProduct(t, root, "alpha", "")
 	writeImpactProduct(t, root, "beta", "")
 	writeImpactProduct(t, root, "gamma", "")
-	writeFile(t, filepath.Join(root, "alpha", "capabilities.yaml"), overrideC1("统一口径 c1", true))
-	writeFile(t, filepath.Join(root, "beta", "capabilities.yaml"), overrideC1("统一口径 c1", true))
+	writeFile(t, filepath.Join(root, "alpha", "capabilities.yaml"), overrideC1("统一口径 t.c1", true))
+	writeFile(t, filepath.Join(root, "beta", "capabilities.yaml"), overrideC1("统一口径 t.c1", true))
 
 	p, err := Load(root)
 	if err != nil {
@@ -248,8 +248,8 @@ func TestIdenticalCrossProductOverrideIsNotConflict(t *testing.T) {
 	if got := issuesOfKind(p, IssueOverrideCrossProduct); len(got) != 0 {
 		t.Errorf("内容一致不应报 override_cross_product，实际 %+v", got)
 	}
-	if want := []string{"alpha", "beta"}; !reflect.DeepEqual(p.Overridden["c1"], want) {
-		t.Errorf("Overridden[\"c1\"] 应为 %v，实际 %v", want, p.Overridden["c1"])
+	if want := []string{"alpha", "beta"}; !reflect.DeepEqual(p.Overridden["t.c1"], want) {
+		t.Errorf("Overridden[\"t.c1\"] 应为 %v，实际 %v", want, p.Overridden["t.c1"])
 	}
 	// 没有覆盖文件的产品不在 ProductCapabilities 里留键：读方一律回落基线表，
 	// 留一张与基线相同的拷贝只会让「谁真的覆盖过」这件事变模糊。
@@ -263,28 +263,28 @@ func TestIdenticalCrossProductOverrideIsNotConflict(t *testing.T) {
 func TestCapabilityImpactSetFollowsChains(t *testing.T) {
 	p := &Pack{
 		Capabilities: map[string]Capability{
-			// c2 蕴含 c1：拿到 c2 就等于拿到 c1，所以引用 c2 的产品同样受 c1 的
+			// t.c2 蕴含 t.c1：拿到 t.c2 就等于拿到 t.c1，所以引用 t.c2 的产品同样受 t.c1 的
 			// 覆盖影响——链式引用不能漏。
-			"c1": {ID: "c1", Scopes: []string{"web"}},
-			"c2": {ID: "c2", Scopes: []string{"web"}, Implies: []string{"c1"}},
+			"t.c1": {ID: "t.c1", Scopes: []string{"web"}},
+			"t.c2": {ID: "t.c2", Scopes: []string{"web"}, Implies: []string{"t.c1"}},
 		},
 		Techs: []Tech{
-			{Product: "delta", Grants: []Grant{{Cap: "c2", Scope: ScopeAsset}}},
+			{Product: "delta", Grants: []Grant{{Cap: "t.c2", Scope: ScopeAsset}}},
 		},
 		Entries: []Entry{
-			{Entry: "a1", Product: "alpha", Requires: Requires{AllOf: []Clause{{Cap: "c1"}}}},
-			{Entry: "b1", Product: "beta", Requires: Requires{AnyOf: [][]Clause{{{Cap: "c1"}}}}},
-			{Entry: "b2", Product: "beta", Requires: Requires{NoneOf: []Clause{{Cap: "c1"}}}},
-			{Entry: "c1e", Product: "alpha", Grants: []Grant{{Cap: "c1"}}},
-			{Entry: "g1", Product: "gamma", Grants: []Grant{{Cap: "c2"}}},
+			{Entry: "a1", Product: "alpha", Requires: Requires{AllOf: []Clause{{Cap: "t.c1"}}}},
+			{Entry: "b1", Product: "beta", Requires: Requires{AnyOf: [][]Clause{{{Cap: "t.c1"}}}}},
+			{Entry: "b2", Product: "beta", Requires: Requires{NoneOf: []Clause{{Cap: "t.c1"}}}},
+			{Entry: "c1e", Product: "alpha", Grants: []Grant{{Cap: "t.c1"}}},
+			{Entry: "g1", Product: "gamma", Grants: []Grant{{Cap: "t.c2"}}},
 			{Entry: "x1", Product: "epsilon", Requires: Requires{AllOf: []Clause{{Cap: "c9"}}}},
 		},
 	}
 	p.ProductCapabilities = map[string]map[string]Capability{}
 	p.Overridden = map[string][]string{}
 
-	if got, want := capabilityImpactSet(p, "c1"), []string{"alpha", "beta", "delta", "gamma"}; !reflect.DeepEqual(got, want) {
-		t.Errorf("c1 的影响面应为 %v，实际 %v", want, got)
+	if got, want := capabilityImpactSet(p, "t.c1"), []string{"alpha", "beta", "delta", "gamma"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("t.c1 的影响面应为 %v，实际 %v", want, got)
 	}
 	if got := capabilityImpactSet(p, "nobody-references-me"); len(got) != 0 {
 		t.Errorf("没人引用的能力影响面应为空，实际 %v", got)
@@ -297,16 +297,16 @@ func TestCapabilityImpactSetFollowsChains(t *testing.T) {
 func TestCapabilityImpactSetFollowsSignalGrants(t *testing.T) {
 	p := &Pack{
 		Capabilities: map[string]Capability{
-			"c1": {ID: "c1", Scopes: []string{"web"}},
-			// c3 的判定规则是 sig_chain，而 sig_chain 授予的是 c1：拿到 c3 的
-			// 前提是 c1 成立，所以改 c1 的口径会连带影响引用 c3 的产品。
+			"t.c1": {ID: "t.c1", Scopes: []string{"web"}},
+			// c3 的判定规则是 sig_chain，而 sig_chain 授予的是 t.c1：拿到 c3 的
+			// 前提是 t.c1 成立，所以改 t.c1 的口径会连带影响引用 c3 的产品。
 			"c3": {ID: "c3", GrantedBy: "目标对外的请求失败｜判定规则：sig_chain"},
 			// c4 只点名 sig_chain_extra：它是 sig_chain 的前缀扩展，不该被当成
 			// sig_chain 的引用，否则影响面会被无谓放大。
 			"c4": {ID: "c4", GrantedBy: "目标回连成功｜判定规则：sig_chain_extra"},
 		},
 		Signals: []Signal{
-			{ID: "sig_chain", Cap: "c1"},
+			{ID: "sig_chain", Cap: "t.c1"},
 			{ID: "sig_chain_extra", Cap: "c9"},
 		},
 		Entries: []Entry{
@@ -317,8 +317,8 @@ func TestCapabilityImpactSetFollowsSignalGrants(t *testing.T) {
 	p.ProductCapabilities = map[string]map[string]Capability{}
 	p.Overridden = map[string][]string{}
 
-	if got, want := capabilityImpactSet(p, "c1"), []string{"gamma"}; !reflect.DeepEqual(got, want) {
-		t.Errorf("c1 的影响面里应有引用 c3 的 gamma %v，实际 %v", want, got)
+	if got, want := capabilityImpactSet(p, "t.c1"), []string{"gamma"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("t.c1 的影响面里应有引用 c3 的 gamma %v，实际 %v", want, got)
 	}
 	if got, want := capabilityImpactSet(p, "c9"), []string{"zeta"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("c9 的影响面里应有引用 c4 的 zeta %v，实际 %v", want, got)
@@ -326,14 +326,14 @@ func TestCapabilityImpactSetFollowsSignalGrants(t *testing.T) {
 }
 
 // TestPrivateCapabilityDeclaredByTwoProducts 覆盖「自己也是声明方」的一侧：
-// alpha 与 beta 各自声明了同名私有能力 p1 并各自引用，这是各用各的、不算
-// 跨产品引用；只有没声明 p1 的 gamma 引用它才越界。
+// alpha 与 beta 各自声明了同名私有能力 t.p1 并各自引用，这是各用各的、不算
+// 跨产品引用；只有没声明 t.p1 的 gamma 引用它才越界。
 func TestPrivateCapabilityDeclaredByTwoProducts(t *testing.T) {
 	root := baseImpactPack(t)
-	writeImpactProduct(t, root, "alpha", requiresAllOf("p1"))
-	writeImpactProduct(t, root, "beta", requiresAllOf("p1"))
-	writeImpactProduct(t, root, "gamma", requiresAllOf("p1"))
-	privateP1 := "version: 1\ncapabilities:\n  - id: p1\n    name: 各自的私有能力\n    scopes: [web]\n"
+	writeImpactProduct(t, root, "alpha", requiresAllOf("t.p1"))
+	writeImpactProduct(t, root, "beta", requiresAllOf("t.p1"))
+	writeImpactProduct(t, root, "gamma", requiresAllOf("t.p1"))
+	privateP1 := "version: 1\ncapabilities:\n  - id: t.p1\n    name: 各自的私有能力\n    scopes: [web]\n"
 	writeFile(t, filepath.Join(root, "alpha", "capabilities.yaml"), privateP1)
 	writeFile(t, filepath.Join(root, "beta", "capabilities.yaml"), privateP1)
 
@@ -343,8 +343,8 @@ func TestPrivateCapabilityDeclaredByTwoProducts(t *testing.T) {
 	}
 
 	shared := issuesOfKind(p, IssuePrivateCapShared)
-	if len(shared) != 1 || shared[0].Product != "gamma" || shared[0].Ref != "p1" {
-		t.Fatalf("只应记 gamma 引用 p1 一条 private_cap_shared，实际 %+v", shared)
+	if len(shared) != 1 || shared[0].Product != "gamma" || shared[0].Ref != "t.p1" {
+		t.Fatalf("只应记 gamma 引用 t.p1 一条 private_cap_shared，实际 %+v", shared)
 	}
 	if !strings.Contains(shared[0].Message, "alpha") || !strings.Contains(shared[0].Message, "beta") {
 		t.Errorf("issue 文案应点名全部声明方，实际 %q", shared[0].Message)
