@@ -7,9 +7,11 @@ import { toast } from "sonner";
 import { useLiveTranslation } from "@/i18n/use-live-translation";
 import { api } from "@/lib/api";
 import { knowledgeError } from "@/lib/knowledge-error";
-import type { KnowledgeOverview, KnowledgePack } from "@/lib/types";
+import type { KnowledgeDraft, KnowledgeOverview, KnowledgePack } from "@/lib/types";
 
+import { DraftList } from "./_components/draft-list";
 import { GenerateDialog } from "./_components/generate-dialog";
+import { KnowledgeAuthorChat } from "./_components/knowledge-author-chat";
 import type { KnowledgeLoadError } from "./_components/knowledge-load-error";
 import { toLoadError } from "./_components/knowledge-load-error";
 import { KnowledgeView } from "./_components/knowledge-view";
@@ -49,6 +51,10 @@ export default function KnowledgePage() {
   // 列表行的「生成中」状态：生成动作已经搬进弹窗（pending 在弹窗内部），页面不再
   // 需要跟踪某一行的进度。留常量而不是 useState，稳定引用、不假装做了事。
   const generating: string | null = null;
+  // 草稿区（Task 6）：drafts 是 /knowledge/drafts 的列表，chatDraft 是会话抽屉里
+  // 正在看的那份草稿（null = 抽屉关着）。两个槽位排在最后，既有下标不变。
+  const [drafts, setDrafts] = React.useState<KnowledgeDraft[]>([]);
+  const [chatDraft, setChatDraft] = React.useState<KnowledgeDraft | null>(null);
 
   // toast 文案是**一次性**提示（不是渲染输出），它需要「此刻」的语言；而错误文案
   // 仍然在渲染期映射（见上面注释）。两者都要求 load 不去依赖 liveT 的**引用**：
@@ -61,8 +67,27 @@ export default function KnowledgePage() {
   React.useEffect(() => {
     liveTRef.current = liveT;
   });
-  const load = React.useCallback(() => {
+  // 返回值是**本次取到的草稿列表**：onCreated 需要它去把 product+conversationId
+  // 换回真实草稿对象（见下面 onCreated 的注释），这样不用多发一次请求。
+  const load = React.useCallback((): Promise<KnowledgeDraft[]> => {
     setLoading(true);
+
+    // 草稿列表也单独兜住：失败只 toast（并清空），不进整页 error —— 草稿是附带信息，
+    // 它挂了不该把统计卡和产品列表一起抹掉。
+    const draftsRequest = api
+      .knowledgeDrafts()
+      .then((rows) => {
+        // api.knowledgeDrafts() 已经把 null 归一化成数组，这里再兜一层防御。
+        const list = Array.isArray(rows) ? rows : [];
+        setDrafts(list);
+        return list;
+      })
+      .catch((e: unknown) => {
+        setDrafts([]);
+        const current = liveTRef.current;
+        toast.error(current("knowledge.drafts.loadFailed", { message: knowledgeError(e, current) }));
+        return [] as KnowledgeDraft[];
+      });
 
     // 列表单独兜住：失败只置 packsError + toast，不进整页 error。
     const packsRequest = api
@@ -92,13 +117,15 @@ export default function KnowledgePage() {
         setError(toLoadError(e));
       });
 
-    // 两条并行；等两边都落定再解除 loading，避免列表晚到时光闪半页。
-    // 两条请求各自已有 catch（不会 reject），所以 finally 的产物不需要再兜；
-    // 用 void 显式表示「这个 promise 的结局不参与本函数的返回」。
-    void Promise.all([overviewRequest, packsRequest]).finally(() => setLoading(false));
+    // 三条并行；等它们都落定再解除 loading，避免列表晚到时光闪半页。
+    // 三条请求各自已有 catch（不会 reject），所以 finally 的产物不需要再兜。
+    return Promise.all([overviewRequest, packsRequest, draftsRequest])
+      .finally(() => setLoading(false))
+      .then(([, , draftList]) => draftList);
   }, []);
   React.useEffect(() => {
-    load();
+    // 自动取数：结局由 load 内部的 catch 兜住，这里显式 void 表示不等待。
+    void load();
   }, [load]);
 
   return (
@@ -124,6 +151,24 @@ export default function KnowledgePage() {
           setGenerateOpen(true);
         }}
       />
+      <DraftList
+        drafts={drafts}
+        // 校验 / 采纳 / 丢弃都会改草稿状态（后端把 validated 降回 editing 也算），
+        // 所以统一重拉整页：概览里的缺口也可能随之变化。
+        onChanged={() => {
+          void load();
+        }}
+        onOpenChat={setChatDraft}
+      />
+      <KnowledgeAuthorChat
+        draft={chatDraft}
+        onOpenChange={(open) => {
+          if (!open) setChatDraft(null);
+        }}
+        onValidated={() => {
+          void load();
+        }}
+      />
       <PackDetailSheet
         product={detailProduct}
         onOpenChange={(open) => {
@@ -134,9 +179,16 @@ export default function KnowledgePage() {
         open={generateOpen}
         initialProduct={generateProduct}
         onOpenChange={setGenerateOpen}
-        // 本任务只刷新列表（草稿是否真被 agent 写出来，下一轮刷新才看得到）。
-        onCreated={() => {
-          load();
+        // onCreated 只给 product + conversationId，**没有 draft id**（Task 5 的接口）。
+        // 抽屉要的是真实草稿对象，所以刷新一次列表，再用
+        // `product === product && conversation_id === conversationId` 把它找回来。
+        // 找不到（草稿还没落库）= 不打开抽屉：绝不临时拼半个 KnowledgeDraft 去糊住。
+        onCreated={(product, conversationId) => {
+          void load().then((list) => {
+            const found = list.find((d) => d.product === product && d.conversation_id === conversationId);
+            if (found === undefined) return;
+            setChatDraft(found);
+          });
         }}
       />
     </>

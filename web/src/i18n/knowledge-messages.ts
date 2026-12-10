@@ -113,10 +113,7 @@ export const knowledgeMessages = {
   "knowledge.metrics.column.findings": ["平均漏洞数", "Avg findings"],
   // 对比数据取不到时**必须**说「取不到」，不能画一串 0：0 个漏判和「没取到」
   // 是两句完全不同的话，而后者几乎必然被读成前者。
-  "knowledge.metrics.comparisonFailed": [
-    "加载对比数据失败：{{message}}",
-    "Could not load the comparison: {{message}}",
-  ],
+  "knowledge.metrics.comparisonFailed": ["加载对比数据失败：{{message}}", "Could not load the comparison: {{message}}"],
   "knowledge.metrics.fillGap": ["带缺口生成知识包", "Generate from the gaps"],
   "knowledge.metrics.empty": ["还没有度量数据。", "No measurements yet."],
   // ---- 生成草稿弹窗（Task 5）----
@@ -143,5 +140,75 @@ export const knowledgeMessages = {
     "Invalid product name: lowercase letters, digits, . _ - only; it must not start with . _ -; at most 64 characters",
   ],
   // 新建会话的标题（Task 5 的生成流程先建 knowledge_author 会话，再建草稿）。
+  // ⚠️ 这里**只是会话标题**；聊天抽屉的标题是 knowledge.chat.drawerTitle（Task 6）。
   "knowledge.chat.title": ["生成 {{product}} 知识包", "Generate the {{product}} knowledge pack"],
+  // ---- 草稿列表、校验与采纳闭环（Task 6）----
+  // 后端没有 `discarded` 状态（丢弃是删行，见 db/schema.sql 的 CHECK 与
+  // server/knowledge_validate.go），所以这里只有三态。
+  "knowledge.drafts.title": ["草稿", "Drafts"],
+  "knowledge.drafts.empty": ["还没有草稿。", "No drafts yet."],
+  "knowledge.drafts.loadFailed": ["加载草稿列表失败：{{message}}", "Could not load the drafts: {{message}}"],
+  "knowledge.drafts.column.product": ["产品", "Product"],
+  "knowledge.drafts.column.status": ["状态", "Status"],
+  "knowledge.drafts.column.updated": ["更新时间", "Updated"],
+  "knowledge.drafts.column.actions": ["操作", "Actions"],
+  "knowledge.drafts.status.editing": ["编写中", "Drafting"],
+  "knowledge.drafts.status.validated": ["已校验", "Validated"],
+  "knowledge.drafts.status.adopted": ["已采纳", "Adopted"],
+  "knowledge.drafts.validate": ["校验", "Validate"],
+  "knowledge.drafts.adopt": ["采纳", "Adopt"],
+  "knowledge.drafts.discard": ["丢弃", "Discard"],
+  "knowledge.drafts.chat": ["会话", "Chat"],
+  // 「采纳」为什么点不动：后端的采纳要求 status === 'validated' **且**库里的报告
+  // ok=true（server/knowledge_validate.go），否则 409。只把按钮置灰而不解释，
+  // 用户会以为界面坏了。
+  "knowledge.drafts.adoptHint": [
+    "草稿必须先通过服务端校验才能采纳。",
+    "A draft must pass server-side validation before it can be adopted.",
+  ],
+  "knowledge.drafts.adoptConfirmTitle": ["采纳这份草稿？", "Adopt this draft?"],
+  "knowledge.drafts.adoptConfirmBody": [
+    "草稿会合并进产品目录，原目录会先备份。",
+    "The draft is merged into the product directory; the original is backed up first.",
+  ],
+  "knowledge.drafts.discardConfirmTitle": ["丢弃这份草稿？", "Discard this draft?"],
+  "knowledge.drafts.discardConfirmBody": ["草稿目录里的内容会被删除。", "The draft directory is deleted."],
+  "knowledge.drafts.validateOk": ["校验通过", "Validation passed"],
+  "knowledge.drafts.validateFailed": ["校验未通过：{{count}} 个错误", "Validation failed: {{count}} errors"],
+  // 单数变体：与 knowledge.packs.issueCount 同一惯例（基键 + _one + _other）。
+  "knowledge.drafts.validateFailed_one": ["校验未通过：{{count}} 个错误", "Validation failed: {{count}} error"],
+  "knowledge.drafts.validateFailed_other": ["校验未通过：{{count}} 个错误", "Validation failed: {{count}} errors"],
+  // 后端 res.OK = len(errors)==0 && exit_code==0 ⇒ **ok=false 且 errors 为空是可能的**
+  // （校验器非零退出却没产出错误行）。此时不能只显示「校验未通过：0 个错误」。
+  "knowledge.drafts.validateFailedNoDetail": [
+    "校验未通过（校验器没有给出具体错误）",
+    "Validation failed (the validator reported no details)",
+  ],
+  "knowledge.drafts.warnings": ["{{count}} 条警告", "{{count}} warnings"],
+  "knowledge.drafts.warnings_one": ["{{count}} 条警告", "{{count}} warning"],
+  "knowledge.drafts.warnings_other": ["{{count}} 条警告", "{{count}} warnings"],
+  "knowledge.drafts.adopted": ["已采纳，备份在 {{backup}}", "Adopted; backup at {{backup}}"],
+  // 后端只在产品目录**已存在**时才备份（backup := "" 分支）⇒ 备份为空时不能渲染
+  // 「备份在 」（一句残句），改用这一条。
+  "knowledge.drafts.adoptedSimple": ["已采纳", "Adopted"],
+  "knowledge.drafts.adoptFailed": ["采纳失败：{{message}}", "Could not adopt: {{message}}"],
+  "knowledge.drafts.discardFailed": ["丢弃失败：{{message}}", "Could not discard: {{message}}"],
+  "knowledge.drafts.validateFailedToast": ["校验失败：{{message}}", "Validation failed: {{message}}"],
+  // ---- 知识包作者会话抽屉（Task 6）----
+  // 抽屉标题与 Task 5 的会话标题（knowledge.chat.title）是两句不同的话，各留一键。
+  "knowledge.chat.drawerTitle": ["知识包作者 · {{product}}", "Knowledge author · {{product}}"],
+  // 后端没有回写 conversation_id 的接口 ⇒ 历史草稿真的可能没有会话，只能如实说明。
+  "knowledge.chat.missingSession": [
+    "这份草稿没有关联会话（服务端不支持回写），请重新生成一份草稿。",
+    "This draft has no linked session (the server cannot attach one) — create a new draft.",
+  ],
+  "knowledge.chat.empty": ["这个草稿还没有会话消息。", "No messages in this session yet."],
+  "knowledge.chat.noErrors": ["没有需要回灌的错误。", "There are no errors to send back."],
+  "knowledge.chat.send": ["发送", "Send"],
+  "knowledge.chat.placeholder": [
+    "描述要补充的利用面或修正校验错误…",
+    "Describe the surface to add, or the validation error to fix…",
+  ],
+  "knowledge.chat.revalidate": ["校验并把错误发回对话", "Validate and send errors back"],
+  "knowledge.chat.sendFailed": ["发送失败：{{message}}", "Could not send: {{message}}"],
 } satisfies Record<string, readonly [string, string]>;

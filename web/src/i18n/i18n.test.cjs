@@ -153,6 +153,8 @@ test("migrated pages reference existing keys and contain no hardcoded Chinese di
     "app/(main)/function/knowledge/_components/pack-detail-sheet.tsx",
     "app/(main)/function/knowledge/_components/metrics-panel.tsx",
     "app/(main)/function/knowledge/_components/generate-dialog.tsx",
+    "app/(main)/function/knowledge/_components/draft-list.tsx",
+    "app/(main)/function/knowledge/_components/knowledge-author-chat.tsx",
   ];
   for (const file of files) {
     const source = fs.readFileSync(path.join(root, file), "utf8");

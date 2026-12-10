@@ -326,6 +326,8 @@ function installPageHarness() {
         return pageState.api.knowledgeOverview(...args);
       },
       knowledgePacks: (...args) => pageState.api.knowledgePacks(...args),
+      // Task 6：页面 load 里还取草稿列表（token 与产品列表同一条 catch 分支）。
+      knowledgeDrafts: (...args) => pageState.api.knowledgeDrafts(...args),
       // 页面自己不请求知识包；这是抽屉那一路，计次用于 M-1 的「只请求一次」。
       knowledgePack: (...args) => {
         drawerState.calls.pack++;
@@ -343,6 +345,9 @@ const KnowledgePage = load(pageUrl).default;
 const { PackDetailSheet } = load(path.join(__dirname, "pack-detail-sheet.tsx"));
 // Task 5：生成草稿弹窗（按组件身份从元素日志里挑出来）。
 const { GenerateDialog } = load(path.join(__dirname, "generate-dialog.tsx"));
+// Task 6：草稿列表与会话抽屉（同样按组件身份从元素日志里挑）。
+const { DraftList } = load(path.join(__dirname, "draft-list.tsx"));
+const { KnowledgeAuthorChat } = load(path.join(__dirname, "knowledge-author-chat.tsx"));
 const { Button } = load(`${base}/src/components/ui/button.tsx`);
 
 // 把页面摆回初始态（loading=true、无数据、无错误），并清掉上一用例残留的失败。
@@ -370,6 +375,7 @@ async function runLoad(outcome) {
   pageState.api = {
     knowledgeOverview: () => (outcome instanceof Error ? Promise.reject(outcome) : Promise.resolve(outcome)),
     knowledgePacks: () => Promise.resolve({ loaded: 0, total: 0, products: [] }),
+    knowledgeDrafts: () => Promise.resolve([]),
   };
   renderPage(); // 确保 loadCallback 已捕获（幂等）
   assert.equal(typeof pageState.loadCallback, "function", "page.tsx must expose load via useCallback");
@@ -380,7 +386,9 @@ async function runLoad(outcome) {
 }
 // 产品列表/概览两条并行请求的通用驱动：两个桩都由调用方给，其余同 runLoad。
 async function runLoadWith(stubs) {
-  pageState.api = stubs;
+  // 草稿列表默认给空数组：Task 6 的页面 load 会多取一条 /knowledge/drafts，
+  // 不补默认桩的话只在关心草稿的用例里配，其它用例会以 TypeError 落到别的分支。
+  pageState.api = { knowledgeDrafts: () => Promise.resolve([]), ...stubs };
   renderPage();
   assert.equal(typeof pageState.loadCallback, "function", "page.tsx must expose load via useCallback");
   pageState.loadCallback();
@@ -1000,6 +1008,7 @@ test("mounting the page fetches once via useEffect and renders the six cards", a
       return Promise.resolve(overviewFixture());
     },
     knowledgePacks: () => Promise.resolve({ loaded: 0, total: 0, products: [] }),
+    knowledgeDrafts: () => Promise.resolve([]),
   };
 
   // 首帧断言：此时还没有任何 effect 跑过，页面处于 loading 态（题目里「首次渲染
@@ -1549,5 +1558,133 @@ test("the metrics fill-gap button opens the draft dialog with an empty product",
   assert.equal(dialogs.length, 1);
   assert.equal(dialogs[0].props.open, true);
   assert.equal(dialogs[0].props.initialProduct, "", "an empty prefill makes the user name the product");
+  await useLanguage("zh-CN");
+});
+
+// ─────────────────────── Task 6：草稿区与会话抽屉的接线 ───────────────────────
+//
+// 这一层的错误同样是「界面上看不出来」的：
+//   - onCreated 只给 product + conversationId，**没有 draft id**。若图省事临时拼一个
+//     半个 KnowledgeDraft 打开抽屉，抽屉会拿一个不存在的会话去轮询，用户看到的是
+//     永远空白的会话 —— 所以「抽屉拿到的是列表里的**那个**对象」必须按身份断言。
+//   - 找不到草稿时（还没落库）**不能**打开抽屉；也不能把上一次打开的草稿继续留着，
+//     否则用户以为刚生成的那份已经在聊了。
+//   - 列表行的「会话」按钮与 onCreated 必须开的是**同一个**抽屉实例。
+
+// 页面 useState 的第 9、10 个槽位：0=overview 1=loading 2=error 3=packs 4=packsError
+// 5=detailProduct 6=generateOpen 7=generateProduct 8=drafts 9=chatDraft。
+function draftsSlot() {
+  return pageState.slots[8];
+}
+function chatDraftSlot() {
+  return pageState.slots[9];
+}
+function draftListElements() {
+  return jsxLog.filter((element) => element.type === DraftList);
+}
+function chatElements() {
+  return jsxLog.filter((element) => element.type === KnowledgeAuthorChat);
+}
+// 一份完整的 KnowledgeDraft（types.ts:2447）。字段给全，避免用例之间靠 undefined 撞运气。
+function draftFixture(overrides = {}) {
+  return {
+    id: "d1",
+    product: "weblogic",
+    conversation_id: "7",
+    status: "editing",
+    dir: "/tmp/d1",
+    validation: "",
+    created_at: "2026-12-01T10:00:00Z",
+    updated_at: "2026-12-10T09:30:00Z",
+    ...overrides,
+  };
+}
+
+test("the draft dialog's onCreated opens the chat drawer with the real draft object", async () => {
+  resetPage();
+  await useLanguage("en");
+
+  // 两个「只差一个字段」的诱饵：只比对 product 或只比对 conversation_id 都会挑错。
+  const decoyProduct = draftFixture({ id: "d8", product: "weblogic", conversation_id: "41" });
+  const decoySession = draftFixture({ id: "d9", product: "struts2", conversation_id: "42" });
+  const wanted = draftFixture({ id: "d7", product: "weblogic", conversation_id: "42" });
+  let draftCalls = 0;
+
+  await runLoadWith({
+    knowledgeOverview: () => Promise.resolve(overviewFixture()),
+    knowledgePacks: () => Promise.resolve({ loaded: 0, total: 0, products: [] }),
+    knowledgeDrafts: () => {
+      draftCalls++;
+      return Promise.resolve([decoyProduct, decoySession, wanted]);
+    },
+  });
+
+  renderPageRecording();
+  assert.equal(chatDraftSlot(), null, "the drawer starts closed");
+  assert.equal(draftCalls, 1, "the page load fetches the draft list once");
+
+  // 生产位置：生成弹窗回调（Task 5 的接口是 (product, conversationId)）。
+  generateElements()[0].props.onCreated("weblogic", "42");
+  await sleep(0);
+  await sleep(0);
+
+  assert.equal(draftCalls, 2, "onCreated refetches the draft list instead of guessing");
+  assert.equal(chatDraftSlot(), wanted, "the drawer is opened with product AND conversation_id matched");
+
+  renderPageRecording();
+  const drawers = chatElements();
+  assert.equal(drawers.length, 1, "the page always renders exactly one chat drawer");
+  assert.equal(drawers[0].props.draft, wanted, "the drawer receives that very draft object");
+  assert.equal(typeof drawers[0].props.onOpenChange, "function", "the drawer keeps its close wiring");
+  assert.equal(typeof drawers[0].props.onValidated, "function", "the drawer can ask for a refresh");
+  await useLanguage("zh-CN");
+});
+
+test("onCreated leaves the drawer closed when the new draft is not listed yet", async () => {
+  resetPage();
+  await useLanguage("en");
+
+  await runLoadWith({
+    knowledgeOverview: () => Promise.resolve(overviewFixture()),
+    knowledgePacks: () => Promise.resolve({ loaded: 0, total: 0, products: [] }),
+    knowledgeDrafts: () => Promise.resolve([draftFixture({ id: "d1", product: "other", conversation_id: "3" })]),
+  });
+  renderPageRecording();
+
+  generateElements()[0].props.onCreated("weblogic", "42");
+  await sleep(0);
+  await sleep(0);
+
+  assert.equal(chatDraftSlot(), null, "no drawer without a real draft (never a fabricated one)");
+  renderPageRecording();
+  assert.equal(chatElements().length, 1, "the drawer is still mounted");
+  assert.equal(chatElements()[0].props.draft, null, "and stays closed");
+  await useLanguage("zh-CN");
+});
+
+test("a draft row's chat button opens the same drawer instance", async () => {
+  resetPage();
+  await useLanguage("en");
+
+  const draft = draftFixture({ id: "d5", product: "weblogic", conversation_id: "7" });
+  await runLoadWith({
+    knowledgeOverview: () => Promise.resolve(overviewFixture()),
+    knowledgePacks: () => Promise.resolve({ loaded: 0, total: 0, products: [] }),
+    knowledgeDrafts: () => Promise.resolve([draft]),
+  });
+  renderPageRecording();
+
+  assert.equal(draftsSlot().length, 1, "the fetched drafts reach the page state");
+  assert.equal(draftListElements().length, 1, "the page renders exactly one draft list");
+  assert.equal(draftListElements()[0].props.drafts.length, 1, "and hands it the loaded rows");
+  assert.equal(chatDraftSlot(), null, "the drawer starts closed");
+
+  const chatButtons = jsxLog.filter((element) => element.type === Button && element.props.children === "Chat");
+  assert.equal(chatButtons.length, 1, "the draft row offers one chat button");
+  chatButtons[0].props.onClick();
+  assert.equal(chatDraftSlot(), draft, "clicking Chat opens that draft");
+
+  renderPageRecording();
+  assert.equal(chatElements()[0].props.draft, draft, "the drawer receives the row's draft");
   await useLanguage("zh-CN");
 });
