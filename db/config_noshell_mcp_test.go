@@ -34,6 +34,7 @@ func noShellMCPFixture(t *testing.T) (*DB, *Agent, int64) {
 	}
 	t.Cleanup(func() {
 		d.Exec(`DELETE FROM agent_visibility WHERE agent_id=$1`, ag.ID)
+		d.Exec(`DELETE FROM agent_skill_visibility WHERE agent_id=$1`, ag.ID)
 		d.Exec(`DELETE FROM agents WHERE id=$1`, ag.ID)
 		d.Exec(`DELETE FROM mcp_servers WHERE id=$1`, mid)
 	})
@@ -168,9 +169,47 @@ func TestSetAgentNoShellRejectsWhenMCPBound(t *testing.T) {
 	if err := d.SetAgentNoShell("t_noshell_mcp_no_such_agent", true); err != nil {
 		t.Fatalf("不存在的 agent key 不该报错: %v", err)
 	}
-	// 只拦 kind=mcp：别的 kind 在 no_shell 下也照常放行（门禁别扩大化）。
+	// 这一条断言测的是**反方向**（MCP 还绑着 ⇒ 打开 no_shell 被拒），
+	// 不是「别的 kind 照常放行」。「只拦 kind=mcp：别的 kind 在 no_shell 下
+	// 也照常放行（门禁别扩大化）」这条不变量由下面单独断言（并由
+	// TestNormalAgentStillBindsMCP 用公开 API 再钉一遍）。
 	if err := d.SetAgentNoShell(ag.Key, true); !errors.Is(err, ErrNoShellAgentHasMCPBindings) {
 		t.Fatalf("MCP 仍绑着时应被拒: %v", err)
+	}
+
+	// 「只拦 kind=mcp」：把 agent 切到 no_shell=true，再绑一个**非 MCP** 的资源
+	// （skill 可见性），断言它**成功** —— 门禁不得扩大化。
+	//
+	// 这里用裸 SQL 把 no_shell 置 true：正常路径下「已绑 MCP 就开 no_shell」会被
+	// 反向门禁拒掉（上面刚断言过），所以「no_shell=true 且仍挂着 MCP 绑定」这个
+	// 状态**走公开 API 造不出来** —— 而它正是「误开 no_shell」（比如别处直接改库、
+	// 或者以后加了新的写入口）的现实场景：那种情况下用户必须还能解绑。
+	if _, err := d.Exec(`UPDATE agents SET no_shell=true WHERE id=$1`, ag.ID); err != nil {
+		t.Fatalf("直接置 no_shell=true: %v", err)
+	}
+	// 断言一：解绑方向永远放行 —— no_shell 的 agent 也必须能解掉 MCP 绑定，
+	// 否则一旦误开 no_shell 就再也解不掉了。
+	if err := d.ToggleVisibility(ag.ID, "mcp", mid, false); err != nil {
+		t.Fatalf("no_shell 的 agent 解绑 MCP 不该被拦: %v", err)
+	}
+	// 断言二：解绑确实把行删掉了（不是「静默没写」）。
+	if ids, _ := d.AgentVisible(ag.ID, "mcp"); len(ids) != 0 {
+		t.Fatalf("解绑后仍挂着 MCP 绑定 %v", ids)
+	}
+	// 断言三：解绑之后打开 no_shell 必须成功。
+	if err := d.SetAgentNoShell(ag.Key, false); err != nil {
+		t.Fatalf("复位 no_shell: %v", err)
+	}
+	if err := d.SetAgentNoShell(ag.Key, true); err != nil {
+		t.Fatalf("解绑 MCP 后打开 no_shell: %v", err)
+	}
+	// 断言四：非 MCP 的 kind 在 no_shell 下照常放行（门禁不得扩大化）。
+	if err := d.SetAgentSkillVisibility(ag.ID, []string{"t_noshell_mcp_skill"}); err != nil {
+		t.Fatalf("no_shell 的 agent 绑定非 MCP 资源（skill）不该被拦: %v", err)
+	}
+	// 断言五：绑定确实落库了。
+	if names, _ := d.AgentSkillNames(ag.ID); len(names) != 1 || names[0] != "t_noshell_mcp_skill" {
+		t.Fatalf("no_shell 的 agent 绑定的 skill = %v, want [t_noshell_mcp_skill]", names)
 	}
 }
 
@@ -194,8 +233,10 @@ func TestNormalAgentStillBindsMCP(t *testing.T) {
 	if err := d.ToggleVisibility(ag.ID, "mcp", mid, true); err != nil {
 		t.Fatalf("normal agent toggle on: %v", err)
 	}
-	// 非 mcp 的 kind 不受门禁影响（即便 agent 是 no_shell）。agent_visibility
-	// 目前只允许 kind='mcp'，所以直接问门禁本身。
+	// 非 mcp 的 kind 不受门禁影响（即便 agent 是 no_shell）。这里改走**公开 API**
+	// 触发同一条判定（原先直接调用的是已删除的非事务版 ensureMCPBindingAllowed）：
+	//   - kind="skill"：可见性写入口放行（门禁不拦）；
+	//   - kind="mcp"：仍然被拦。
 	// 反方向门禁要求「先解绑 MCP 才能开 no_shell」（见
 	// TestSetAgentNoShellRejectsWhenMCPBound）；本用例要测的是**绑定方向**的门禁，
 	// 所以先解绑再开，后面的断言原样保留。
@@ -205,10 +246,16 @@ func TestNormalAgentStillBindsMCP(t *testing.T) {
 	if err := d.SetAgentNoShell(ag.Key, true); err != nil {
 		t.Fatalf("set no_shell: %v", err)
 	}
-	if err := d.ensureMCPBindingAllowed(ag.ID, "skill"); err != nil {
+	// 门禁在 kind!="mcp" 时必须放行：走公开的可见性写入口（SetAgentVisibilityKind）
+	// 触发**同一条**判定。agent_visibility.resource_kind 上有 CHECK 只允许 'mcp'，
+	// 所以这一步最终会撞约束冲突结束（若将来把 CHECK 放宽，则直接成功）——
+	// 但**绝不能**是被 no_shell 门禁拦下的：门禁扩大化的变异会让这里返回
+	// ErrNoShellMCPBinding。
+	if err := d.SetAgentVisibilityKind(ag.ID, "skill", []int64{mid}); errors.Is(err, ErrNoShellMCPBinding) {
 		t.Fatalf("只该拦 kind=mcp，别的 kind 被误拦: %v", err)
 	}
-	if err := d.ensureMCPBindingAllowed(ag.ID, "mcp"); !errors.Is(err, ErrNoShellMCPBinding) {
+	// 而 kind=mcp 仍然被拦（同一个 no_shell agent）：公开 API 触发同一条判定。
+	if err := d.ToggleVisibility(ag.ID, "mcp", mid, true); !errors.Is(err, ErrNoShellMCPBinding) {
 		t.Fatalf("kind=mcp 应被拦: %v", err)
 	}
 }

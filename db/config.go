@@ -677,7 +677,7 @@ func (d *DB) SetAgentWebSearch(key string, on bool) error {
 // (只读/写作型 agent,如知识包作者:只联网检索 + 写知识包草稿,不跑任何命令)。
 //
 // 两个方向都要堵死，「不执行任何命令」这句承诺才站得住：
-//   - 绑定方向由 ensureMCPBindingAllowed 拦：no_shell 的 agent 绑不了 kind=mcp
+//   - 绑定方向由 ensureMCPBindingAllowedTx 拦：no_shell 的 agent 绑不了 kind=mcp
 //     （ErrNoShellMCPBinding）；
 //   - **反方向就是这里**：agent 已经绑了 MCP 服务时，打开 no_shell 直接失败
 //     （ErrNoShellAgentHasMCPBindings），一行都不写。旧实现只打一条 WARN、照旧
@@ -737,7 +737,7 @@ func lockAgentRowTx(tx *sql.Tx, key string) (int64, error) {
 // 拒绝时告诉用户「先解绑哪一个」。服务行已被删掉时退化为 #<id>。
 //
 // 未启用的行不算绑定：那些行不会下发给 agent（AgentVisible 同样只看 enabled），
-// 而重新启用它们的方向本身就被 ensureMCPBindingAllowed 拦着。
+// 而重新启用它们的方向本身就被 ensureMCPBindingAllowedTx 拦着。
 func mcpBindingNamesTx(tx *sql.Tx, agentID int64) ([]string, error) {
 	rows, err := tx.Query(`SELECT COALESCE(m.name, '#' || v.resource_id::text)
 FROM agent_visibility v LEFT JOIN mcp_servers m ON m.id = v.resource_id
@@ -1186,29 +1186,17 @@ var ErrNoShellMCPBinding = errors.New("agent 开启了「不执行任何命令�
 // agent.NoShellToolNames）。所以这一侧也必须是硬拒绝，不能只打 WARN。
 var ErrNoShellAgentHasMCPBindings = errors.New("agent 还绑定着 MCP 服务，不能开启「不执行任何命令」：请先解绑 MCP 服务，再打开「不执行任何命令」")
 
-// ensureMCPBindingAllowed 拦「给 no_shell 的 agent 绑 MCP」。
+// ensureMCPBindingAllowedTx 拦「给 no_shell 的 agent 绑 MCP」。
+//
+// 它是这条门禁的**唯一实现**（早先还有一个不走事务的同义版本，只剩测试在直接
+// 调用，已删除）：同一个判定留两份实现，后续极易只改一份，从而让「绑定方向」
+// 与「反向」两个方向的串行化语义分叉。
 //
 // 只在**开启**方向拦：清空（resourceIDs 为空 / toggle off）永远放行，否则一旦
 // 误开 no_shell 就再也解不掉了。
 //
-// 事务内写入请用 ensureMCPBindingAllowedTx：它先锁 agents 那一行，才能和
-// SetAgentNoShell 的反方向检查互斥。
-func (d *DB) ensureMCPBindingAllowed(agentID int64, kind string) error {
-	if kind != "mcp" {
-		return nil
-	}
-	noShell, err := d.AgentNoShell(agentID)
-	if err != nil {
-		return err
-	}
-	if noShell {
-		return ErrNoShellMCPBinding
-	}
-	return nil
-}
-
-// ensureMCPBindingAllowedTx 是 ensureMCPBindingAllowed 的事务内版本：在同一事务里
-// 先对 agents 那一行 FOR UPDATE，再读 no_shell。
+// 在同一事务里先对 agents 那一行 FOR UPDATE，再读 no_shell —— 这一步是它与
+// SetAgentNoShell 的反方向检查互斥的前提（写入方一律先拿这把行锁）。
 //
 // 为什么必须锁：不加锁时「读 no_shell=false ⇒ 通过」与 SetAgentNoShell 的
 // 「读 MCP 绑定为空 ⇒ 通过」可以交错，两边都通过 —— 又回到那个逃逸口。
