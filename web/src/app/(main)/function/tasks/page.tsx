@@ -325,49 +325,8 @@ const DEFAULT_TASK_COLUMNS = Object.fromEntries(TASK_COLUMNS.map(({ key }) => [k
   boolean
 >;
 
-const TASK_STATUS_RANK = new Map(STATUS_OPTIONS.map((option, index) => [option.value, index]));
-
 function taskIsPinned(task: Task): boolean {
   return task.pinned ?? Boolean(task.pinned_at);
-}
-
-function compareTaskIDs(left: string, right: string): number {
-  return left.localeCompare(right, undefined, {
-    numeric: true,
-    sensitivity: "base",
-  });
-}
-
-function taskCreatedUnix(task: Task): number {
-  if (task.created_unix) return task.created_unix;
-  const parsed = Date.parse(task.created_at);
-  return Number.isNaN(parsed) ? 0 : Math.floor(parsed / 1000);
-}
-
-function compareTasks(left: Task, right: Task, field: TaskSortField, direction: SortDirection, nowSec: number): number {
-  const leftPinned = taskIsPinned(left);
-  const rightPinned = taskIsPinned(right);
-  if (leftPinned !== rightPinned) return leftPinned ? -1 : 1;
-  if (leftPinned && left.pinned_at !== right.pinned_at) {
-    return (right.pinned_at ?? "").localeCompare(left.pinned_at ?? "");
-  }
-
-  let compared = 0;
-  switch (field) {
-    case "created":
-      compared = taskCreatedUnix(left) - taskCreatedUnix(right);
-      break;
-    case "duration":
-      compared = taskDuration(left, nowSec) - taskDuration(right, nowSec);
-      break;
-    case "status":
-      compared = (TASK_STATUS_RANK.get(left.status) ?? 0) - (TASK_STATUS_RANK.get(right.status) ?? 0);
-      break;
-    default:
-      compared = compareTaskIDs(left.id, right.id);
-  }
-  if (compared !== 0) return direction === "asc" ? compared : -compared;
-  return -compareTaskIDs(left.id, right.id);
 }
 
 export default function TasksPage() {
@@ -376,9 +335,13 @@ export default function TasksPage() {
   // 或去别的页面转一圈回来，列表都停在离开时的位置。
   const [activeTab, setActiveTab, tabHydrated] = usePersistedString("tasks.tab", "current", TASK_TABS);
   const [tasks, setTasks] = React.useState<Task[]>([]);
+  const [total, setTotal] = React.useState(0);
+  const [allTotal, setAllTotal] = React.useState(0);
   const [categories, setCategories] = React.useState<TaskCategory[]>([]);
   const [categoriesLoaded, setCategoriesLoaded] = React.useState(false);
   const [query, setQuery, queryHydrated] = usePersistedString("tasks.query", "");
+  // 搜索词照旧走 200ms 防抖后再发给服务端（上游的服务端分页按 q 过滤，前端抖动会打出多余请求）。
+  const [debouncedQuery, setDebouncedQuery] = React.useState("");
   const [statusFilter, setStatusFilter] = React.useState<TaskStatus | "all">("all");
   const [categoryFilter, setCategoryFilter] = React.useState("all");
   const [filtersHydrated, setFiltersHydrated] = React.useState(false);
@@ -448,32 +411,10 @@ export default function TasksPage() {
     );
   }, [categoryFilter, filtersHydrated, statusFilter]);
 
-  const filtered = React.useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return tasks.filter((t) => {
-      if (statusFilter !== "all" && t.status !== statusFilter) return false;
-      if (categoryFilter === UNCATEGORIZED_VALUE && t.category_id != null) return false;
-      if (
-        categoryFilter !== "all" &&
-        categoryFilter !== UNCATEGORIZED_VALUE &&
-        String(t.category_id) !== categoryFilter
-      )
-        return false;
-      if (!q) return true;
-      return (
-        (t.name ?? "").toLowerCase().includes(q) ||
-        (t.category_name ?? "").toLowerCase().includes(q) ||
-        t.description.toLowerCase().includes(q) ||
-        t.goal.toLowerCase().includes(q) ||
-        t.id.toLowerCase().includes(q)
-      );
-    });
-  }, [tasks, query, statusFilter, categoryFilter]);
-
-  const sortNowSec = sortField === "duration" ? nowSec : 0;
-  const ordered = React.useMemo(() => {
-    return [...filtered].sort((left, right) => compareTasks(left, right, sortField, sortDirection, sortNowSec));
-  }, [filtered, sortDirection, sortField, sortNowSec]);
+  React.useEffect(() => {
+    const tid = setTimeout(() => setDebouncedQuery(query), query.trim() ? 200 : 0);
+    return () => clearTimeout(tid);
+  }, [query]);
 
   const sortTasksBy = React.useCallback(
     (field: TaskSortField) => {
@@ -489,6 +430,8 @@ export default function TasksPage() {
   );
 
   // 筛选或排序变了才回第一页。挂载那一帧不回退，否则会把恢复出来的页码冲掉。
+  // 指纹用 query（用户输入）而不是 debouncedQuery：防抖值在挂载后 200ms 才追上，
+  // 用它做指纹会把刚恢复出来的页码又冲回第一页。
   const viewStateHydrated = useAllHydrated(tabHydrated, queryHydrated, pageHydrated, pageSizeHydrated);
   useResetOnChange(
     `${query}|${statusFilter}|${categoryFilter}|${sortField}|${sortDirection}`,
@@ -496,13 +439,11 @@ export default function TasksPage() {
     viewStateHydrated,
   );
 
-  const paginated = React.useMemo(
-    () => ordered.slice((page - 1) * pageSize, page * pageSize),
-    [ordered, page, pageSize],
-  );
   // 任务被删/归档后总数变少，恢复出来的页码可能落到最后一页之外。
-  useClampPage({ page, pageSize, total: filtered.length, ready: tasks.length > 0, setPage });
+  // 列表改服务端分页，总数取服务端返回的 total。
+  useClampPage({ page, pageSize, total, ready: tasks.length > 0, setPage });
 
+  const paginated = tasks;
   // 多选删除:选择跨翻页/筛选保留,只在任务真的消失(被删或后端不再返回)时收敛。
   const [selectedIds, setSelectedIds] = React.useState<Set<string>>(() => new Set());
 
@@ -554,22 +495,38 @@ export default function TasksPage() {
   // POLL_MS but usually comes back unchanged, and setTasks on an identical payload would
   // re-render the whole page for nothing. Bail out when it matches.
   const lastRef = React.useRef<string>("");
+  const loadSeqRef = React.useRef(0);
 
   const load = React.useCallback(() => {
+    const seq = ++loadSeqRef.current;
     api
-      .tasks()
+      .tasksPage({
+        page,
+        limit: pageSize,
+        q: debouncedQuery,
+        status: statusFilter,
+        category: categoryFilter,
+        sort: sortField,
+        direction: sortDirection,
+      })
       .then((r) => {
+        if (seq !== loadSeqRef.current) return;
         const next = r.tasks.map((t) => (t.id === r.active ? { ...t, active: true } : t));
-        const sig = JSON.stringify(next);
+        if (page > 1 && next.length === 0 && r.total > 0) {
+          setPage(Math.max(1, Math.ceil(r.total / pageSize)));
+          return;
+        }
+        const sig = JSON.stringify({ tasks: next, total: r.total, all_total: r.all_total, page: r.page });
         if (sig === lastRef.current) return;
         lastRef.current = sig;
         setTasks(next);
+        setTotal(r.total);
+        setAllTotal(r.all_total);
       })
       .catch(() => {
         // Polling is best-effort; the next interval retries automatically.
       });
-  }, []);
-
+  }, [page, pageSize, debouncedQuery, statusFilter, categoryFilter, sortField, sortDirection]);
   const loadCategories = React.useCallback(() => {
     api
       .taskCategories()
@@ -1039,7 +996,7 @@ export default function TasksPage() {
                 </SelectContent>
               </Select>
               <span className="text-muted-foreground text-xs tabular-nums">
-                {translate("taskUI.filteredCount", { visible: filtered.length, total: tasks.length })}
+                {translate("taskUI.filteredCount", { visible: total, total: allTotal })}
               </span>
               {selectedIds.size > 0 && (
                 <>
@@ -1119,11 +1076,11 @@ export default function TasksPage() {
               />
             </div>
 
-            {tasks.length === 0 ? (
+            {allTotal === 0 && tasks.length === 0 ? (
               <div className="text-muted-foreground mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-sm lg:mx-6">
                 {translate("taskUI.empty")}
               </div>
-            ) : filtered.length === 0 ? (
+            ) : tasks.length === 0 ? (
               <div className="text-muted-foreground mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-sm lg:mx-6">
                 {translate("taskUI.noMatches")}
               </div>
@@ -1224,7 +1181,7 @@ export default function TasksPage() {
             <TablePagination
               page={page}
               pageSize={pageSize}
-              total={filtered.length}
+              total={total}
               onPageChange={setPage}
               onPageSizeChange={(nextPageSize) => {
                 setPageSize(nextPageSize);

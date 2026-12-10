@@ -386,6 +386,7 @@ export default function SchedulesPage() {
     scheduleErrorText,
   } = scheduleDisplay(translate, i18n.resolvedLanguage ?? "zh-CN");
   const [items, setItems] = React.useState<TaskSchedule[]>([]);
+  const [totalItems, setTotalItems] = React.useState(0);
   const [tasks, setTasks] = React.useState<Task[]>([]);
   const [proxyPool, setProxyPool] = React.useState<ProxyPoolEntry[]>([]);
   const [serverTimeISO, setServerTimeISO] = React.useState<string | undefined>(undefined);
@@ -409,11 +410,12 @@ export default function SchedulesPage() {
     setLoading(true);
     try {
       const [sRes, t, pool] = await Promise.all([
-        api.schedulesWithMeta(),
-        api.tasks(),
+        api.schedulesWithMeta({ page, limit: Number(pageSize) || 10, q: query }),
+        api.tasksPage({ page: 1, limit: 200 }),
         api.proxyPool().catch(() => ({ entries: [] as ProxyPoolEntry[], active_id: "", switch_log: [] })),
       ]);
       setItems(sRes.schedules);
+      setTotalItems(sRes.total);
       setServerTimeISO(sRes.server_time);
       setServerUtcOffsetMinutes(sRes.server_utc_offset_minutes);
       setTasks(t.tasks);
@@ -423,26 +425,13 @@ export default function SchedulesPage() {
     } finally {
       setLoading(false);
     }
-  }, [liveT]);
+  }, [liveT, page, pageSize, query]);
   React.useEffect(() => {
     void load();
   }, [load]);
-  const normalizedQuery = query.trim().toLowerCase();
-  const filteredItems = !normalizedQuery
-    ? items
-    : items.filter((item) => {
-        const translations = ["zh-CN", "en"].flatMap((locale) => {
-          const display = scheduleDisplay(i18n.getFixedT(locale), locale);
-          return [display.periodLabel(item), display.windowLabel(item)];
-        });
-        return [item.name, String(item.id), ...translations, ...item.task_ids.map(String)]
-          .join(" ")
-          .toLowerCase()
-          .includes(normalizedQuery);
-      });
-  const size = Number(pageSize);
-  const totalPages = Math.max(1, Math.ceil(filteredItems.length / size));
-  const visibleItems = filteredItems.slice((page - 1) * size, page * size);
+  const size = Number(pageSize) || 10;
+  const totalPages = Math.max(1, Math.ceil(totalItems / size));
+  const visibleItems = items;
   const visibleIds = visibleItems.map((item) => item.id);
   const selectedVisibleCount = visibleIds.filter((id) => selectedIds.includes(id)).length;
   const allVisibleSelected = visibleItems.length > 0 && selectedVisibleCount === visibleItems.length;
@@ -451,7 +440,7 @@ export default function SchedulesPage() {
   if (allVisibleSelected) headerSelectionState = true;
   else if (someVisibleSelected) headerSelectionState = "indeterminate";
   // 数据就绪后把恢复出来的页码收敛到最后一页；加载中 totalPages 还是 1，此时动手会把页码冲掉。
-  useClampPage({ page, pageSize: size, total: filteredItems.length, ready: !loading, setPage });
+  useClampPage({ page, pageSize: size, total: totalItems, ready: !loading, setPage });
   // 恢复出来的展开行需要补拉时间轴（原先只在点击时拉取）。
   const restoredTimelineRef = React.useRef(false);
   // biome-ignore lint/correctness/useExhaustiveDependencies: one-shot restore after hydration; refreshTimeline is a stable-in-practice closure.
@@ -697,7 +686,7 @@ export default function SchedulesPage() {
         {translate("schedule.loading")}
       </div>
     );
-  } else if (items.length === 0) {
+  } else if (totalItems === 0 && !query.trim()) {
     scheduleContent = (
       <Card>
         <CardContent className="py-10 text-center text-muted-foreground">{translate("schedule.empty")}</CardContent>
@@ -728,9 +717,7 @@ export default function SchedulesPage() {
                 <SelectItem value="50">{translate("schedule.rows", { count: 50 })}</SelectItem>
               </SelectContent>
             </Select>
-            <span className="text-muted-foreground">
-              {translate("schedule.total", { count: filteredItems.length })}
-            </span>
+            <span className="text-muted-foreground">{translate("schedule.total", { count: totalItems })}</span>
           </div>
         </div>
         {selectedIds.length ? (
@@ -751,7 +738,7 @@ export default function SchedulesPage() {
             </div>
           </div>
         ) : null}
-        {filteredItems.length === 0 ? (
+        {visibleItems.length === 0 ? (
           <Card>
             <CardContent className="py-10 text-center text-muted-foreground">
               {translate("schedule.noMatches")}

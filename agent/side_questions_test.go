@@ -59,7 +59,14 @@ func TestSideActualChatCheckpointToolResultAndTranscriptIsolation(t *testing.T) 
 	for _, streaming := range []bool{false, true} {
 		t.Run(map[bool]string{true: "stream", false: "atomic"}[streaming], func(t *testing.T) {
 			dir := t.TempDir()
-			file := filepath.Join(dir, "asset.txt")
+			// 上游把每个会话的工作目录收敛到 <workDir>/sessions/<sessionID>
+			// （见 agent/chat.go 的 sessionWorkDir），内置文件工具被限制在该目录内，
+			// 夹具必须与工作目录同级放置，否则 Read 会被判定为「越出任务工作目录」。
+			sessionDir := filepath.Join(dir, "sessions", "conv-987654")
+			if err := os.MkdirAll(sessionDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			file := filepath.Join(sessionDir, "asset.txt")
 			if err := os.WriteFile(file, []byte("controlled-homepage-result"), 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -102,7 +109,7 @@ func TestSideActualChatCheckpointToolResultAndTranscriptIsolation(t *testing.T) 
 			}
 			// Reset the fake to request another Read; the side executor cannot run it.
 			p.calls = 0
-			p.path = filepath.Join(dir, "nonexistent")
+			p.path = filepath.Join(sessionDir, "nonexistent")
 			answer, err := (sidequestion.SideQuestionService{Provider: bound}).Answer(t.Context(), req, streaming, nil)
 			if err != nil || !answer.ToolUse || p.calls != 1 || !strings.Contains(answer.Text, "不能执行工具") {
 				t.Fatalf("tool denial %+v %v", answer, err)
