@@ -71,4 +71,23 @@ export const knowledgeMessages = {
     "Every product pack failed to load, so severity cannot be counted.",
   ],
   "knowledge.packs.issueRef": ["{{product}}：{{message}}", "{{product}}: {{message}}"],
+  // ---- 产品明细抽屉（Task 4）----
+  "knowledge.detail.loadFailed": ["加载产品明细失败：{{message}}", "Could not load the product detail: {{message}}"],
+  "knowledge.detail.tab.entries": ["利用面", "Surfaces"],
+  "knowledge.detail.tab.vulns": ["CVE", "CVEs"],
+  "knowledge.detail.tab.overrides": ["覆盖与影响面", "Overrides and impact"],
+  "knowledge.detail.entries": ["利用面数", "Surfaces"],
+  "knowledge.detail.overridesEmpty": ["本产品没有覆盖基线能力。", "This product overrides no baseline capability."],
+  "knowledge.detail.overriddenBy": ["被 {{count}} 个产品覆盖", "Overridden by {{count}} products"],
+  // 单数变体：与 knowledge.packs.issueCount_one 同一惯例。缺了它时 count=1 会渲染
+  // 成「Overridden by 1 products」——英文界面上的一句语法错。
+  "knowledge.detail.overriddenBy_one": ["被 {{count}} 个产品覆盖", "Overridden by {{count}} product"],
+  "knowledge.detail.overriddenBy_other": ["被 {{count}} 个产品覆盖", "Overridden by {{count}} products"],
+  "knowledge.detail.vulnsEmpty": ["还没有 CVE 快照。", "No CVE snapshots yet."],
+  "knowledge.detail.entriesEmpty": ["这个产品还没有利用面。", "This product has no exploit surfaces yet."],
+  // 表格列头：CVE 快照表的 summary / affected_versions 两列在既有键表里没有对应文案
+  // （knowledge.packs.column.* 只覆盖 product/entries/vulns/severity/overrides/status/
+  // actions），硬编码中文会被 i18n 守门挡住，所以单独登记。
+  "knowledge.detail.column.summary": ["摘要", "Summary"],
+  "knowledge.detail.column.affectedVersions": ["受影响版本", "Affected versions"],
 } satisfies Record<string, readonly [string, string]>;

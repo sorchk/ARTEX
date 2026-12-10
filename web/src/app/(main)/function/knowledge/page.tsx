@@ -12,6 +12,7 @@ import type { KnowledgeOverview, KnowledgePack } from "@/lib/types";
 import type { KnowledgeLoadError } from "./_components/knowledge-load-error";
 import { toLoadError } from "./_components/knowledge-load-error";
 import { KnowledgeView } from "./_components/knowledge-view";
+import { PackDetailSheet } from "./_components/pack-detail-sheet";
 
 // 页面只负责取数：所有渲染分支在 KnowledgeView 里（纯 props 驱动，可单独测试）。
 // 失败路径一律走 toLoadError（纯函数）：
@@ -28,8 +29,8 @@ import { KnowledgeView } from "./_components/knowledge-view";
 // 列表失败**不清 overview**，但列表数据要清空：留着上一轮的列表会让人以为那些
 // 产品是当前的真实状态。
 
-// Task 4（明细抽屉）/ Task 5（生成弹窗）会把这两个回调接上真正的状态；
-// 在那之前它们是模块级空实现：稳定引用、不参与页面重渲染，也不假装做了事。
+// Task 4 已把 onOpen 接到 detailProduct（明细抽屉）。onGenerate（Task 5 的生成弹窗）
+// 还没有状态可接，所以仍是模块级空实现：稳定引用、不参与页面重渲染，也不假装做了事。
 const ignoreProduct = (_product: string): void => undefined;
 
 export default function KnowledgePage() {
@@ -41,6 +42,8 @@ export default function KnowledgePage() {
   const [error, setError] = React.useState<KnowledgeLoadError | null>(null);
   const [packs, setPacks] = React.useState<KnowledgePack[]>([]);
   const [packsError, setPacksError] = React.useState<unknown | null>(null);
+  // 明细抽屉选中的产品：null = 关着（抽屉在 null 时渲染 <Sheet open={false}> 且不发请求）。
+  const [detailProduct, setDetailProduct] = React.useState<string | null>(null);
   // 正在生成知识包的产品：真正的生成流程要到 Task 5 才有，现在没有「生成中」这个
   // 状态。留常量而不是 useState，页面状态槽位少一个，「取数 → 渲染」的数据流也更清楚。
   const generating: string | null = null;
@@ -97,16 +100,24 @@ export default function KnowledgePage() {
   }, [load]);
 
   return (
-    <KnowledgeView
-      overview={overview}
-      loading={loading}
-      error={error}
-      onRetry={load}
-      packs={packs}
-      packsError={packsError}
-      generating={generating}
-      onOpen={ignoreProduct}
-      onGenerate={ignoreProduct}
-    />
+    <>
+      <KnowledgeView
+        overview={overview}
+        loading={loading}
+        error={error}
+        onRetry={load}
+        packs={packs}
+        packsError={packsError}
+        generating={generating}
+        onOpen={setDetailProduct}
+        onGenerate={ignoreProduct}
+      />
+      <PackDetailSheet
+        product={detailProduct}
+        onOpenChange={(open) => {
+          if (!open) setDetailProduct(null);
+        }}
+      />
+    </>
   );
 }
