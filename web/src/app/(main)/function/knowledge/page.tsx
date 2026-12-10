@@ -2,8 +2,12 @@
 
 import * as React from "react";
 
+import { toast } from "sonner";
+
+import { useLiveTranslation } from "@/i18n/use-live-translation";
 import { api } from "@/lib/api";
-import type { KnowledgeOverview } from "@/lib/types";
+import { knowledgeError } from "@/lib/knowledge-error";
+import type { KnowledgeOverview, KnowledgePack } from "@/lib/types";
 
 import type { KnowledgeLoadError } from "./_components/knowledge-load-error";
 import { toLoadError } from "./_components/knowledge-load-error";
@@ -15,14 +19,62 @@ import { KnowledgeView } from "./_components/knowledge-view";
 //   - notInstalled 也由它基于原始 error 判定，不用映射后的文案反判
 //     —— 那会把「校验器不可用」这类被排除的 503 误升级成「未安装知识包」。
 // 文案在渲染期才映射，所以语言切换后错误提示会跟着换。
+//
+// 产品列表（Task 3）与统计概览**并行**取数，两条失败路径互不牵连：
+//   - 概览失败 ⇒ 整页错误分支（error），这是页面的主状态；
+//   - 列表失败 ⇒ 只记录 packsError（列表区展示它 + 重试按钮）+ toast，页面其余
+//     部分照常渲染。否则一次 /knowledge/packs 抖动会把已经拿到的统计卡全部抹掉。
+//
+// 列表失败**不清 overview**，但列表数据要清空：留着上一轮的列表会让人以为那些
+// 产品是当前的真实状态。
+
+// Task 4（明细抽屉）/ Task 5（生成弹窗）会把这两个回调接上真正的状态；
+// 在那之前它们是模块级空实现：稳定引用、不参与页面重渲染，也不假装做了事。
+const ignoreProduct = (_product: string): void => undefined;
+
 export default function KnowledgePage() {
+  const { liveT } = useLiveTranslation();
+  // 声明顺序即状态槽位下标（测试垫片按顺序接管 useState）：前三个保持
+  // 0=overview / 1=loading / 2=error 不变，新增的两个排在后面。
   const [overview, setOverview] = React.useState<KnowledgeOverview | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<KnowledgeLoadError | null>(null);
+  const [packs, setPacks] = React.useState<KnowledgePack[]>([]);
+  const [packsError, setPacksError] = React.useState<unknown | null>(null);
+  // 正在生成知识包的产品：真正的生成流程要到 Task 5 才有，现在没有「生成中」这个
+  // 状态。留常量而不是 useState，页面状态槽位少一个，「取数 → 渲染」的数据流也更清楚。
+  const generating: string | null = null;
 
+  // toast 文案是**一次性**提示（不是渲染输出），它需要「此刻」的语言；而错误文案
+  // 仍然在渲染期映射（见上面注释）。两者都要求 load 不去依赖 liveT 的**引用**：
+  //   - deps 里放 liveT，会让 load 的引用随语言变，切语言重拉一次；
+  //   - 更糟的是任何「每帧重建」的依赖都会让 `useEffect(..., [load])` 每帧重跑
+  //     ——Task 2 建立的挂载循环当场就会以
+  //     「exceeded N frames without reaching a stable state」失败（已实测）。
+  // 所以 deps 恒为空，最新语言通过 ref 在每次渲染后写入。
+  const liveTRef = React.useRef(liveT);
+  React.useEffect(() => {
+    liveTRef.current = liveT;
+  });
   const load = React.useCallback(() => {
     setLoading(true);
-    api
+
+    // 列表单独兜住：失败只置 packsError + toast，不进整页 error。
+    const packsRequest = api
+      .knowledgePacks()
+      .then((r) => {
+        // api.knowledgePacks() 返回对象 {loaded, total, products}，列表取 products。
+        setPacks(r.products ?? []);
+        setPacksError(null);
+      })
+      .catch((e: unknown) => {
+        setPacks([]);
+        setPacksError(e);
+        const current = liveTRef.current;
+        toast.error(current("knowledge.packs.loadFailed", { message: knowledgeError(e, current) }));
+      });
+
+    const overviewRequest = api
       .knowledgeOverview()
       .then((o) => {
         setOverview(o);
@@ -33,14 +85,28 @@ export default function KnowledgePage() {
         // 用户会以为当前知识包就是这个样子。
         setOverview(null);
         setError(toLoadError(e));
-      })
-      .finally(() => setLoading(false));
-    // 依赖为空：错误文案改到渲染时才翻译（见上面的注释），load 里已经不再
-    // 读 liveT；语言切换靠渲染期重算，不需要重新请求。
+      });
+
+    // 两条并行；等两边都落定再解除 loading，避免列表晚到时光闪半页。
+    // 两条请求各自已有 catch（不会 reject），所以 finally 的产物不需要再兜；
+    // 用 void 显式表示「这个 promise 的结局不参与本函数的返回」。
+    void Promise.all([overviewRequest, packsRequest]).finally(() => setLoading(false));
   }, []);
   React.useEffect(() => {
     load();
   }, [load]);
 
-  return <KnowledgeView overview={overview} loading={loading} error={error} onRetry={load} />;
+  return (
+    <KnowledgeView
+      overview={overview}
+      loading={loading}
+      error={error}
+      onRetry={load}
+      packs={packs}
+      packsError={packsError}
+      generating={generating}
+      onOpen={ignoreProduct}
+      onGenerate={ignoreProduct}
+    />
+  );
 }

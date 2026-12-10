@@ -33,7 +33,12 @@ const pageState = {
   slots: [],
   cursor: 0,
   loadCallback: null,
-  api: { knowledgeOverview: () => Promise.reject(new Error("api stub not configured")) },
+  // 页面并行请求概览与产品列表（Task 3），两个都要有默认桩，否则未配置的用例会在
+  // 渲染期抛 "is not a function"，而不是走到它真正想断言的分支。
+  api: {
+    knowledgeOverview: () => Promise.reject(new Error("api stub not configured")),
+    knowledgePacks: () => Promise.resolve({ loaded: 0, total: 0, products: [] }),
+  },
   // mode: "manual" = 老用法（测试显式调 loadCallback，useEffect 不执行）；
   //       "mount"  = 新用法（useEffect 真实执行，由 mountPage 驱动挂载循环）。
   mode: "manual",
@@ -166,6 +171,12 @@ function overviewFixture(overrides = {}) {
 function apiError(status, message) {
   return Object.assign(new Error(message), { status });
 }
+// Task 3 起 KnowledgeView 多了产品列表相关的 props。这里给一份「列表为空、没有
+// 列表错误」的最小值，各用例按需覆盖——只关心统计卡/严重度的用例不必逐条写。
+const viewExtras = { packs: [], packsError: null, generating: null, onOpen: noop, onGenerate: noop };
+function packIssue(product, ref, message) {
+  return { product, kind: "product_load_failed", ref, message };
+}
 
 // i18n 实例是有状态的（changeLanguage 会改字典），各用例自己把语言摆正，避免顺序耦合。
 async function useLanguage(language) {
@@ -186,7 +197,8 @@ async function useLanguage(language) {
 //     （page.tsx 的 useEffect(() => load(), [load])）只在这条路径上被覆盖。
 //
 // 做法：给 page.tsx 单独挂一个 react 垫片，useState 落到可写的槽位数组上
-// （槽位下标就是 page.tsx 里 useState 的声明顺序：0=overview、1=loading、2=error），
+// （槽位下标就是 page.tsx 里 useState 的声明顺序：0=overview、1=loading、2=error，
+//  Task 3 追加的 3=packs、4=packsError），
 // useCallback 把 load 引用交出来。垫片是**渲染期**读 pageState 的，所以装载顺序无关。
 function installPageHarness() {
   pageReactShim = {
@@ -228,7 +240,12 @@ function installPageHarness() {
       pageState.pending.push({ effect, deps });
     },
   };
-  moduleStubs.set("@/lib/api", { api: { knowledgeOverview: (...args) => pageState.api.knowledgeOverview(...args) } });
+  moduleStubs.set("@/lib/api", {
+    api: {
+      knowledgeOverview: (...args) => pageState.api.knowledgeOverview(...args),
+      knowledgePacks: (...args) => pageState.api.knowledgePacks(...args),
+    },
+  });
 }
 installPageHarness();
 
@@ -251,9 +268,12 @@ function renderPage() {
   return renderToStaticMarkup(React.createElement(I18nextProvider, { i18n }, React.createElement(KnowledgePage)));
 }
 // 触发生产位置的 load()，并把 API 结果/错误灌进去。返回 promise 供 await。
+// 页面并行请求概览与产品列表（Task 3），两条都要给桩：只给概览时，产品列表那一路
+// 会在 catch 里再抛 TypeError，用例就跑到别的分支上去了。
 async function runLoad(outcome) {
   pageState.api = {
     knowledgeOverview: () => (outcome instanceof Error ? Promise.reject(outcome) : Promise.resolve(outcome)),
+    knowledgePacks: () => Promise.resolve({ loaded: 0, total: 0, products: [] }),
   };
   renderPage(); // 确保 loadCallback 已捕获（幂等）
   assert.equal(typeof pageState.loadCallback, "function", "page.tsx must expose load via useCallback");
@@ -262,6 +282,23 @@ async function runLoad(outcome) {
   await new Promise((resolve) => setTimeout(resolve, 0));
   await new Promise((resolve) => setTimeout(resolve, 0));
 }
+// 产品列表/概览两条并行请求的通用驱动：两个桩都由调用方给，其余同 runLoad。
+async function runLoadWith(stubs) {
+  pageState.api = stubs;
+  renderPage();
+  assert.equal(typeof pageState.loadCallback, "function", "page.tsx must expose load via useCallback");
+  pageState.loadCallback();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+}
+// 页面的 packs / packsError 槽位（Task 3 追加：3=packs、4=packsError）。
+function pagePacksSlot() {
+  return pageState.slots[3];
+}
+function pagePacksErrorSlot() {
+  return pageState.slots[4];
+}
+
 // 页面当前的 error 槽位（page.tsx 里 useState 的第 3 个：0=overview 1=loading 2=error）。
 function pageErrorSlot() {
   return pageState.slots[2];
@@ -486,10 +523,16 @@ test("other load failures render the failure alert with the server text", async 
 test("a fully failed product load keeps the cards, shows zero and flags the products card red", async () => {
   await useLanguage("en");
   const html = render(KnowledgeView, {
-    overview: overviewFixture({ products_loaded: 0, products_total: 3, severity: { critical: 1 } }),
+    overview: overviewFixture({
+      products_loaded: 0,
+      products_total: 3,
+      severity: { critical: 1 },
+      issues: [packIssue("alpha", "alpha/playbook.yaml", "alpha/playbook.yaml: no such file")],
+    }),
     loading: false,
     error: null,
     onRetry: noop,
+    ...viewExtras,
   });
   const cards = statCards(html);
 
@@ -504,8 +547,57 @@ test("a fully failed product load keeps the cards, shows zero and flags the prod
   // 且不能把其它卡一起染红——那会让告警失去定位作用。
   for (const card of cards.slice(1)) assert.doesNotMatch(card.valueClass, /text-rose-600/, card.label);
 
-  // 已知并接受（brief N6）：全失败时严重度条仍按现有数据渲染，空态文案由 Task 3 处理。
-  assert.match(visible(html), /Severity distribution/);
+  // N6（Task 3 落地）：全部产品加载失败时**不许**再画 SeverityBar。它会打出
+  // 「暂时没有利用面，无法统计严重度」——而真相是产品加载失败，那两句都在描述
+  // 「没有数据」，一句真一句假。这里反过来钉死新行为：专用提示 + issue 列表。
+  const text = visible(html);
+  assert.match(text, /Every product pack failed to load/, text);
+  assert.doesNotMatch(text, /No exploit surfaces yet/, text);
+  // 具体 issue 的 message 必须列出来（只说「失败了」等于没说原因）。
+  assert.match(text, /alpha\/playbook\.yaml: no such file/, text);
+  // 条形图与严重度徽标一个都不许有：有条形图就说明 SeverityBar 还是被渲染了。
+  assert.equal(barWidths(html).length, 0);
+  assert.doesNotMatch(html, /data-slot="badge"[^>]*>\s*<span class="size-2 rounded-full bg-red-600/, html);
+  // 告警是 destructive 的（红色 + role=alert），与「正常但没有数据」区分开。
+  assert.match(html, /text-destructive/);
+});
+
+test("a partially failed product load still renders the severity bar", async () => {
+  // 反向断言（N6 的另一半）：只要**还有产品加载成功**，severity 就是真实数据，
+  // 必须继续画条形图。把 allProductsFailed 写成 `products_loaded < products_total`
+  // 或 `products_total > 0` 时，这条会变红——那会把「部分失败」也误报成「全失败」。
+  await useLanguage("en");
+  const html = render(KnowledgeView, {
+    overview: overviewFixture({ products_loaded: 2, products_total: 3, severity: { critical: 1, high: 2 } }),
+    loading: false,
+    error: null,
+    onRetry: noop,
+    ...viewExtras,
+  });
+  const text = visible(html);
+  assert.doesNotMatch(text, /Every product pack failed to load/, text);
+  assert.match(text, /Critical 1/, text);
+  // 5 条严重度 ⇒ 1/3 与 2/3 的段宽（分母 = severity 所有值之和）。
+  assert.deepEqual(barWidths(html), [33.33333333333333, 66.66666666666666]);
+});
+
+test("a failed product list shows its own alert instead of the empty state", async () => {
+  // 产品列表取数失败时不能落到「还没有任何产品知识包」：那是把「取数失败」说成
+  // 「本来就没有」，与 N6 同一个假陈述问题。这里断言列表区改展错误告警与原文。
+  await useLanguage("en");
+  const html = render(KnowledgeView, {
+    overview: overviewFixture(),
+    loading: false,
+    error: null,
+    onRetry: noop,
+    ...viewExtras,
+    packs: [],
+    packsError: apiError(500, "packs exploded"),
+  });
+  const text = visible(html);
+  assert.match(text, /Could not load the product list: packs exploded/, text);
+  assert.doesNotMatch(text, /No product packs yet/, text);
+  assert.match(html, /text-destructive/);
 });
 
 test("error text is mapped at render time so a language switch retranslates the same error", async () => {
@@ -682,6 +774,78 @@ test("a 500 whose raw text equals the current language's not-installed wording i
   assert.doesNotMatch(visible(enHtml), /no knowledge pack directory configured/, visible(enHtml));
 });
 
+// ───────────── Task 3：页面与产品列表的接线（真实 page.tsx） ─────────────
+//
+// 这三条补的是一处真实缺口：产品列表是**并行**取的第二路，它的失败不该污染整页，
+// 而它的返回值是对象 `{loaded, total, products}` 而不是数组。只测 KnowledgeView
+// （喂 props）时，下面三种改法全都 26/26 全绿：
+//   - `setPacks(r.products ?? [])` 改成 `setPacks(r ?? [])`（把对象当数组存）；
+//   - 列表失败时顺手 `setError(...)`（一次列表抖动把整页统计卡全抹掉）；
+//   - 干脆不调 `api.knowledgePacks()`（列表区永远显示空态）。
+// 所以必须跑生产 catch/then。
+test("the page stores the products array out of the packs envelope", async () => {
+  resetPage();
+  const packs = [
+    { product: "alpha", entries: [], vulns: [], severity: {}, overrides: [], issues: [] },
+    { product: "beta", entries: [], vulns: [], severity: {}, overrides: [], issues: [] },
+  ];
+  await runLoadWith({
+    knowledgeOverview: () => Promise.resolve(overviewFixture()),
+    knowledgePacks: () => Promise.resolve({ loaded: 2, total: 2, products: packs }),
+  });
+
+  // 槽位里必须是**数组**（= 信封里的 products），不是信封本身。
+  const slot = pagePacksSlot();
+  assert.ok(Array.isArray(slot), `page must store the products array, got ${JSON.stringify(slot)}`);
+  assert.deepEqual(
+    slot.map((pack) => pack.product),
+    ["alpha", "beta"],
+  );
+  assert.equal(pagePacksErrorSlot(), null);
+  // 渲染层看得到这两行（端到端：取数 → 渲染都通了）。
+  const text = visible(renderPage());
+  assert.match(text, /Product packs/, text);
+  assert.match(text, /alpha/, text);
+  assert.match(text, /beta/, text);
+});
+
+test("a failed packs request stops at the list instead of failing the whole page", async () => {
+  resetPage();
+  await useLanguage("en");
+  const packsErr = apiError(500, "packs exploded");
+  await runLoadWith({
+    knowledgeOverview: () => Promise.resolve(overviewFixture()),
+    knowledgePacks: () => Promise.reject(packsErr),
+  });
+
+  // ① 概览成功 ⇒ 页面主状态没有 error（这是「不让整页崩」的判据）。
+  assert.equal(pageErrorSlot(), null, "a packs failure must not set the page error slot");
+  // ② 列表错误单独落在自己的槽位里，且是**原始引用**（渲染期才映射文案）。
+  assert.equal(pagePacksErrorSlot(), packsErr);
+  // ③ 列表数据被清空：留着上一轮的产品会让人以为它们是当前状态。
+  assert.deepEqual(pagePacksSlot(), []);
+  // ④ 渲染上：统计卡照常在，列表区改展错误告警（不是「还没有任何产品知识包」）。
+  const html = renderPage();
+  const text = visible(html);
+  assert.equal(statCards(html).length, 6, "the overview must still render");
+  assert.match(text, /Could not load the product list: packs exploded/, text);
+  assert.doesNotMatch(text, /No product packs yet/, text);
+});
+
+test("the page asks for the packs list on load", async () => {
+  // 不做「列表不取数」这种改法也全绿的漏检：数调用次数。
+  resetPage();
+  let calls = 0;
+  await runLoadWith({
+    knowledgeOverview: () => Promise.resolve(overviewFixture()),
+    knowledgePacks: () => {
+      calls++;
+      return Promise.resolve({ loaded: 0, total: 0, products: [] });
+    },
+  });
+  assert.equal(calls, 1, `api.knowledgePacks must be called exactly once on load, got ${calls}`);
+});
+
 test("mounting the page fetches once via useEffect and renders the six cards", async () => {
   // R36 / 复审 Minor-1：page.tsx 的 `useEffect(() => load(), [load])` 是**自动取数
   // 接线**。上一轮垫片的 useEffect 是空实现、测试手动调 load 回调，于是删掉那段
@@ -696,6 +860,7 @@ test("mounting the page fetches once via useEffect and renders the six cards", a
       calls++;
       return Promise.resolve(overviewFixture());
     },
+    knowledgePacks: () => Promise.resolve({ loaded: 0, total: 0, products: [] }),
   };
 
   // 首帧断言：此时还没有任何 effect 跑过，页面处于 loading 态（题目里「首次渲染

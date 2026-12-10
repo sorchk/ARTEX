@@ -1,6 +1,6 @@
 "use client";
 
-import { PackageSearchIcon, RefreshCwIcon } from "lucide-react";
+import { AlertTriangleIcon, PackageSearchIcon, RefreshCwIcon } from "lucide-react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -10,9 +10,10 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/
 import { Spinner } from "@/components/ui/spinner";
 import { useLiveTranslation } from "@/i18n/use-live-translation";
 import { knowledgeError } from "@/lib/knowledge-error";
-import type { KnowledgeOverview } from "@/lib/types";
+import type { KnowledgeIssue, KnowledgeOverview, KnowledgePack } from "@/lib/types";
 
 import type { KnowledgeLoadError } from "./knowledge-load-error";
+import { PackTable } from "./pack-table";
 import { SeverityBar } from "./severity-bar";
 import { StatTile } from "./stat-tile";
 
@@ -36,6 +37,12 @@ export interface KnowledgeViewProps {
   loading: boolean;
   error: KnowledgeLoadError | null;
   onRetry: () => void;
+  /** 产品包列表（Task 3）。取数失败时 packsError 有值，列表区改展错误而不是空态。 */
+  packs: KnowledgePack[];
+  packsError: unknown | null;
+  generating: string | null;
+  onOpen: (product: string) => void;
+  onGenerate: (product: string) => void;
 }
 
 // 后端只吐两种布局（surface/packlayer.go 的 LayoutLayered / LayoutLegacy）。
@@ -46,9 +53,21 @@ function layoutLabel(layout: string, translate: (key: string) => string): string
   return layout;
 }
 
-// 本页只做骨架：统计卡 + 严重度分布 + 布局标记 + 空态。
-// 产品列表在 Task 3、产品明细在 Task 4、实战度量在 Task 5。
-export function KnowledgeView({ overview, loading, error, onRetry }: KnowledgeViewProps) {
+// 「全部产品加载失败」时最多列几条 issue 的说明：再多的说明就不再是提示，而是噪音；
+// 剩下的用「还有 N 条」如实交代（与产品列表状态列同一口径）。
+const MAX_FAILURE_ISSUES = 5;
+
+export function KnowledgeView({
+  overview,
+  loading,
+  error,
+  onRetry,
+  packs,
+  packsError,
+  generating,
+  onOpen,
+  onGenerate,
+}: KnowledgeViewProps) {
   const { t: translate } = useLiveTranslation();
 
   // 503「未安装知识包」是明确状态，不能当成「0 个产品」的空数据。
@@ -57,6 +76,12 @@ export function KnowledgeView({ overview, loading, error, onRetry }: KnowledgeVi
   // 「装了包但一个产品都没有」也要落到空态：api.knowledgeOverview() 永远返回对象，
   // 所以单靠 overview === null 判断的话这条分支永远走不到。
   const isEmptyPack = overview !== null && overview.products_total === 0;
+  // N6：装载成功、但**一个产品都没装进来**。这时 severity 是空对象，SeverityBar 会
+  // 打「暂时没有利用面」——而真相是「产品全都加载失败了」。两句都在描述「没有数据」，
+  // 一句是真话、一句是假话，所以这个状态必须单独说：红色提示 + 具体 issue 列表。
+  const allProductsFailed = overview !== null && overview.products_loaded === 0 && overview.products_total > 0;
+  const failureIssues: KnowledgeIssue[] = allProductsFailed ? (overview.issues ?? []) : [];
+  const hiddenFailureIssues = Math.max(0, failureIssues.length - MAX_FAILURE_ISSUES);
 
   return (
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
@@ -145,9 +170,57 @@ export function KnowledgeView({ overview, loading, error, onRetry }: KnowledgeVi
               </CardTitle>
             </CardHeader>
             <CardContent>
-              <SeverityBar severity={overview.severity} />
+              {allProductsFailed ? (
+                // N6：不画 SeverityBar。空条形图 + 「暂时没有利用面」会把「加载失败」
+                // 说成「这个包本来就没有利用面」，是假陈述；这里如实说失败并列出原因。
+                <Alert variant="destructive">
+                  <AlertTriangleIcon />
+                  <AlertTitle>{translate("knowledge.packs.allFailed")}</AlertTitle>
+                  {failureIssues.length > 0 ? (
+                    <AlertDescription>
+                      <ul className="grid gap-1 text-xs">
+                        {failureIssues.slice(0, MAX_FAILURE_ISSUES).map((issue) => (
+                          // 同 pack-table：key 取 issue 自身身份，不用数组下标。
+                          <li key={`${issue.product}\u0000${issue.ref}\u0000${issue.message}`}>
+                            {translate("knowledge.packs.issueRef", {
+                              product: issue.product,
+                              message: issue.message,
+                            })}
+                          </li>
+                        ))}
+                      </ul>
+                      {hiddenFailureIssues > 0 ? (
+                        <span className="text-xs">
+                          {translate("knowledge.packs.moreIssues", { count: hiddenFailureIssues })}
+                        </span>
+                      ) : null}
+                    </AlertDescription>
+                  ) : null}
+                </Alert>
+              ) : (
+                <SeverityBar severity={overview.severity} />
+              )}
             </CardContent>
           </Card>
+
+          {/* 产品列表取数失败时不能落到「还没有任何产品知识包」——那会把取数失败
+              说成「本来就没有」，与 N6 同一个假陈述问题。 */}
+          {packsError ? (
+            <Alert variant="destructive">
+              <AlertTriangleIcon />
+              <AlertTitle>
+                {translate("knowledge.packs.loadFailed", { message: knowledgeError(packsError, translate) })}
+              </AlertTitle>
+              <AlertDescription>
+                <Button variant="outline" size="sm" className="w-fit" onClick={onRetry}>
+                  <RefreshCwIcon />
+                  {translate("common.retry")}
+                </Button>
+              </AlertDescription>
+            </Alert>
+          ) : (
+            <PackTable packs={packs} onOpen={onOpen} generating={generating} onGenerate={onGenerate} />
+          )}
         </>
       ) : null}
     </div>

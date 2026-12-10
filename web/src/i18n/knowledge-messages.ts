@@ -41,4 +41,34 @@ export const knowledgeMessages = {
   // 词表外的档（后端以后新增的档位 / 写错的 severity_hint）：没有专门文案，
   // 但数据必须可见，所以合成一个「其它」。
   "knowledge.severity.other": ["其它严重度", "Other severities"],
+  // ---- 产品包列表（Task 3）----
+  "knowledge.packs.title": ["产品知识包", "Product packs"],
+  "knowledge.packs.empty": ["还没有任何产品知识包", "No product packs yet"],
+  "knowledge.packs.column.product": ["产品", "Product"],
+  "knowledge.packs.column.entries": ["利用面", "Surfaces"],
+  "knowledge.packs.column.vulns": ["CVE", "CVEs"],
+  "knowledge.packs.column.severity": ["严重度", "Severity"],
+  "knowledge.packs.column.overrides": ["覆盖能力", "Overridden"],
+  "knowledge.packs.column.status": ["状态", "Status"],
+  "knowledge.packs.column.actions": ["操作", "Actions"],
+  "knowledge.packs.view": ["查看", "View"],
+  "knowledge.packs.generate": ["生成知识包", "Generate"],
+  "knowledge.packs.issueCount": ["{{count}} 个问题", "{{count}} issues"],
+  // 单数变体：仓库既有的 `_one`/`_other` 惯例（见 overview.taskCount）。没有它时
+  // count=1 会渲染成「1 issues」——英文界面上的一句语法错。
+  "knowledge.packs.issueCount_one": ["{{count}} 个问题", "{{count}} issue"],
+  "knowledge.packs.issueCount_other": ["{{count}} 个问题", "{{count}} issues"],
+  "knowledge.packs.moreIssues": ["还有 {{count}} 条问题", "{{count}} more issues"],
+  "knowledge.packs.moreIssues_one": ["还有 {{count}} 条问题", "{{count}} more issue"],
+  "knowledge.packs.moreIssues_other": ["还有 {{count}} 条问题", "{{count}} more issues"],
+  "knowledge.packs.loadFailed": ["加载产品列表失败：{{message}}", "Could not load the product list: {{message}}"],
+  "knowledge.packs.ok": ["正常", "OK"],
+  // N6（Task 2 复审遗留）：products_loaded === 0 且 products_total > 0 时，若继续画
+  // SeverityBar，它只会打出「暂时没有利用面」——而真相是「产品都加载失败了」。
+  // 两句都在描述「没有数据」，但一句是真话、一句是假话，所以这个状态必须单独说。
+  "knowledge.packs.allFailed": [
+    "所有产品的知识包都加载失败，无法统计严重度。",
+    "Every product pack failed to load, so severity cannot be counted.",
+  ],
+  "knowledge.packs.issueRef": ["{{product}}：{{message}}", "{{product}}: {{message}}"],
 } satisfies Record<string, readonly [string, string]>;
