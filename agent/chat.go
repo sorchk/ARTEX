@@ -195,10 +195,19 @@ func (c *ChatAgent) buildChatOptions(in chatOptsInput) agentcore.Options {
 // message always starts a fresh countdown. webSearch gates network search for
 // THIS agent (the global backend/key still come from the chat agent's config,
 // but each agent decides on/off). noShell bars the agent from executing any
-// command: the command-executing tools are denied at runtime (DisallowedTools),
-// on top of the server dropping them from the tool list. emit receives each
-// execution step (thinking / tool_use / tool_result / text / result), tagged
-// with the agent key as the worker lane.
+// command. Two layers, and they do NOT cover the same set:
+//   - the six built-in command-executing tools (Bash / shell_*) are removed from
+//     the tool list by the server AND denied at runtime via DisallowedTools
+//     (agent.NoShellToolNames) as a belt-and-braces second gate;
+//   - custom `command` / `script` tools have no built-in name to disallow, so
+//     DisallowedTools cannot express them — they are dropped from the tool list
+//     by the assembly-layer blacklist (server/assembly.go, driven by tools.kind)
+//     before the turn starts. MCP tools (mcp__*) are excluded one step earlier:
+//     no_shell and MCP bindings are mutually exclusive in both directions
+//     (db.ErrNoShellMCPBinding / db.ErrNoShellAgentHasMCPBindings).
+//
+// emit receives each execution step (thinking / tool_use / tool_result / text /
+// result), tagged with the agent key as the worker lane.
 func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message string, maxTurns int, maxDuration time.Duration, webSearch bool, noShell bool, emit func(db.Activity)) (string, error) {
 	sbMgr := sandbox.Default()
 	sandboxActive := sbMgr != nil && sbMgr.Enabled()

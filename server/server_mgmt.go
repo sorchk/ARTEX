@@ -286,6 +286,24 @@ func (s *Server) pgCreateAgent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, agentDTO(a))
 }
 
+// writeAgentFlagErr 把 agent 旗标写入（目前只有 no_shell 一个）的 db 层错误映射成
+// HTTP 状态码。
+//
+// 「绑着 MCP 服务的 agent 不能打开 no_shell」是**请求不合法**（配置面两个开关
+// 互斥），不是服务端故障 —— 必须回 409，且把 db 层写好的中文原因原样透出，
+// 前端 toast 直接显示它（「请先解绑 MCP 服务，再打开「不执行任何命令」」）。
+// 其余错误保持 500：那才是真的 DB 出问题。
+//
+// 所有能把 no_shell 置为 true 的入口（PATCH /agents/{key} 的三个分支、
+// PUT /agents/{key}/config）都经过这里，状态码口径才不会各写一遍、彼此漂移。
+func writeAgentFlagErr(w http.ResponseWriter, err error) {
+	if errors.Is(err, db.ErrNoShellAgentHasMCPBindings) {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeErr(w, 500, err.Error())
+}
+
 // pgUpdateAgent updates a custom agent's name/description (built-in agents rejected)
 // and toggles the no_shell runtime flag.
 //
@@ -295,7 +313,13 @@ func (s *Server) pgCreateAgent(w http.ResponseWriter, r *http.Request) {
 // no_shell 的 PATCH 不该被当成改名请求拒掉。
 // 自定义 agent 同样允许只带 no_shell 的 PATCH:旗标是运行期开关,不必绕道
 // PUT /config;此时 name/description 一律不动。
+//
+// 打开 no_shell 时若该 agent 还绑着 MCP 服务，db.SetAgentNoShell 会拒绝
+// （db.ErrNoShellAgentHasMCPBindings），这里回 409 并把原因原样给前端。
 func (s *Server) pgUpdateAgent(w http.ResponseWriter, r *http.Request) {
+	// 注意：PATCH 与 PUT /config 两条写路径都会调 pg.SetAgentNoShell，它的错误
+	// 必须走 writeAgentFlagErr —— 那里把 no_shell 与 MCP 的互斥判成 409，
+	// 而不是 500（见 writeAgentFlagErr 的注释）。
 	pg, a, ok := s.agentByKey(w, r)
 	if !ok {
 		return
@@ -321,7 +345,7 @@ func (s *Server) pgUpdateAgent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := pg.SetAgentNoShell(a.Key, *req.NoShell); err != nil {
-			writeErr(w, 500, err.Error())
+			writeAgentFlagErr(w, err)
 			return
 		}
 		writeJSON(w, 200, map[string]any{"ok": true})
@@ -355,7 +379,7 @@ func (s *Server) pgUpdateAgent(w http.ResponseWriter, r *http.Request) {
 		}
 		// 只改 no_shell，不动 name/description。
 		if err := pg.SetAgentNoShell(a.Key, *req.NoShell); err != nil {
-			writeErr(w, 500, err.Error())
+			writeAgentFlagErr(w, err)
 			return
 		}
 		writeJSON(w, 200, map[string]any{"ok": true})
@@ -368,7 +392,7 @@ func (s *Server) pgUpdateAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.NoShell != nil {
 		if err := pg.SetAgentNoShell(a.Key, *req.NoShell); err != nil {
-			writeErr(w, 500, err.Error())
+			writeAgentFlagErr(w, err)
 			return
 		}
 	}
@@ -494,7 +518,7 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.NoShell != nil {
 		if err := pg.SetAgentNoShell(a.Key, *req.NoShell); err != nil {
-			writeErr(w, 500, err.Error())
+			writeAgentFlagErr(w, err)
 			return
 		}
 	}

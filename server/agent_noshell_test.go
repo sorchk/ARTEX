@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // 漏洞知识包 Task 7：管理 API 透出并可改写 agents.no_shell。
@@ -320,4 +323,141 @@ func TestPatchBuiltinAgentNoShellEmptyBodyMessage(t *testing.T) {
 	if !bytes.Contains([]byte(body), []byte("未提供可修改字段")) {
 		t.Fatalf("PATCH {} error body = %s, want it to mention 未提供可修改字段", body)
 	}
+}
+
+// TestAgentNoShellRejectedWhenMCPBoundMedium1 是 Medium-1 的 HTTP 层回归钉：
+// 「先绑 MCP、再打开 no_shell」这条绕过路径必须在**每一个**写入口上被拒成 409。
+//
+// 覆盖 PATCH /api/agents/{key} 的三个分支（内置 agent、自定义只带 no_shell、
+// 自定义带 name）与 PUT /api/agents/{key}/config（前端 saveAgentConfig 的主写
+// 入口）。旧实现只打 WARN，装配层靠 agent.NoShellToolNames() 剔不掉 mcp__*
+// 工具 —— 于是这个组合仍能拉起 MCP 子进程。
+func TestAgentNoShellRejectedWhenMCPBoundMedium1(t *testing.T) {
+	h, m, tok := noshellFixture(t)
+
+	// 起一个专用 MCP 服务，绑定到被测 agent 上（名字带时间戳，避免与库里别的
+	// 服务撞车；用完删掉）。
+	mcpName := fmt.Sprintf("noshell_gate_%d", time.Now().UnixNano()%1_000_000_000)
+	mid, err := m.pg.SaveMCP(&db.MCPServer{
+		Name: mcpName, Transport: "stdio", Command: "npx",
+		Args: json.RawMessage(`["server-everything"]`), Env: json.RawMessage(`{}`), Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("SaveMCP: %v", err)
+	}
+	t.Cleanup(func() { _ = m.pg.DeleteMCP(mid) })
+
+	// agentByID 取内置/自定义 agent 的 id（绑定按 id 走）。
+	agentByID := func(key string) *db.Agent {
+		t.Helper()
+		a, err := m.pg.GetAgentByKey(key)
+		if err != nil || a == nil {
+			t.Fatalf("GetAgentByKey(%q): %v", key, err)
+		}
+		return a
+	}
+
+	// bindMCP 把 MCP 绑到一个当前没开 no_shell 的 agent 上，并登记解绑 + 复原
+	// no_shell 的清理（顺序：先关 no_shell，再解绑，否则清理本身会被门禁拦住）。
+	bindMCP := func(a *db.Agent) {
+		t.Helper()
+		origNoShell := a.NoShell
+		origMCP, _ := m.pg.AgentVisible(a.ID, "mcp")
+		if origNoShell {
+			// reporter/knowledge_author 之类默认就是 no_shell，先关掉才好绑。
+			if err := m.pg.SetAgentNoShell(a.Key, false); err != nil {
+				t.Fatalf("暂时关掉 %s 的 no_shell: %v", a.Key, err)
+			}
+		}
+		if err := m.pg.ToggleVisibility(a.ID, "mcp", mid, true); err != nil {
+			t.Fatalf("给 %s 绑 MCP: %v", a.Key, err)
+		}
+		// 还原顺序受门禁约束：先关 no_shell → 恢复原有绑定 → 再恢复 no_shell。
+		// 否则「绑着 MCP 又要把 no_shell 置 true」会被自己的门禁拦住，共享库
+		// 留下脏配置（knowledge_author 的默认值就是 true，别的用例依赖它）。
+		t.Cleanup(func() {
+			_ = m.pg.SetAgentNoShell(a.Key, false)
+			_ = m.pg.SetAgentVisibilityKind(a.ID, "mcp", origMCP)
+			if origNoShell {
+				_ = m.pg.SetAgentNoShell(a.Key, true)
+			}
+		})
+	}
+
+	// assertBlocked 断言「打开 no_shell」被拒成 409、文案可操作、且**没有落库**。
+	assertBlocked := func(label, key, method, path string, body any) {
+		t.Helper()
+		code, resp := noshellDo(t, h, tok, method, path, body)
+		if code != 409 {
+			t.Fatalf("%s: %s %s = %d, want 409（MCP 与 no_shell 互斥是请求不合法，不是 500）: %s",
+				label, method, path, code, resp)
+		}
+		if !strings.Contains(resp, "先解绑 MCP") {
+			t.Fatalf("%s: 409 文案没说清该怎么办: %s", label, resp)
+		}
+		if strings.Contains(resp, "ErrNoShellAgentHasMCPBindings") {
+			t.Fatalf("%s: 不该把内部 sentinel 直接甩给前端: %s", label, resp)
+		}
+		if a := agentByID(key); a.NoShell {
+			t.Fatalf("%s: 被拒绝的请求仍然把 %s 的 no_shell 置成了 true", label, key)
+		}
+	}
+
+	// 1) 内置 agent 分支：PATCH /api/agents/knowledge_author。
+	ka := agentByID("knowledge_author")
+	bindMCP(ka)
+	assertBlocked("PATCH 内置 agent", "knowledge_author", "PATCH", "/api/agents/knowledge_author",
+		map[string]any{"no_shell": true})
+	// 内置 agent 只带 name 依旧按老规矩 400（no_shell 路径的 409 不能把这个口径顶掉）。
+	if code, resp := noshellDo(t, h, tok, "PATCH", "/api/agents/knowledge_author",
+		map[string]any{"name": "x", "no_shell": true}); code != 400 {
+		t.Fatalf("内置 agent 带 name 应回 400，实际 %d: %s", code, resp)
+	}
+
+	// 2) 自定义 agent，只带 no_shell。
+	onlyKey := noshellCreateCustom(t, h, m, tok)
+	bindMCP(agentByID(onlyKey))
+	assertBlocked("PATCH 自定义(仅 no_shell)", onlyKey, "PATCH", "/api/agents/"+onlyKey,
+		map[string]any{"no_shell": true})
+
+	// 3) 自定义 agent，带 name + no_shell。
+	nameKey := noshellCreateCustom(t, h, m, tok)
+	bindMCP(agentByID(nameKey))
+	assertBlocked("PATCH 自定义(name+no_shell)", nameKey, "PATCH", "/api/agents/"+nameKey,
+		map[string]any{"name": "改名也要拦", "no_shell": true})
+
+	// 4) PUT /api/agents/{key}/config —— 前端 saveAgentConfig 的主写入口。
+	cfgKey := noshellCreateCustom(t, h, m, tok)
+	cfgAgent := agentByID(cfgKey)
+	bindMCP(cfgAgent)
+	assertBlocked("PUT config", cfgKey, "PUT", "/api/agents/"+cfgKey+"/config",
+		map[string]any{"no_shell": true})
+
+	// 5) 解绑之后同一条请求必须成功 —— 这不是「MCP 与 no_shell 永不共存」的粗暴封锁。
+	if err := m.pg.SetAgentVisibilityKind(cfgAgent.ID, "mcp", nil); err != nil {
+		t.Fatalf("解绑 MCP: %v", err)
+	}
+	if code, resp := noshellDo(t, h, tok, "PUT", "/api/agents/"+cfgKey+"/config",
+		map[string]any{"no_shell": true}); code != 200 {
+		t.Fatalf("解绑 MCP 后打开 no_shell 应回 200，实际 %d: %s", code, resp)
+	}
+	if a := agentByID(cfgKey); !a.NoShell {
+		t.Fatalf("解绑后 no_shell 没有落库")
+	}
+	// 6) 关掉方向永远放行（绑着 MCP 也能关）。
+	bindMCP(mustAgent(t, m, cfgKey))
+	if code, resp := noshellDo(t, h, tok, "PATCH", "/api/agents/"+cfgKey,
+		map[string]any{"no_shell": false}); code != 200 {
+		t.Fatalf("关掉 no_shell 不该被 MCP 绑定拦住，实际 %d: %s", code, resp)
+	}
+}
+
+// mustAgent 是 noshellDo/agentByID 之外的最小取值助手，供用例里复用的地方调用。
+func mustAgent(t *testing.T, m *Manager, key string) *db.Agent {
+	t.Helper()
+	a, err := m.pg.GetAgentByKey(key)
+	if err != nil || a == nil {
+		t.Fatalf("GetAgentByKey(%q): %v", key, err)
+	}
+	return a
 }

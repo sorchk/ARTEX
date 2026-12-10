@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"strings"
 	"time"
 )
@@ -676,56 +675,87 @@ func (d *DB) SetAgentWebSearch(key string, on bool) error {
 
 // SetAgentNoShell toggles whether an agent is barred from executing commands
 // (只读/写作型 agent,如知识包作者:只联网检索 + 写知识包草稿,不跑任何命令)。
-// SetAgentNoShell toggles the 「不执行任何命令」 flag of one agent.
 //
-// 打开时不去拆掉已有的 MCP 绑定：这是运行中的配置，硬拆会让 agent 突然丢工具。
-// 但**必须**留下痕迹——no_shell 的 agent 还能看到 MCP 服务（每次连接都会拉起
-// 子进程）就是一个逃逸口，得让人在日志里看见并自己决定要不要解绑。
+// 两个方向都要堵死，「不执行任何命令」这句承诺才站得住：
+//   - 绑定方向由 ensureMCPBindingAllowed 拦：no_shell 的 agent 绑不了 kind=mcp
+//     （ErrNoShellMCPBinding）；
+//   - **反方向就是这里**：agent 已经绑了 MCP 服务时，打开 no_shell 直接失败
+//     （ErrNoShellAgentHasMCPBindings），一行都不写。旧实现只打一条 WARN、照旧
+//     把 flag 置 true，于是「先绑 MCP、再打开 no_shell」就能留下一个仍会 exec
+//     子进程的 agent —— MCP 工具名是 mcp__*，既不在 tools 表里、也没有 kind，
+//     装配层的两套 no_shell 过滤（agent.NoShellToolNames 与 command/script
+//     自定义工具黑名单）一个都剔不掉。
+//
+// 关掉（on=false）永远放行：否则一旦误开 no_shell 就再也解不掉绑定。
+//
+// 判定与写入在**同一个事务**里、且先对 agents 那一行 FOR UPDATE：反方向并发
+// （一边开 no_shell 一边给同一 agent 绑 MCP）时两个方向看到的是同一份真相，
+// 不会两边都成功（绑定方向同样是先锁 agents 行，锁顺序一致，不会死锁）。
 func (d *DB) SetAgentNoShell(key string, on bool) error {
-	if _, err := d.Exec(`UPDATE agents SET no_shell=$1 WHERE key=$2`, on, key); err != nil {
+	if !on {
+		_, err := d.Exec(`UPDATE agents SET no_shell=false WHERE key=$1`, key)
 		return err
 	}
-	if on {
-		d.warnNoShellAgentWithMCP(key)
+	tx, err := d.Begin()
+	if err != nil {
+		return err
 	}
-	return nil
+	defer tx.Rollback()
+	agentID, err := lockAgentRowTx(tx, key)
+	if errors.Is(err, sql.ErrNoRows) {
+		// 旧行为：不存在的 key 静默无操作（调用方的 404 判定在别处）。
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("lock agent %q: %w", key, err)
+	}
+	bound, err := mcpBindingNamesTx(tx, agentID)
+	if err != nil {
+		return err
+	}
+	if len(bound) > 0 {
+		return fmt.Errorf("%w（已绑定：%s）", ErrNoShellAgentHasMCPBindings, strings.Join(bound, "、"))
+	}
+	if _, err := tx.Exec(`UPDATE agents SET no_shell=true WHERE id=$1`, agentID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
-// warnNoShellAgentWithMCP 在 no_shell 被打开后，把该 agent 仍然看得见的 MCP
-// 服务名打到 WARN 日志里。查不出来只记一条，不返回错误（不能因为日志失败就
-// 让开关失效）。
-func (d *DB) warnNoShellAgentWithMCP(key string) {
-	a, err := d.GetAgentByKey(key)
-	if err != nil || a == nil {
-		log.Printf("WARN [no_shell] 无法为 agent %q 检查 MCP 绑定: %v", key, err)
-		return
-	}
-	ids, err := d.AgentVisible(a.ID, "mcp")
+// lockAgentRowTx 锁住 agents 里那一行（SELECT … FOR UPDATE）并返回它的 id。
+//
+// no_shell 的两个方向（本函数的调用方 SetAgentNoShell，与 agent_visibility 的
+// 写入口）都先拿这把行锁再读对方的表，于是「先绑 MCP」与「先开 no_shell」
+// 两条并发路径被串行化，不会两个都通过检查。key 不存在时返回 sql.ErrNoRows。
+func lockAgentRowTx(tx *sql.Tx, key string) (int64, error) {
+	var id int64
+	err := tx.QueryRow(`SELECT id FROM agents WHERE key=$1 FOR UPDATE`, key).Scan(&id)
+	return id, err
+}
+
+// mcpBindingNamesTx 返回该 agent 当前**看得见**（enabled）的 MCP 服务名，用于在
+// 拒绝时告诉用户「先解绑哪一个」。服务行已被删掉时退化为 #<id>。
+//
+// 未启用的行不算绑定：那些行不会下发给 agent（AgentVisible 同样只看 enabled），
+// 而重新启用它们的方向本身就被 ensureMCPBindingAllowed 拦着。
+func mcpBindingNamesTx(tx *sql.Tx, agentID int64) ([]string, error) {
+	rows, err := tx.Query(`SELECT COALESCE(m.name, '#' || v.resource_id::text)
+FROM agent_visibility v LEFT JOIN mcp_servers m ON m.id = v.resource_id
+WHERE v.agent_id=$1 AND v.resource_kind='mcp' AND v.enabled
+ORDER BY v.resource_id`, agentID)
 	if err != nil {
-		log.Printf("WARN [no_shell] agent %q 的 MCP 可见性读取失败: %v", key, err)
-		return
+		return nil, fmt.Errorf("read mcp bindings of %d: %w", agentID, err)
 	}
-	if len(ids) == 0 {
-		return
-	}
-	names := make([]string, 0, len(ids))
-	for _, id := range ids {
-		names = append(names, fmt.Sprintf("%d", id))
-	}
-	if servers, serr := d.ListMCP(); serr == nil {
-		byID := map[int64]string{}
-		for _, sv := range servers {
-			byID[sv.ID] = sv.Name
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
 		}
-		for i, id := range ids {
-			if name, ok := byID[id]; ok {
-				names[i] = name
-			}
-		}
+		out = append(out, name)
 	}
-	log.Printf("WARN [no_shell] agent %q 被设为「不执行任何命令」，但仍绑定了 %d 个 MCP 服务（%s）："+
-		"连接 MCP 会拉起子进程，请到 agent 设置里手动解绑",
-		key, len(ids), strings.Join(names, "、"))
+	return out, rows.Err()
 }
 
 // SetAgentInteractiveShell toggles whether an agent gets the interactive shell
@@ -1148,10 +1178,21 @@ func (d *DB) ResourceAgents(kind string, resourceID int64) ([]int64, error) {
 // 要站得住，绑定这一关就必须堵死（放开＝配置面的一句话执行）。
 var ErrNoShellMCPBinding = errors.New("agent 开启了「不执行任何命令」，不能绑定 MCP 服务（连接 MCP 会拉起子进程）")
 
+// ErrNoShellAgentHasMCPBindings 是 ErrNoShellMCPBinding 的**反方向**拒绝原因：
+// 已经绑了 MCP 服务的 agent 不许打开 no_shell。
+//
+// 只堵一个方向等于没堵：先绑 MCP、再打开 no_shell，得到的 agent 仍然看得见
+// mcp__* 工具，装配层剔不掉（MCP 工具名不在 tools 表里、没有 kind、也匹配不上
+// agent.NoShellToolNames）。所以这一侧也必须是硬拒绝，不能只打 WARN。
+var ErrNoShellAgentHasMCPBindings = errors.New("agent 还绑定着 MCP 服务，不能开启「不执行任何命令」：请先解绑 MCP 服务，再打开「不执行任何命令」")
+
 // ensureMCPBindingAllowed 拦「给 no_shell 的 agent 绑 MCP」。
 //
 // 只在**开启**方向拦：清空（resourceIDs 为空 / toggle off）永远放行，否则一旦
 // 误开 no_shell 就再也解不掉了。
+//
+// 事务内写入请用 ensureMCPBindingAllowedTx：它先锁 agents 那一行，才能和
+// SetAgentNoShell 的反方向检查互斥。
 func (d *DB) ensureMCPBindingAllowed(agentID int64, kind string) error {
 	if kind != "mcp" {
 		return nil
@@ -1159,6 +1200,30 @@ func (d *DB) ensureMCPBindingAllowed(agentID int64, kind string) error {
 	noShell, err := d.AgentNoShell(agentID)
 	if err != nil {
 		return err
+	}
+	if noShell {
+		return ErrNoShellMCPBinding
+	}
+	return nil
+}
+
+// ensureMCPBindingAllowedTx 是 ensureMCPBindingAllowed 的事务内版本：在同一事务里
+// 先对 agents 那一行 FOR UPDATE，再读 no_shell。
+//
+// 为什么必须锁：不加锁时「读 no_shell=false ⇒ 通过」与 SetAgentNoShell 的
+// 「读 MCP 绑定为空 ⇒ 通过」可以交错，两边都通过 —— 又回到那个逃逸口。
+// 两边都按 agents 行 → agent_visibility 的固定顺序取锁，不会互相死锁。
+func ensureMCPBindingAllowedTx(tx *sql.Tx, agentID int64, kind string) error {
+	if kind != "mcp" {
+		return nil
+	}
+	var noShell bool
+	err := tx.QueryRow(`SELECT COALESCE(no_shell,false) FROM agents WHERE id=$1 FOR UPDATE`, agentID).Scan(&noShell)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read agents.no_shell of %d: %w", agentID, err)
 	}
 	if noShell {
 		return ErrNoShellMCPBinding
@@ -1184,19 +1249,19 @@ func (d *DB) AgentNoShell(agentID int64) (bool, error) {
 // an agent (agent-side bulk write). Bidirectional with the resource-side view —
 // both read/write the same agent_visibility rows.
 //
-// kind="mcp" 且要写入非空集合时，先过 no_shell 门禁（见 ensureMCPBindingAllowed）：
-// 拒绝时**一行都不写**（含不清空原有行，免得"拒绝"顺手把用户的绑定删掉）。
+// kind="mcp" 且要写入非空集合时，先过 no_shell 门禁（见 ensureMCPBindingAllowedTx）：
+// 拒绝时**一行都不写**（事务回滚，含不清空原有行，免得"拒绝"顺手把用户的绑定删掉）。
 func (d *DB) SetAgentVisibilityKind(agentID int64, kind string, resourceIDs []int64) error {
-	if len(resourceIDs) > 0 {
-		if err := d.ensureMCPBindingAllowed(agentID, kind); err != nil {
-			return err
-		}
-	}
 	tx, err := d.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if len(resourceIDs) > 0 {
+		if err := ensureMCPBindingAllowedTx(tx, agentID, kind); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.Exec(`DELETE FROM agent_visibility WHERE agent_id=$1 AND resource_kind=$2`, agentID, kind); err != nil {
 		return err
 	}
@@ -1210,14 +1275,24 @@ ON CONFLICT (agent_id,resource_kind,resource_id,mcp_tool_name) DO UPDATE SET ena
 }
 
 // ToggleVisibility sets one (agent, kind, resource) visibility on/off (idempotent).
+//
+// 打开方向（on=true）走事务 + agents 行锁，与 SetAgentNoShell 的反方向检查互斥
+// （见 ensureMCPBindingAllowedTx）；关闭方向不需要门禁，直接删行。
 func (d *DB) ToggleVisibility(agentID int64, kind string, resourceID int64, on bool) error {
 	if on {
-		if err := d.ensureMCPBindingAllowed(agentID, kind); err != nil {
+		tx, err := d.Begin()
+		if err != nil {
 			return err
 		}
-		_, err := d.Exec(`INSERT INTO agent_visibility(agent_id,resource_kind,resource_id,enabled) VALUES ($1,$2,$3,true)
-ON CONFLICT (agent_id,resource_kind,resource_id,mcp_tool_name) DO UPDATE SET enabled=true`, agentID, kind, resourceID)
-		return err
+		defer tx.Rollback()
+		if err := ensureMCPBindingAllowedTx(tx, agentID, kind); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO agent_visibility(agent_id,resource_kind,resource_id,enabled) VALUES ($1,$2,$3,true)
+ON CONFLICT (agent_id,resource_kind,resource_id,mcp_tool_name) DO UPDATE SET enabled=true`, agentID, kind, resourceID); err != nil {
+			return err
+		}
+		return tx.Commit()
 	}
 	_, err := d.Exec(`DELETE FROM agent_visibility WHERE agent_id=$1 AND resource_kind=$2 AND resource_id=$3`, agentID, kind, resourceID)
 	return err

@@ -113,9 +113,9 @@ func draftIDSuffix(n int) string {
 // 形如 weblogic-20261209040213-a7f3：前缀仍是 "<product>-<yyyymmddhhmmss>"，
 // 额外多了毫秒与随机段，任务书「冲突追加 -2/-3」的语义由重试逻辑承担。
 //
-// pg 参数保留是为了与知识包作者工具（knowledge_draft_write）的调用点一致；
-// 本函数不再做存在性探测——那正是 TOCTOU 的来源。
-func draftIDFor(_ *db.DB, product string) (string, error) {
+// 不带 *db.DB 参数：本函数不再做存在性探测（那正是 TOCTOU 的来源），只按
+// product + 时钟 + 随机后缀生成 id；撞主键由 insertKnowledgeDraftWithRetry 承担。
+func draftIDFor(product string) (string, error) {
 	now := time.Now().UTC()
 	return fmt.Sprintf("%s-%s%03d-%s",
 		product,
@@ -127,8 +127,14 @@ func draftIDFor(_ *db.DB, product string) (string, error) {
 
 // isUniqueViolationErr 判断 err 是否是主键/唯一键冲突（PostgreSQL SQLSTATE 23505）。
 //
-// 它用于「并发创建撞主键」的重试判定。db 包里**没有**同名导出，这里是
-// 全仓唯一的一份（`grep 'func IsUniqueViolation' db/*.go` 无命中）。
+// 它用于「并发创建撞主键」的重试判定。
+//
+// 别被名字骗了：这不是全仓唯一的一份判定。db 包里有**两份同名私有副本**——
+// taskCategoryUniqueViolation（db/task_categories.go）与 taskTemplateUniqueViolation
+// （db/task_templates.go），各自只服务一个写入口；db 包**没有**导出
+// IsUniqueViolation（`grep 'func IsUniqueViolation' db/*.go` 无命中），所以
+// server 层要判 23505 只能自己写一份。合并成公共 helper 属于跨包重构，不在
+// 本次修复范围内；这里只把「全仓唯一」这个错误说法纠正掉。
 func isUniqueViolationErr(err error) bool {
 	if err == nil {
 		return false
@@ -140,24 +146,42 @@ func isUniqueViolationErr(err error) bool {
 	return strings.Contains(err.Error(), "duplicate key value")
 }
 
+// draftInsertAttempt 是一次 INSERT 尝试，单独抽出来只为让测试能确定性地
+// 模拟「每次都撞 23505」——真实并发下要连续撞 5 次随机 id 基本构造不出来，
+// 而「重试用尽 ⇒ 409」这条映射必须被断言钉住（见
+// TestDraftInsertRetryExhaustedIsMappedTo409）。生产路径就是
+// pg.CreateKnowledgeDraft，没有别的实现。
+var draftInsertAttempt = func(pg *db.DB, dr db.KnowledgeDraft) error {
+	return pg.CreateKnowledgeDraft(dr)
+}
+
+// ErrDraftIDExhausted 表示「草稿 id 连续撞主键、重试用尽」。
+//
+// 这是**请求可重试**的冲突，不是服务端故障：draftCreateAttempts（5）次全新的
+// 随机 id 全部撞上同一产品的并发写入，语义上等同于「同一资源正在被并发创建」，
+// 与 23505 的语义一致 ⇒ REST 层回 409（旧实现回 500，客户端会当成后端崩了，
+// 实际上重发一次就可能成功）。
+var ErrDraftIDExhausted = errors.New("草稿 id 连续冲突，无法插入")
+
 // insertKnowledgeDraftWithRetry inserts one draft row and returns the id that
 // was actually stored.
 //
 // 评审 I-1：草稿 id 的生成与 INSERT 之间天然存在竞态——两个并发写入者可能
 // 挑到同一个 id。这里在**唯一键冲突**时换一个**全新**的随机 id 重试，
 // 最多 draftCreateAttempts（5）次；其它错误（例如 CHECK 约束失败）直接返回。
-// 全部重试都冲突才返回错误（⇒ HTTP 500），正常并发下不会走到这里。
+// 全部重试都冲突才返回错误，正常并发下不会走到这里。那种错误包了
+// ErrDraftIDExhausted，REST 层据此回 409（不是 500，见该变量的注释）。
 func insertKnowledgeDraftWithRetry(pg *db.DB, dr db.KnowledgeDraft) (string, error) {
 	id := dr.ID
 	for attempt := 1; attempt <= draftCreateAttempts; attempt++ {
-		err := pg.CreateKnowledgeDraft(dr)
+		err := draftInsertAttempt(pg, dr)
 		if err == nil {
 			return id, nil
 		}
 		if !isUniqueViolationErr(err) {
 			return "", err
 		}
-		next, genErr := draftIDFor(pg, dr.Product)
+		next, genErr := draftIDFor(dr.Product)
 		if genErr != nil {
 			return "", genErr
 		}
@@ -167,7 +191,21 @@ func insertKnowledgeDraftWithRetry(pg *db.DB, dr db.KnowledgeDraft) (string, err
 		dr.ID = next
 		id = next
 	}
-	return "", fmt.Errorf("草稿 id %q 连续冲突，无法插入", dr.ID)
+	return "", fmt.Errorf("%w（草稿 id %q，已重试 %d 次）", ErrDraftIDExhausted, dr.ID, draftCreateAttempts)
+}
+
+// writeDraftInsertErr 把「插入草稿失败」映射成 HTTP 状态码。
+//
+// 重试用尽（ErrDraftIDExhausted）＝同一产品的高并发创建争到了同一个 id，
+// 语义等同 PostgreSQL 23505：**请求可重试**，不是后端崩了 ⇒ 409。旧实现一律
+// 500，客户端把它当服务端故障、不敢重发，而重发一次往往就成功。
+// 其它错误保持 500，口径不变。
+func writeDraftInsertErr(w http.ResponseWriter, err error) {
+	if errors.Is(err, ErrDraftIDExhausted) {
+		writeErr(w, 409, err.Error())
+		return
+	}
+	writeErr(w, 500, "写入草稿失败: "+err.Error())
 }
 
 // createKnowledgeDraft handles POST /api/knowledge/drafts.
@@ -203,7 +241,7 @@ func (s *Server) createKnowledgeDraft(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "创建草稿目录失败: "+err.Error())
 		return
 	}
-	id, err := draftIDFor(pg, in.Product)
+	id, err := draftIDFor(in.Product)
 	if err != nil {
 		writeErr(w, 500, "生成草稿 id 失败: "+err.Error())
 		return
@@ -218,7 +256,7 @@ func (s *Server) createKnowledgeDraft(w http.ResponseWriter, r *http.Request) {
 		Dir:            dir,
 	})
 	if err != nil {
-		writeErr(w, 500, "写入草稿失败: "+err.Error())
+		writeDraftInsertErr(w, err)
 		return
 	}
 	stored, ok, err := pg.GetKnowledgeDraft(storedID)

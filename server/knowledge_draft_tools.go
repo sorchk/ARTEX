@@ -408,7 +408,7 @@ func (s *Server) ensureDraftRowForProduct(product, draftDir string) (string, err
 	if ok && dr.Status == "editing" {
 		return dr.ID, nil
 	}
-	id, err := draftIDFor(pg, product)
+	id, err := draftIDFor(product)
 	if err != nil {
 		return "", err
 	}

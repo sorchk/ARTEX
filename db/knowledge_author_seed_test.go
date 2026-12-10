@@ -1,8 +1,10 @@
 package db
 
 import (
+	"bytes"
 	"database/sql"
 	"fmt"
+	"log"
 	"net/url"
 	"strings"
 	"sync"
@@ -307,4 +309,95 @@ SELECT EXISTS(SELECT 1 FROM information_schema.columns
 	if a.NoShell {
 		t.Fatal("knowledge_author.no_shell = true, want false (二次启动重复触发了补种块)")
 	}
+}
+
+// TestSeedKnowledgeAuthorNoShellSkippedWhenMCPBound 守住第三条能把 no_shell 置
+// true 的路径：db.seedBuiltins 里的一次性补种。
+//
+// 补种块以前是裸 `UPDATE agents SET no_shell=true`，绕过了 db.SetAgentNoShell
+// 的反方向门禁（ErrNoShellAgentHasMCPBindings）。升级场景里「用户早就给
+// knowledge_author 绑了 MCP」完全可能，于是那次升级又是一次逃逸口。现在补种
+// 走 SetAgentNoShell：撞门禁时只记 WARN、**不**写一次性旗标（下次启动再试），
+// 不能既留下逃逸口又把种子标记成已完成。
+func TestSeedKnowledgeAuthorNoShellSkippedWhenMCPBound(t *testing.T) {
+	d := sharedDB(t)
+
+	// 前置：先解绑（可能残留），把 no_shell 关掉才能绑 MCP。
+	if err := d.SetAgentVisibilityKind(mustAgentID(t, d, "knowledge_author"), "mcp", nil); err != nil {
+		t.Fatalf("clear mcp bindings: %v", err)
+	}
+	if err := d.SetAgentNoShell("knowledge_author", false); err != nil {
+		t.Fatalf("clear no_shell: %v", err)
+	}
+	// 无论用例怎么走，最后都把共享库还原成「knowledge_author 是 no_shell、
+	// 补种旗标已完成」。顺序受门禁约束：先解绑 → 再开 no_shell → 再落旗标。
+	t.Cleanup(func() {
+		_ = d.SetAgentVisibilityKind(mustAgentID(t, d, "knowledge_author"), "mcp", nil)
+		_ = d.SetAgentNoShell("knowledge_author", true)
+		_ = d.SetSetting("knowledge_author_flags_v1", "true")
+	})
+
+	mid, err := d.SaveMCP(&MCPServer{
+		Name: "seed_noshell_mcp", Transport: "stdio", Command: "npx",
+		Args: []byte(`["server-everything"]`), Env: []byte(`{}`), Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("create mcp server: %v", err)
+	}
+	t.Cleanup(func() { _ = d.DeleteMCP(mid) })
+
+	kaID := mustAgentID(t, d, "knowledge_author")
+	if err := d.ToggleVisibility(kaID, "mcp", mid, true); err != nil {
+		t.Fatalf("bind mcp to knowledge_author: %v", err)
+	}
+
+	// 让一次性补种块重新具备触发条件。
+	if _, err := d.Exec(`DELETE FROM settings WHERE key='knowledge_author_flags_v1'`); err != nil {
+		t.Fatalf("reset seed flag: %v", err)
+	}
+
+	var logs bytes.Buffer
+	prevOut := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(prevOut) })
+
+	if err := d.seedBuiltins(); err != nil {
+		t.Fatalf("绑着 MCP 时补种不该整体失败（只该跳过 no_shell）: %v", err)
+	}
+
+	// 断言 1：门禁生效 —— no_shell 没被打开。
+	a, err := d.GetAgentByKey("knowledge_author")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a == nil {
+		t.Fatal("knowledge_author disappeared after seedBuiltins")
+	}
+	if a.NoShell {
+		t.Fatal("knowledge_author.no_shell = true, want false（补种绕过了 MCP 门禁）")
+	}
+	// 断言 2：一次性旗标**没有**被写成已完成 —— 下次启动要再试一次。
+	if v, ok, err := d.GetSetting("knowledge_author_flags_v1"); err != nil {
+		t.Fatal(err)
+	} else if ok && v == "true" {
+		t.Fatal("补种被门禁挡住却把 knowledge_author_flags_v1 标记成 true（逃逸口被永久化了）")
+	}
+	// 断言 3：留下痕迹，说明为什么没打开。
+	if out := logs.String(); !strings.Contains(out, "WARN [seed]") || !strings.Contains(out, "MCP") {
+		t.Fatalf("跳过一次 no_shell 补种却没有任何 WARN 痕迹: %q", out)
+	}
+	// 断言 4：web_search 的补种不受影响（旧实现一个 UPDATE 同时写两列，现在拆开了）。
+	if !a.WebSearch {
+		t.Fatal("knowledge_author.web_search = false, want true（no_shell 被挡不该连带丢掉 web_search 补种）")
+	}
+}
+
+// mustAgentID 取 builtin agent 的 id（补种用例里反复要按 id 绑定/解绑）。
+func mustAgentID(t *testing.T, d *DB, key string) int64 {
+	t.Helper()
+	a, err := d.GetAgentByKey(key)
+	if err != nil || a == nil {
+		t.Fatalf("GetAgentByKey(%q): %v", key, err)
+	}
+	return a.ID
 }

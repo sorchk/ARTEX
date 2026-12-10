@@ -8,6 +8,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"strings"
 	"time"
@@ -271,11 +272,24 @@ ON CONFLICT (agent_id, var_name) DO UPDATE
 	// 知识包作者只做「联网检索 + 写知识包草稿」,绝不执行命令(见 agents.no_shell)。
 	// 只命中 key='knowledge_author' 一行,不能误伤其它 agent;ON CONFLICT 分支同样
 	// 不回写 flag,用户后续在 UI 上的手动调整不会被种子覆盖。
+	//
+	// no_shell 走 SetAgentNoShell 而不是裸 UPDATE：它是这个 flag 的**唯一**写入点，
+	// 反方向的 MCP 门禁（ErrNoShellAgentHasMCPBindings）挂在那里。否则升级时
+	// 「用户早就给 knowledge_author 绑了 MCP」这条路径又是一次绕过。
+	// 撞上该拒绝时只记 WARN、**不**写 knowledge_author_flags_v1：下次启动再试,
+	// 不能既把逃逸口留下又把种子当成已完成。
 	if v, _, _ := d.GetSetting("knowledge_author_flags_v1"); v != "true" {
-		if _, err := d.Exec(`UPDATE agents SET no_shell=true, web_search=true WHERE key='knowledge_author'`); err != nil {
-			return fmt.Errorf("seed knowledge_author flags: %w", err)
+		if _, err := d.Exec(`UPDATE agents SET web_search=true WHERE key='knowledge_author'`); err != nil {
+			return fmt.Errorf("seed knowledge_author web_search: %w", err)
 		}
-		_ = d.SetSetting("knowledge_author_flags_v1", "true")
+		switch err := d.SetAgentNoShell("knowledge_author", true); {
+		case err == nil:
+			_ = d.SetSetting("knowledge_author_flags_v1", "true")
+		case errors.Is(err, ErrNoShellAgentHasMCPBindings):
+			log.Printf("WARN [seed] knowledge_author 已绑定 MCP 服务，本次不打开「不执行任何命令」（先解绑 MCP 再重启）: %v", err)
+		default:
+			return fmt.Errorf("seed knowledge_author no_shell: %w", err)
+		}
 	}
 	// Seed the built-in browser (Playwright) MCP once — enabled by default for
 	// report reproduction screenshots, using Playwright's bundled Chromium rather

@@ -14,7 +14,7 @@ whenToUse: 需要改动 knowledge/vuln/ 下任何数据文件时；需要新增�
 
 | 谁 | 管什么 |
 |---|---|
-| `validate.py`（+ `CHECKS.md` 定义的 14–21 项） | 引用完整性、id 格式、区间交集、`exclude` 必填、`grants` 有 probe 支撑、区间风格混用、`probe_group` 失效 |
+| `validate.py`（+ `CHECKS.md` 定义的 14–30 项） | 引用完整性、id 格式、区间交集、`exclude` 必填、`grants` 有 probe 支撑、区间风格混用、`probe_group` 失效 |
 | 本 SKILL | 正则折行引入字面空格、否定式误判、循环前置、`expect` 是否真的可观测、`grants` 是否过度授予、两条版本线是否串位 |
 
 **校验通过 ≠ 能用。** 一个过了 `--strict` 的知识包仍可能因为 `match` 写成折叠标量而永不命中、

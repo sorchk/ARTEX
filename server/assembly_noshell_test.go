@@ -469,3 +469,62 @@ func TestCreateCustomToolEndpointRejectsNoShellAgentBinding(t *testing.T) {
 		t.Fatalf("被拒的绑定仍然落库了: %+v", row)
 	}
 }
+
+// TestToolResolveNoShellFailsClosedWhenAgentRowUnreadable 是 Medium-2 的回归钉。
+//
+// 同一个布尔值（agent 是否 no_shell）在本仓库三处被读：本装配函数、本函数里
+// 读 tools 表失败的分支、server/conversations.go 启动回合前。后两处都是
+// fail-closed（读不到就当最坏情况），只有「读 agents 那一行失败」曾按
+// no_shell=false 处理 —— DB 抖一下（本仓库测试里满地 `sql: database is closed`）
+// 就把 Bash 和自定义 command 工具整套发给一个承诺「不执行任何命令」的 agent。
+//
+// 这里把 agents 表改名来制造读失败（和 tools 表那个用例同一手法）；断言
+//   - 命令执行类工具（Bash / shell_* / 自定义 command）一个都没下发；
+//   - 但**不是**一个工具都不下发 —— 承诺只针对「执行命令」，别的工具照常可用
+//     （这是我们这一侧选定的语义：不把偶发读失败放大成所有 agent 全瘫）。
+func TestToolResolveNoShellFailsClosedWhenAgentRowUnreadable(t *testing.T) {
+	s, pg := noshellAssemblyFixture(t)
+	base := noshellBaseTools(t, s)
+
+	// 一个自定义 command 工具，绑给一个**普通** agent（no_shell=false）：
+	// 正常路径下它应该出现在工具列表里（见 TestToolResolveNoShellDropsCommandCustomTool
+	// 的 worker 断言）。这里用它证明「读不到 agent 行」时它被剔除。
+	const workerKey = "worker"
+	const cmdKey = "noshell_probe_cmd_agentrow"
+	noshellCustomToolKey(t, pg, cmdKey, "command", []string{workerKey}, false)
+
+	var logs bytes.Buffer
+	prevOut := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(prevOut) })
+
+	// 让 GetAgentByKey 失败：把 agents 表挪走。
+	if _, err := pg.Exec(`ALTER TABLE agents RENAME TO agents_noshell_agentrow_probe`); err != nil {
+		t.Fatalf("rename agents: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := pg.Exec(`ALTER TABLE agents_noshell_agentrow_probe RENAME TO agents`); err != nil {
+			t.Fatalf("restore agents table: %v", err)
+		}
+	})
+
+	got := names(agent.ToolResolve(context.Background(), workerKey, base))
+
+	// 命令执行类工具必须全部缺席（Bash 来自 actool.DefaultTools()）。
+	for _, banned := range noshellBannedTools {
+		if _, ok := got[banned]; ok {
+			t.Fatalf("读不到 agent 行时仍下发了命令执行类工具 %q（应当 fail-closed）: %v", banned, got)
+		}
+	}
+	if _, ok := got[cmdKey]; ok {
+		t.Fatalf("读不到 agent 行时仍下发了自定义 command 工具 %q（应当 fail-closed）: %v", cmdKey, got)
+	}
+	// 不能矫枉过正成「零工具」：非执行类工具照常下发。
+	if len(got) == 0 {
+		t.Fatalf("读不到 agent 行时一个工具都没下发 —— 语义应是「按 no_shell 处理」，不是「全瘫」")
+	}
+	// 日志要留痕，说清用的是哪条兜底路径。
+	if out := logs.String(); !strings.Contains(out, "fail-closed") || !strings.Contains(out, workerKey) {
+		t.Fatalf("没有任何 fail-closed 日志留下痕迹: %q", out)
+	}
+}

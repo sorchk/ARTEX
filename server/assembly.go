@@ -297,12 +297,28 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		// The agent row is read ONCE here and reused by both branches below: two
 		// separate GetAgentByKey calls meant two windows where a failed read
 		// silently produced "not no_shell" (i.e. Bash handed out anyway).
+		//
+		// 读失败 ⇒ **fail-closed**：按「no_shell 开启」处理。同一个布尔值在本仓库
+		// 的另外两处也是 fail-closed —— 本函数下面「读 tools 表失败且已知 no_shell
+		// ⇒ 一个工具都不下发」，以及 server/conversations.go 里读**同一份** agent
+		// 行失败时直接中止回合。旧实现这里 fail-open：DB 抖一下（本仓库测试里满地
+		// `sql: database is closed`）就把 Bash 和自定义 command/script 工具整套发给
+		// 一个承诺「不执行任何命令」的 agent，只留一条 WARN。
+		//
+		// 为什么选「按 no_shell 处理」而不是「一个工具都不下发」：conversations.go
+		// 已经在同一失败上中止回合，这里再退回零工具只会把「偶发读失败」放大成所有
+		// agent 全瘫；而这里要守的承诺只有「不执行任何命令」一条 —— Bash / shell_*
+		// 与 command/script 自定义工具都剔除，其余工具照常可用。
+		//
+		// agent 行**不存在**（agentErr==nil && agentRow==nil）仍按未开启处理，与
+		// conversations.go「不存在即 fail-open」的判定保持一致：本次只收紧「读失败」
+		// 这一条路径。
 		agentRow, agentErr := pg.GetAgentByKey(agentKey)
 		if agentErr != nil {
-			log.Printf("WARN [tools] 读取 agent %q 失败：本次装配无法判断 no_shell/interactive_shell，按未开启处理（fail-open）: %v",
+			log.Printf("WARN [tools] 读取 agent %q 失败：无法判定 no_shell，本次按「不执行任何命令」处理（fail-closed，只剔除命令执行类工具）: %v",
 				agentKey, agentErr)
 		}
-		noShell := agentRow != nil && agentRow.NoShell
+		noShell := (agentRow != nil && agentRow.NoShell) || agentErr != nil
 
 		rows, err := pg.ListTools()
 		if err != nil {
@@ -314,7 +330,7 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 					agentKey, err)
 				return nil
 			}
-			log.Printf("WARN [tools] 读取工具表失败，按代码默认放行（未做绑定过滤；该 agent 是否 no_shell 未知或为 false）: %v", err)
+			log.Printf("WARN [tools] 读取工具表失败，按代码默认放行（未做绑定过滤；该 agent 已确认 no_shell=false —— 读不到 agent 行的那条路径在上面按 no_shell 处理，走不到这里）: %v", err)
 			return tools
 		}
 		byKey := make(map[string]*db.Tool, len(rows))

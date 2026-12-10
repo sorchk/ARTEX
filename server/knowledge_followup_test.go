@@ -102,8 +102,21 @@ func TestReporterBrowserScreenshotOnNoShellAgentSaysWhy(t *testing.T) {
 		}
 	}
 	// 记住原值，测完还原（共享库里别留脏配置）。
+	//
+	// 修复轮起「MCP 绑定」与「no_shell」两个方向都互斥
+	// （db.ErrNoShellAgentHasMCPBindings），而 reporter 默认就绑着 browser MCP
+	// （seedBuiltins 给报告截图用）。所以本用例必须先解绑 MCP 才能把 no_shell
+	// 打开；还原顺序也一样受门禁约束：先关 no_shell，再把 MCP 绑回去，否则
+	// 还原本身会被拦。
 	origNoShell := reporter.NoShell
-	t.Cleanup(func() { _ = s.m.pg.SetAgentNoShell("reporter", origNoShell) })
+	origMCP, _ := s.m.pg.AgentVisible(reporter.ID, "mcp")
+	t.Cleanup(func() {
+		_ = s.m.pg.SetAgentNoShell("reporter", origNoShell)
+		_ = s.m.pg.SetAgentVisibilityKind(reporter.ID, "mcp", origMCP)
+	})
+	if err := s.m.pg.SetAgentVisibilityKind(reporter.ID, "mcp", nil); err != nil {
+		t.Fatalf("解绑 reporter 的 MCP（打开 no_shell 的前置条件）: %v", err)
+	}
 	if err := s.m.pg.SetAgentNoShell("reporter", true); err != nil {
 		t.Fatal(err)
 	}

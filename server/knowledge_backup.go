@@ -18,7 +18,9 @@ import (
 // 漏洞知识包 Task 11：产品目录备份。
 //
 // 采纳草稿前，原来的 <PACK_ROOT>/<product> 会被整个挪到
-// <PACK_ROOT>/.drafts/<product>.bak.<UTC yyyymmddhhmmss>，这样：
+// <PACK_ROOT>/.drafts/<product>.bak.<UTC yyyymmddhhmmss.ffffff>Z-<4 位随机十六进制>，
+// 例如 weblogic.bak.20261209T040213.123456Z-a7f3（格式见 backupStampLayout 与
+// backupBaseName），这样：
 //   - 采纳出问题时可以把备份挪回去（回滚）；
 //   - 人也可以手动比对/回退。
 //
