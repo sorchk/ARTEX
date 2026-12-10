@@ -89,6 +89,9 @@ const chatState = {
     sendConversationMessage: () => Promise.reject(new Error("api stub not configured")),
     knowledgeValidateDraft: () => Promise.reject(new Error("api stub not configured")),
     conversationMsgDetail: () => Promise.resolve(""),
+    // Transcript 的**默认** detail 取数（接在 task 上，不是会话上）。抽屉一旦没把
+    // fetchDetail 传下去，Transcript 就会走这里——所以它必须可记录、可断言为空。
+    activityDetail: () => Promise.resolve({ detail: "task-scoped detail" }),
   },
 };
 
@@ -100,6 +103,9 @@ const records = {
   sheets: [],
   validatedCallback: 0,
   openChange: [],
+  // detail 取数的两条通道：会话级（正确）与 task 级（Transcript 的默认回落，错误）。
+  msgDetail: [],
+  activityDetail: [],
 };
 
 // react 垫片必须在任何模块 require("react") 之前就位：esModuleInterop 编译出的
@@ -207,9 +213,14 @@ function installStubs() {
         return chatState.api.knowledgeValidateDraft(id);
       },
       conversationMsgDetail: (id, seq) => {
-        records.msgDetail = records.msgDetail ?? [];
         records.msgDetail.push([id, seq]);
         return chatState.api.conversationMsgDetail(id, seq);
+      },
+      // 记录「有没有回落到 Transcript 的默认取数」：真实签名是 (seq, taskId),
+      // 返回 { detail }。抽屉正确的话这个函数**一次都不该被调用**。
+      activityDetail: (seq, task) => {
+        records.activityDetail.push([seq, task]);
+        return chatState.api.activityDetail(seq, task);
       },
     },
   });
@@ -315,6 +326,7 @@ function resetChat() {
   records.validatedCallback = 0;
   records.openChange = [];
   records.msgDetail = [];
+  records.activityDetail = [];
   jsxLog.length = 0;
   jsxRecording = true;
 }
@@ -367,6 +379,14 @@ function textareaProps() {
   const element = lastOf(MentionTextarea);
   assert.ok(element, "the composer must be rendered");
   return element.props;
+}
+
+// 抽屉标题：Sheet 替身把 SheetTitle 渲染成 `<h2 data-slot="sheet-title">`。
+// 单独取它而不是拿整页 visible(html)，否则别的文案（空态提示等）会污染标题断言。
+function sheetTitleText(html) {
+  const match = html.match(/<h2 data-slot="sheet-title">([\s\S]*?)<\/h2>/);
+  assert.ok(match, "the drawer must render a sheet title");
+  return visible(match[1]);
 }
 
 async function click(element) {
@@ -614,6 +634,141 @@ test("draft 为 null ⇒ 抽屉关着且不发请求", async () => {
       "but closed in every frame",
     );
     assert.deepEqual(records.messages, [], "no request while closed");
+  } finally {
+    await useLanguage("zh-CN");
+  }
+});
+
+// ───────────────────────── 修复轮 1：两条评审 Medium 的钉住 ─────────────────────────
+
+// Medium-1（契约 A.16/C.16）：抽屉传给 `Transcript` 的 `fetchDetail` **必须**走
+// `api.conversationMsgDetail(conversationId, seq)`，**不得**让 Transcript 落到它默认的
+// `api.activityDetail(seq, taskId)`（transcript.tsx:705）——那会拿会话里的 seq 去查
+// task 级活动表，取回空串或者别人的正文，界面上只表现为「消息正文短了」，绝不报错。
+//
+// 为什么由测试自己调 `fetchDetail` 而不是等 Transcript 自己取：Transcript 的取数挂在
+// `useInView` 的 effect 上，只有元素进入视口（IntersectionObserver）才触发；本装置用
+// `renderToStaticMarkup` 静态渲染，**任何 effect 都不会跑**。所以这里断言的是抽屉
+// 交出去的那个具名 prop 本身——它正是变异「删掉第 183 行」所砸掉的东西：
+// 删掉 ⇒ `typeof fetchDetail !== "function"`；改成 `api.activityDetail` ⇒ 记录落在
+// activityDetail 通道上。两条都会红（见交付报告的变异表）。
+test("detail 取数走 conversationMsgDetail(id, seq)，绝不回落到 api.activityDetail", async () => {
+  await useLanguage("zh-CN");
+  const previousDetail = chatState.api.conversationMsgDetail;
+  try {
+    chatState.api.conversationMessages = () =>
+      Promise.resolve({ items: [activityOf(1, "author turn one")], cursor: 1, running: false });
+    chatState.api.conversationMsgDetail = (id, seq) => Promise.resolve(`body of ${id}/${seq}`);
+    await mountChat();
+
+    // 先证明「有消息 ⇒ Transcript 真的渲染了」：没有这一步，下面的 prop 就是空谈。
+    assert.deepEqual(
+      transcriptProps().activity.map((item) => item.seq),
+      [1],
+      "Transcript must actually be rendered with a message for the detail path to exist",
+    );
+
+    const handed = transcriptProps();
+    assert.equal(
+      typeof handed.fetchDetail,
+      "function",
+      "the drawer must hand Transcript its own conversation-scoped fetchDetail (otherwise Transcript falls back to api.activityDetail)",
+    );
+
+    // 真的把两条 detail 取数打出去：id 来自 draft.conversation_id（数字 7），seq 是请求的那个。
+    const firstBody = await handed.fetchDetail(1);
+    const secondBody = await handed.fetchDetail(4);
+    // 「一个都不许回落」先断：这是契约的主句，也是变异「改走 api.activityDetail」砸中的地方。
+    assert.deepEqual(
+      records.activityDetail,
+      [],
+      "not a single detail request may fall through to the task-scoped api.activityDetail",
+    );
+    assert.deepEqual(
+      records.msgDetail,
+      [
+        [7, 1],
+        [7, 4],
+      ],
+      "detail is looked up on the conversation (numeric id), keyed by the requested seq",
+    );
+    assert.equal(firstBody, "body of 7/1", "the fetcher resolves to the message body");
+    assert.equal(secondBody, "body of 7/4", "any seq is forwarded as-is");
+
+    // 换草稿后必须是**新会话**的取数器（不许留下上一份草稿的闭包）。
+    await updateChat({ draft: draftOf({ id: "d2", product: "struts2", conversation_id: "8" }) });
+    const handedNext = transcriptProps();
+    const nextBody = await handedNext.fetchDetail(2);
+    assert.deepEqual(records.activityDetail, [], "still nothing on the task-scoped endpoint");
+    assert.deepEqual(
+      records.msgDetail,
+      [
+        [7, 1],
+        [7, 4],
+        [8, 2],
+      ],
+      "switching drafts switches the conversation id, not the seq",
+    );
+    assert.equal(nextBody, "body of 8/2", "the fetcher follows the open draft");
+  } finally {
+    chatState.api.conversationMsgDetail = previousDetail;
+    await useLanguage("zh-CN");
+  }
+});
+
+// Medium-2（契约 A.24/C）：抽屉标题是 Task 6 的 `knowledge.chat.drawerTitle`
+// （「知识包作者 · {{product}}」/ "Knowledge author · {{product}}"），**不是** Task 5 那个
+// 新建会话用的 `knowledge.chat.title`（「生成 {{product}} 知识包」/"Generate the {{product}}
+// knowledge pack"）。两句都是「…知识包…」，改错了不报错、只是把抽屉说成「生成知识包」，
+// 所以文案本身必须被断言，而且两种语言都要断。
+test("抽屉标题渲染 knowledge.chat.drawerTitle（中文），而不是 Task 5 的会话标题 knowledge.chat.title", async () => {
+  await useLanguage("zh-CN");
+  try {
+    chatState.api.conversationMessages = () => Promise.resolve({ items: [], cursor: 0, running: false });
+    await mountChat();
+
+    const title = sheetTitleText(chatState.html);
+    assert.equal(
+      title,
+      i18n.t("knowledge.chat.drawerTitle", { product: "weblogic" }),
+      "the drawer title is the drawerTitle key, rendered",
+    );
+    assert.ok(title.includes("知识包作者"), `the drawer title says who the drawer is for, got: ${title}`);
+    assert.ok(
+      !title.includes("生成"),
+      `the drawer title must not be Task 5's session title ("生成 … 知识包"), got: ${title}`,
+    );
+
+    // Task 5 的会话标题文案本身不能被顺手改掉：它是**另一句**话，两个键各有各的用途。
+    const sessionTitle = i18n.t("knowledge.chat.title", { product: "weblogic" });
+    assert.equal(sessionTitle, "生成 weblogic 知识包", "knowledge.chat.title still means the new-session title");
+    assert.notEqual(title, sessionTitle, "the drawer title and the session title must not be the same sentence");
+  } finally {
+    await useLanguage("zh-CN");
+  }
+});
+
+test("抽屉标题渲染 knowledge.chat.drawerTitle（英文），而不是 Task 5 的会话标题 knowledge.chat.title", async () => {
+  await useLanguage("en");
+  try {
+    chatState.api.conversationMessages = () => Promise.resolve({ items: [], cursor: 0, running: false });
+    await mountChat();
+
+    const title = sheetTitleText(chatState.html);
+    assert.equal(
+      title,
+      i18n.t("knowledge.chat.drawerTitle", { product: "weblogic" }),
+      "the drawer title is the drawerTitle key, rendered",
+    );
+    assert.ok(title.includes("Knowledge author"), `the drawer title says who the drawer is for, got: ${title}`);
+    assert.ok(
+      !title.includes("Generate the"),
+      `the drawer title must not be Task 5's session title ("Generate the … knowledge pack"), got: ${title}`,
+    );
+
+    const sessionTitle = i18n.t("knowledge.chat.title", { product: "weblogic" });
+    assert.equal(sessionTitle, "Generate the weblogic knowledge pack", "knowledge.chat.title keeps its copy");
+    assert.notEqual(title, sessionTitle, "the drawer title and the session title must not be the same sentence");
   } finally {
     await useLanguage("zh-CN");
   }

@@ -534,6 +534,45 @@ test("every pluralised key keeps its base key in every language", () => {
   );
 });
 
+// ───────────── M-8：知识包草稿的两个计数键必须「基键 + _one + _other」三件套齐备 ─────────────
+//
+// 缺口：上面那条规则只查「有变体 ⇒ 有基键」这一**个方向**。反方向（有基键、变体被删光）
+// 没人查：`knowledge.drafts.warnings` 少了 `_other` 时，英文 `count: 2` 会掉回
+// `warnings_one` 或直接显原文键，而全量用例仍然是绿的（评审变异 MUT-18）。
+//
+// ⛔ 这里**故意**只做定点断言，不写成全局规则：仓库里已有的 count 键只有基键一种形式
+// （annual.cover.activeDays、annual.findings.peakDay、annual.streak.weekdayOps、
+// annual.month.totalOps、annual.arsenal.sideQuestions），全局规则会把它们一起判红。
+const KNOWLEDGE_DRAFT_COUNT_KEYS = ["knowledge.drafts.validateFailed", "knowledge.drafts.warnings"];
+
+test("knowledge draft count keys ship a base key plus _one and _other in every language", async () => {
+  const violations = [];
+  for (const key of KNOWLEDGE_DRAFT_COUNT_KEYS) {
+    for (const [language, table] of Object.entries(resources)) {
+      for (const suffix of ["", "_one", "_other"]) {
+        if (!Object.hasOwn(table.translation, `${key}${suffix}`))
+          violations.push(`${language}: ${key}${suffix} missing`);
+      }
+    }
+  }
+  assert.deepEqual(
+    violations.sort(),
+    [],
+    `these count keys must resolve for a count-less lookup and for both plural forms:\n${violations.join("\n")}`,
+  );
+
+  // 资源存在还不够：两种 count 在英文下必须真的落到不同的变体上。
+  const i18n = createAppI18n();
+  await i18n.changeLanguage("en");
+  assert.equal(i18n.t("knowledge.drafts.warnings", { count: 1 }), "1 warning");
+  assert.equal(i18n.t("knowledge.drafts.warnings", { count: 2 }), "2 warnings");
+  assert.equal(i18n.t("knowledge.drafts.validateFailed", { count: 1 }), "Validation failed: 1 error");
+  assert.equal(i18n.t("knowledge.drafts.validateFailed", { count: 2 }), "Validation failed: 2 errors");
+  await i18n.changeLanguage("zh-CN");
+  assert.equal(i18n.t("knowledge.drafts.warnings", { count: 1 }), "1 条警告");
+  assert.equal(i18n.t("knowledge.drafts.validateFailed", { count: 2 }), "校验未通过：2 个错误");
+});
+
 test("a call without a count must resolve to a base key, never to a bare _other variant", () => {
   // ② 用法侧：扫全量源码里 t / liveT / translate / i18n.t 的字面量键。
   // 带 count 的调用允许只有复数变体（i18next 的 plural 解析），不带 count 的必须有基键。
