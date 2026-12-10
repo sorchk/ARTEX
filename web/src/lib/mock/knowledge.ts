@@ -13,9 +13,15 @@ import type {
 
 // 漏洞知识包的演示数据（Task 8）。
 //
-// 口径对齐仓库里真实的 knowledge/vuln/playbooks/*.yaml：产品名、entry id、CVE 写法
-// 与 playbook/vulns/*.jsonl 一致，演示页面看上去就是「一个装好的知识包」。但这里是
-// 一份手写的静态快照——mock **不解析** playbook.yaml，更不会写盘。
+// 口径对齐仓库里真实的 knowledge/vuln/ 数据，来源逐条可查：
+//   - 产品名 = knowledge/vuln/ 下的真实产品目录（bladex、h2）；
+//   - entry id / surface / cves / severity_hint 抄自 knowledge/vuln/<product>/playbook.yaml；
+//   - vuln 的 cve / affected_versions / severity / summary 抄自
+//     knowledge/vuln/<product>/vulns.jsonl；
+//   - surface 只取 knowledge/vuln/validate.py 的 VALID_SURFACES（页面会把
+//     entry.surface 原样渲染成 Badge，所以这里不能出现「看着像」的非法值）；
+//   - 覆盖口径 = 基线能力 id → 覆盖它的产品名（见下方 CAPABILITY_OVERRIDES）。
+// 但这里仍然是一份手写的静态快照——mock **不解析** playbook.yaml，更不会写盘。
 // 只有在 NEXT_PUBLIC_MOCK=1 时，mock/handler.ts 的 route() 才会短路到这里。
 //
 // 两条硬约定：
@@ -30,66 +36,42 @@ const PACK_ROOT = "/opt/artex/knowledge/vuln";
 // 首字符小写字母/数字，之后可含小写字母、数字与 . _ -。
 const DRAFT_PRODUCT_RE = /^[a-z0-9][a-z0-9._-]*$/;
 
-const weblogicEntries: KnowledgeEntry[] = [
-  {
-    entry: "weblogic_t3_deserialization",
-    name: "T3 协议反序列化（CVE-2015-4852 家族）",
-    surface: "t3",
-    cves: ["CVE-2015-4852", "CVE-2016-0638", "CVE-2018-2628"],
-    severity_hint: "critical",
-    product: "weblogic",
-    source_file: "weblogic/playbook.yaml",
-  },
-  {
-    entry: "weblogic_xmldecoder_rce",
-    name: "XMLDecoder 反序列化（wls-wsat）",
-    surface: "http",
-    cves: ["CVE-2017-10271", "CVE-2019-2725"],
-    severity_hint: "critical",
-    product: "weblogic",
-    source_file: "weblogic/playbook.yaml",
-  },
-  {
-    entry: "weblogic_console_weak_password",
-    name: "管理控制台弱口令 / 默认凭据",
-    surface: "http",
-    cves: [],
-    severity_hint: "high",
-    product: "weblogic",
-    source_file: "weblogic/playbook.yaml",
-  },
-];
+// ── 人工覆盖（overrides / overridden）────────────────────────────────────────
+//
+// **唯一真源**：基线能力 id → 覆盖该能力的产品名。这与
+// surface/pack.go:259-261「Overridden maps a baseline capability id to the
+// products that override it」以及 surface/packmerge.go:237-256
+// recordCapabilityOverrides（`p.Overridden[id] = append(p.Overridden[id], product)`）
+// 同一口径：**key 是能力 id（knowledge/vuln/capabilities.yaml），value 是产品名**。
+//
+// 两侧都从这里派生，正是后端做的事：
+//   - overview.overridden  ← server/knowledge_packs.go:391-395（拷一份 + 升序）
+//   - pack.overrides       ← server/knowledge_packs.go:346-355
+//                            knowledgeProductOverrides（按能力 id 升序）
+// 因此不变式「pack.overrides 里的每个能力 id 都在 overview.overridden 里，且值里
+// 含本产品名」是**结构性成立**的；一旦有人把 entry id 或中文散文塞进这里，
+// pack-detail-sheet.tsx 的 OverridesPane 就会渲染「被 0 个产品覆盖」的假陈述。
+const CAPABILITY_OVERRIDES: Record<string, string[]> = {
+  "auth.session_admin": ["bladex", "h2"],
+  "net.http_service": ["bladex"],
+  "svc.jdbc_exposed": ["h2"],
+};
 
-const weblogicVulns: KnowledgeVuln[] = [
-  {
-    cve: "CVE-2015-4852",
-    product: "weblogic",
-    severity: "critical",
-    surface: "t3",
-    summary: "T3 协议反序列化，未认证即可远程执行代码。",
-    playbook_entry: "weblogic_t3_deserialization",
-    affected_versions: ["<10.3.6.0.13", ">=12.1.3.0 <12.1.3.0.3"],
-  },
-  {
-    cve: "CVE-2017-10271",
-    product: "weblogic",
-    severity: "critical",
-    surface: "http",
-    summary: "wls-wsat 组件的 XMLDecoder 反序列化，未认证 RCE。",
-    playbook_entry: "weblogic_xmldecoder_rce",
-    affected_versions: ["<10.3.6.0.12", ">=12.1.3.0 <12.2.1.1.0"],
-  },
-  {
-    cve: "CVE-2019-2725",
-    product: "weblogic",
-    severity: "high",
-    surface: "http",
-    summary: "wls9_async_response 反序列化，未认证可执行命令。",
-    playbook_entry: "weblogic_xmldecoder_rce",
-    affected_versions: ["<10.3.6.0.13", ">=12.1.3.0 <12.1.3.0.4"],
-  },
-];
+// 对齐 knowledgeProductOverrides：给出该产品覆盖了哪些基线能力（能力 id 升序）。
+function productOverrides(product: string): string[] {
+  return Object.keys(CAPABILITY_OVERRIDES)
+    .filter((id) => CAPABILITY_OVERRIDES[id].includes(product))
+    .sort();
+}
 
+// 对齐 :391-395：每个值都拷一份并升序，绝不给 null（nil slice 的教训）。
+function overriddenMap(): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const [id, products] of Object.entries(CAPABILITY_OVERRIDES)) out[id] = [...products].sort();
+  return out;
+}
+
+// ── bladex（knowledge/vuln/bladex/playbook.yaml）──────────────────────────────
 const bladexEntries: KnowledgeEntry[] = [
   {
     entry: "bladex_sqli_updatexml",
@@ -102,7 +84,7 @@ const bladexEntries: KnowledgeEntry[] = [
   },
   {
     entry: "bladex_sqli_orderby",
-    name: "排序参数 ORDER BY 注入（ascs / desc）",
+    name: "排序参数（ascs/desc）ORDER BY 注入（log/api/list、UserMapper 自定义 SQL）",
     surface: "sqli",
     cves: ["CVE-2020-16165", "CVE-2022-27360"],
     severity_hint: "high",
@@ -111,22 +93,61 @@ const bladexEntries: KnowledgeEntry[] = [
   },
   {
     entry: "bladex_unauth_log_access",
-    name: "接口未鉴权导致日志 / 用户列表泄露",
-    surface: "auth",
-    cves: ["CVE-2021-37701"],
+    name: "网关默认配置下 /error/** 与 /log/** 不鉴权导致错误日志未授权访问",
+    surface: "auth_bypass",
+    cves: ["CVE-2023-40788"],
     severity_hint: "medium",
+    product: "bladex",
+    source_file: "bladex/playbook.yaml",
+  },
+  {
+    entry: "bladex_route_privilege_escalation",
+    name: "缺少权限控制框架导致路由级越权提权",
+    surface: "auth_bypass",
+    cves: ["CVE-2023-47458"],
+    severity_hint: "high",
     product: "bladex",
     source_file: "bladex/playbook.yaml",
   },
 ];
 
+// 抄自 knowledge/vuln/bladex/vulns.jsonl（cve / affected_versions / severity / summary）。
 const bladexVulns: KnowledgeVuln[] = [
+  {
+    cve: "CVE-2024-3039",
+    product: "bladex",
+    severity: "critical",
+    surface: "sqli",
+    summary:
+      "BladeX 3.4.0 的 /api/blade-user/export-user 接口 updatexml 参数存在 SQL 注入（NVD 评分 9.8），可经 MySQL 报错回显函数结果",
+    playbook_entry: "bladex_sqli_updatexml",
+    affected_versions: ["=3.4.0"],
+  },
+  {
+    cve: "CVE-2024-33332",
+    product: "bladex",
+    severity: "high",
+    surface: "sqli",
+    summary:
+      "SpringBlade 3.7.1 的 /api/blade-system/tenant/list 接口 updatexml 参数存在 SQL 注入（需携带 Blade-Auth 令牌）",
+    playbook_entry: "bladex_sqli_updatexml",
+    affected_versions: ["=3.7.1"],
+  },
+  {
+    cve: "CVE-2024-8023",
+    product: "bladex",
+    severity: "high",
+    surface: "sqli",
+    summary: "SpringBlade 4.1.0 及更早版本的 /api/blade-system/menu/list 接口 updatexml 参数存在 SQL 注入",
+    playbook_entry: "bladex_sqli_updatexml",
+    affected_versions: ["<4.1.1"],
+  },
   {
     cve: "CVE-2020-16165",
     product: "bladex",
     severity: "high",
     surface: "sqli",
-    summary: "SpringBlade 排序参数未做白名单校验，可注入 ORDER BY 子句。",
+    summary: "SpringBlade 2.7.1 及更早版本的 DAO/DTO 排序参数（ascs、desc）直接拼进 ORDER BY，形成 SQL 注入",
     playbook_entry: "bladex_sqli_orderby",
     affected_versions: ["<2.7.2"],
   },
@@ -135,39 +156,103 @@ const bladexVulns: KnowledgeVuln[] = [
     product: "bladex",
     severity: "high",
     surface: "sqli",
-    summary: "SpringBlade 列表接口排序参数可注入，报错回显型注入可读库。",
+    summary: "SpringBlade 3.2.0 及更早版本的 customSqlSegment 片段（blade-user 的 UserMapper.xml）存在 SQL 注入",
     playbook_entry: "bladex_sqli_orderby",
     affected_versions: ["<3.2.1"],
   },
   {
-    cve: "CVE-2021-37701",
+    cve: "CVE-2023-40788",
     product: "bladex",
     severity: "medium",
-    surface: "auth",
-    summary: "日志接口未校验角色，低权限会话可读取全量操作日志。",
+    surface: "auth_bypass",
+    summary:
+      "SpringBlade 3.6.0 及更早版本网关默认配置错误：/error/** 与 /log/** 路径不经过认证，服务端错误日志可被未授权读取",
     playbook_entry: "bladex_unauth_log_access",
-    affected_versions: ["<3.0.0"],
+    affected_versions: ["<3.6.1"],
+  },
+  {
+    cve: "CVE-2023-47458",
+    product: "bladex",
+    severity: "high",
+    surface: "auth_bypass",
+    summary: "SpringBlade 3.7.0 及更早版本未实现权限控制框架、用户权限控制不足，可通过直接构造路由在各功能上提权",
+    playbook_entry: "bladex_route_privilege_escalation",
+    affected_versions: ["<3.7.1"],
+  },
+];
+
+// ── h2（knowledge/vuln/h2/playbook.yaml）──────────────────────────────────────
+const h2Entries: KnowledgeEntry[] = [
+  {
+    entry: "jdbc_url_init_runscript",
+    name: "H2 INIT=RUNSCRIPT 远程加载脚本执行命令",
+    surface: "rce",
+    cves: ["CVE-2022-23221"],
+    severity_hint: "critical",
+    product: "h2",
+    source_file: "h2/playbook.yaml",
+  },
+  {
+    entry: "sql_alias_exec",
+    name: "H2 CREATE ALIAS 执行系统命令",
+    surface: "rce",
+    cves: ["CVE-2018-10054"],
+    severity_hint: "critical",
+    product: "h2",
+    source_file: "h2/playbook.yaml",
+  },
+  {
+    entry: "sql_file_access",
+    // playbook 里这条没有任何 CVE：空集合也必须是 []，不能是 null。
+    name: "H2 SQL 文件读写",
+    surface: "file_read",
+    cves: [],
+    severity_hint: "high",
+    product: "h2",
+    source_file: "h2/playbook.yaml",
+  },
+];
+
+// 抄自 knowledge/vuln/h2/vulns.jsonl。
+const h2Vulns: KnowledgeVuln[] = [
+  {
+    cve: "CVE-2022-23221",
+    product: "h2",
+    severity: "critical",
+    surface: "rce",
+    summary:
+      "H2 Console 在 JDBC URL 含 IGNORE_UNKNOWN_SETTINGS=TRUE;FORBID_CREATION=FALSE;INIT=RUNSCRIPT 时可远程执行代码",
+    playbook_entry: "jdbc_url_init_runscript",
+    affected_versions: ["<2.0.206", ">=2.1.0 <2.1.210"],
+  },
+  {
+    cve: "CVE-2018-10054",
+    product: "h2",
+    severity: "high",
+    surface: "rce",
+    summary: "H2 1.4.197 的 CREATE ALIAS 可执行任意 Java 代码（厂商立场：H2 不应部署在非受信网络）",
+    playbook_entry: "sql_alias_exec",
+    affected_versions: ["=1.4.197"],
   },
 ];
 
 const seedPacks: KnowledgePack[] = [
   {
-    product: "weblogic",
-    entries: weblogicEntries,
-    vulns: weblogicVulns,
-    // 严重度分布是「资产上实际命中的档位」，与 vulns 条数不必相等。
-    severity: { critical: 3, high: 2, medium: 1 },
-    // overrides / issues 演示里就是空的：两个包都加载成功、也没有人工覆盖。
-    // 空着也必须给 []（见文件头的第 2 条约定）。
-    overrides: [],
-    issues: [],
-  },
-  {
     product: "bladex",
     entries: bladexEntries,
     vulns: bladexVulns,
-    severity: { critical: 1, high: 3, medium: 2, low: 1 },
-    overrides: ["bladex_sqli_orderby：版本区间已按客户资产手动覆盖为 <3.2.1"],
+    // 严重度分布是「资产上实际命中的档位」，与 vulns 条数不必相等。
+    severity: { critical: 1, high: 5, medium: 1 },
+    // 本产品覆盖的基线能力 id（升序），从 CAPABILITY_OVERRIDES 派生，见文件上方注释。
+    overrides: productOverrides("bladex"),
+    issues: [],
+  },
+  {
+    product: "h2",
+    entries: h2Entries,
+    vulns: h2Vulns,
+    severity: { critical: 2, high: 1 },
+    overrides: productOverrides("h2"),
     issues: [],
   },
 ];
@@ -243,11 +328,11 @@ const COMPARISON_DISABLED: KnowledgeComparisonGroup = {
 // 采纳/丢弃只会动本次会话里建出来的草稿，随机打乱用例顺序也不会把徽章弄丢。
 const seedDrafts: KnowledgeDraft[] = [
   {
-    id: "draft-weblogic-t3",
-    product: "weblogic",
-    conversation_id: "conv-demo-weblogic",
+    id: "draft-h2-rce",
+    product: "h2",
+    conversation_id: "conv-demo-h2",
     status: "validated",
-    dir: `${PACK_ROOT}/.drafts/draft-weblogic-t3`,
+    dir: `${PACK_ROOT}/.drafts/draft-h2-rce`,
     validation: "ok",
     created_at: "2026-12-08T10:12:00Z",
     updated_at: "2026-12-08T10:40:00Z",
@@ -264,10 +349,32 @@ const seedDrafts: KnowledgeDraft[] = [
   },
 ];
 
+// 种子草稿是只读快照（见上方注释）：采纳它们只演示「留了备份」那一句，
+// 不真的把它们消耗掉，否则演示跑一轮之后「已校验」徽章就永久消失。
+const SEED_DRAFT_IDS = new Set(seedDrafts.map((row) => row.id));
+
+// 备份名的时间戳布局：server/knowledge_backup.go:36-38 的
+// backupStampLayout = "20060102T150405.000000Z"（UTC 微秒精度 + 尾部 Z）。
+function backupStamp(now: Date): string {
+  const iso = now.toISOString(); // 2026-12-10T06:02:23.123Z
+  const date = iso.slice(0, 10).replace(/-/g, "");
+  const time = iso.slice(11, 19).replace(/:/g, "");
+  // Date 只有毫秒精度，低三位补 0 当微秒位（形状仍然是 .000000）。
+  return `${date}T${time}.${iso.slice(20, 23).padEnd(6, "0")}Z`;
+}
+
+// 随机后缀是 **2 字节 = 4 位十六进制**（server/knowledge_backup.go:44-47）。
+function backupSuffix(): string {
+  return Math.floor(Math.random() * 0x1_0000)
+    .toString(16)
+    .padStart(4, "0");
+}
+
 export function createMockKnowledge() {
-  // 产品包是只读快照；草稿有状态（新建/校验/采纳/丢弃都会改它），
-  // 所以拷一份进闭包，别让调用方改到导出数据。
-  const packs = seedPacks;
+  // 产品包当只读快照：这里真的拷一份进闭包（不是共享引用），
+  // 免得将来某条路径改到导出数据。草稿有状态（新建/校验/采纳/丢弃都会改它），
+  // 同样拷一份。
+  const packs = structuredClone(seedPacks);
   const drafts: KnowledgeDraft[] = structuredClone(seedDrafts);
 
   const overview = (): KnowledgeOverview => ({
@@ -282,11 +389,9 @@ export function createMockKnowledge() {
     vulns: sumVulns(packs),
     techs: packs.length,
     severity: mergeSeverity(packs),
-    // 人工覆盖的例子：一条有内容、一条空着（空着也必须是 []，不能是 null）。
-    overridden: {
-      bladex_sqli_orderby: ["版本区间已按客户资产手动覆盖为 <3.2.1"],
-      weblogic_console_weak_password: [],
-    },
+    // 人工覆盖例子：key 是**基线能力 id**、value 是覆盖它的**产品名**（可为空数组，
+    // 但绝不 null）。与 pack.overrides 同源，故「被 N 个产品覆盖」不会是假陈述。
+    overridden: overriddenMap(),
     issues: [],
     metrics: { window_7d: WINDOW_7D, window_30d: WINDOW_30D },
   });
@@ -347,16 +452,23 @@ export function createMockKnowledge() {
 
   const adopt = (id: string): { adopted: boolean; backup: string } => {
     const draft = findDraft(id);
-    // 备份名与后端 server/knowledge_backup.go 同款：<product>.bak.<YYYYMMDDhhmmss>。
+    // 与线上 server/knowledge_validate.go:451-496 一致：status 不是 validated 的
+    // 草稿一律拒绝（后端回 409「草稿未通过校验，不能采纳」），且不产生备份。
+    // 这里用 {adopted:false, backup:""} 表达同一条拒绝：页面据此走「不能采纳」分支。
+    // 演示里没有真校验器（校验恒 ok=false），所以本次会话新建的草稿永远是 editing，
+    // 唯一可采纳的是种子那条 validated。
+    if (draft.status !== "validated") return { adopted: false, backup: "" };
+    // 备份名与后端 server/knowledge_backup.go 同款：
+    // <product>.bak.<YYYYMMDDThhmmss.微秒Z>-<4 位十六进制>，落在 <PACK_ROOT>/.drafts/ 下。
     // **必须非空**：空串会让页面走「已采纳（无备份）」分支，演示里就看不到留备份那句。
-    const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..*$/, "");
-    const backup = `${PACK_ROOT}/.drafts/${draft.product}.bak.${stamp}`;
-    // 演示模式没有真校验器（校验永远 ok=false），若照线上那样要求
-    // status === "validated" 才能采纳，除了种子那一条之外所有草稿都会 409。
-    // 页面本身仍然只在 validated 时放开按钮，所以这里不重复设闸。
-    draft.status = "adopted";
-    draft.validation = "";
-    draft.updated_at = new Date().toISOString();
+    const backup = `${PACK_ROOT}/.drafts/${draft.product}.bak.${backupStamp(new Date())}-${backupSuffix()}`;
+    // 种子草稿只读（见 seedDrafts 注释）：采纳它不消耗它，否则演示一轮之后
+    // 「已校验」徽章就没了，用例顺序也会互相污染。
+    if (!SEED_DRAFT_IDS.has(draft.id)) {
+      draft.status = "adopted";
+      draft.validation = "";
+      draft.updated_at = new Date().toISOString();
+    }
     return { adopted: true, backup };
   };
 

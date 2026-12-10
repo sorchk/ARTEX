@@ -365,11 +365,13 @@ test("demo knowledge packs keep the object envelope and list both products", asy
   assert.equal(typeof packs.total, "number");
   assert.ok(Array.isArray(packs.products), "products 必须是数组");
   assert.ok(hostArray(packs.products).length >= 2, "演示数据至少两个产品包");
+  // 产品名必须是 knowledge/vuln/ 下真实存在的产品目录：演示数据不能自造产品
+  // （曾经写过一个并不存在的 weblogic，页面上就成了「装了一个仓库里没有的包」）。
   assert.deepEqual(
     hostArray(packs.products)
       .map((pack) => pack.product)
       .sort(),
-    ["bladex", "weblogic"],
+    ["bladex", "h2"],
   );
 });
 
@@ -416,8 +418,10 @@ test("demo knowledge drafts carry both the editing and the validated badge", asy
 
 test("demo create draft echoes the requested product and lands in the list", async () => {
   const api = client(true);
-  const draft = await api.knowledgeCreateDraft("weblogic", "conv-demo");
-  assert.equal(draft.product, "weblogic");
+  // 刻意用 h2（不是最可能被硬编码的那个产品）：实现若把 product 写死成
+  // "weblogic"、或把请求体里的 product 丢掉，这条断言立刻变红。
+  const draft = await api.knowledgeCreateDraft("h2", "conv-demo");
+  assert.equal(draft.product, "h2");
   assert.equal(draft.conversation_id, "conv-demo");
   assert.ok(["editing", "validated", "adopted"].includes(draft.status));
   assert.ok(typeof draft.id === "string" && draft.id.length > 0);
@@ -446,12 +450,39 @@ test("demo draft validation surfaces both errors and warnings", async () => {
 
 test("demo draft adopt reports a non-empty backup path", async () => {
   const api = client(true);
-  const draft = await api.knowledgeCreateDraft("weblogic", "conv-demo");
-  const result = await api.knowledgeAdoptDraft(draft.id);
+  // 线上只允许采纳 status === "validated" 的草稿（server/knowledge_validate.go:451-496
+  // 对非 validated 一律 409），所以演示里可采纳的正是种子那条 validated——
+  // 本次会话新建的草稿永远是 editing，adopt 必须被拒绝（见下面那条用例）。
+  const drafts = await api.knowledgeDrafts();
+  const validated = hostArray(drafts).find((row) => row.status === "validated");
+  assert.ok(validated, "演示里必须有一条 validated 草稿，否则演示点不出「采纳」");
+  const result = await api.knowledgeAdoptDraft(validated.id);
   assert.equal(result.adopted, true);
   assert.equal(typeof result.backup, "string");
   // backup 为空串时 draft-list 会走「已采纳（无备份）」分支，演示里必须看到留备份那句。
   assert.ok(result.backup.trim().length > 0, "backup 必须是非空串");
+  // 名字口径对齐 server/knowledge_backup.go:36-51：
+  // <product>.bak.<YYYYMMDDThhmmss.<6 位微秒>Z-<4 位十六进制>。
+  assert.match(
+    result.backup,
+    new RegExp(`/${validated.product}\\.bak\\.\\d{8}T\\d{6}\\.\\d{6}Z-[0-9a-f]{4}$`),
+    `backup 名必须符合生产格式，实际是 ${result.backup}`,
+  );
+  // 采纳完草稿仍是 validated：种子草稿只读，否则「已校验」徽章会在演示里被吃掉。
+  const after = hostArray(await api.knowledgeDrafts()).find((row) => row.id === validated.id);
+  assert.equal(after?.status, "validated", "种子草稿是只读演示数据，采纳不该消耗它");
+});
+
+test("demo draft adopt refuses a draft that was never validated", async () => {
+  const api = client(true);
+  // 与线上同一条闸：status !== "validated" ⇒ 拒绝，且不给备份名。
+  const draft = await api.knowledgeCreateDraft("bladex", "conv-demo");
+  assert.equal(draft.status, "editing");
+  const result = await api.knowledgeAdoptDraft(draft.id);
+  assert.equal(result.adopted, false, "editing 草稿不能被采纳（线上是 409）");
+  assert.equal(result.backup, "", "被拒绝的采纳不能留下备份名");
+  const after = hostArray(await api.knowledgeDrafts()).find((row) => row.id === draft.id);
+  assert.equal(after?.status, "editing", "被拒绝的采纳不能改状态");
 });
 
 test("demo draft discard returns no body and does not throw", async () => {
@@ -499,4 +530,266 @@ test("the demo knowledge mock itself never emits null where a list is expected",
   // 未知路径交给 handler 的默认兜底，mock 自己不该把 null 漏出去。
   const unknown = raw("GET", "/knowledge/nope", q, {});
   assert.notEqual(unknown, null);
+});
+
+// ── 覆盖口径（overrides / overridden）与「演示数据必须是真数据」────────────────
+// 评审的 Medium：mock 曾经把 overrides / overridden 的键值域整套用错（playbook entry id
+// + 中文散文），于是 pack-detail-sheet.tsx 的 OverridesPane 查表必 miss，抽屉里渲染出
+// 「被 0 个产品覆盖」这句假陈述；而测试只断言了 Array.isArray，改成错的口径仍然全绿。
+// 下面这些用例把键域、值域、双向一致性和「数据真是 knowledge/vuln 里的」都钉住。
+
+// 仓库里真实的知识包根目录（web/src/lib → ../../../knowledge/vuln）。
+const VULN_DIR = path.join(__dirname, "..", "..", "..", "knowledge", "vuln");
+
+// 真实产品目录：<VULN_DIR>/<product>/playbook.yaml 存在才算一个产品。
+function realProductDirs() {
+  assert.ok(fs.existsSync(VULN_DIR), `找不到真实知识包目录 ${VULN_DIR}`);
+  return new Set(
+    fs
+      .readdirSync(VULN_DIR, { withFileTypes: true })
+      .filter((dirent) => dirent.isDirectory() && fs.existsSync(path.join(VULN_DIR, dirent.name, "playbook.yaml")))
+      .map((dirent) => dirent.name),
+  );
+}
+
+// 基线能力 id 清单，直读 knowledge/vuln/capabilities.yaml（不抄一份到测试里，
+// 免得仓库里的清单改了、测试还在替旧清单背书）。
+function capabilityIds() {
+  const source = fs.readFileSync(path.join(VULN_DIR, "capabilities.yaml"), "utf8");
+  const ids = new Set([...source.matchAll(/^\s+- id:\s+([a-z][a-z0-9]*\.[a-z0-9_]+)\s*$/gm)].map((m) => m[1]));
+  assert.ok(ids.size > 20, `capabilities.yaml 只解析出 ${ids.size} 个能力 id，解析大概率坏了`);
+  return ids;
+}
+
+// 合法 surface 集合，直读 knowledge/vuln/validate.py 的 VALID_SURFACES。
+function validSurfaces() {
+  const source = fs.readFileSync(path.join(VULN_DIR, "validate.py"), "utf8");
+  const block = source.match(/VALID_SURFACES\s*=\s*\{([\s\S]*?)\}/);
+  assert.ok(block, "validate.py 里读不到 VALID_SURFACES");
+  const names = new Set([...block[1].matchAll(/"([a-z_]+)"/g)].map((m) => m[1]));
+  assert.ok(names.size >= 5, `VALID_SURFACES 只解析出 ${names.size} 项，解析大概率坏了`);
+  return names;
+}
+
+// 一个真实产品的 playbook.yaml + vulns.jsonl 全文：entry id / CVE 必须能在里面找到。
+function realProductText(product) {
+  return ["playbook.yaml", "vulns.jsonl"]
+    .map((name) => path.join(VULN_DIR, product, name))
+    .filter((file) => fs.existsSync(file))
+    .map((file) => fs.readFileSync(file, "utf8"))
+    .join("\n");
+}
+
+test("demo knowledge overrides name baseline capabilities the overview maps back to the product", async () => {
+  // 不变式（评审 Medium 的本体）：对每个 pack.overrides 里的能力 id c，
+  //   overview.overridden[c] 必须**存在**且**包含本产品名**。
+  // 违反它 ⇒ OverridesPane 显示「被 0 个产品覆盖」，一个看着正常、实则假陈述的数字。
+  const api = client(true);
+  const overview = await api.knowledgeOverview();
+  const overridden = hostObject(overview.overridden);
+  const caps = capabilityIds();
+  const packs = hostArray((await api.knowledgePacks()).products);
+
+  let seen = 0;
+  for (const pack of packs) {
+    const overrides = hostArray(pack.overrides);
+    assert.deepEqual(
+      overrides,
+      [...overrides].sort(),
+      `${pack.product}.overrides 必须按能力 id 升序（对齐后端 knowledgeProductOverrides）`,
+    );
+    assert.equal(new Set(overrides).size, overrides.length, `${pack.product}.overrides 不能有重复能力 id`);
+    for (const capability of overrides) {
+      seen++;
+      // 键域：pack.overrides 的元素是**基线能力 id**，不是 playbook entry id、更不是散文。
+      assert.match(capability, /^[a-z][a-z0-9]*\.[a-z0-9_]+$/, `pack.overrides 里只能是能力 id，实际是 ${capability}`);
+      assert.ok(caps.has(capability), `${capability} 不是 capabilities.yaml 里的基线能力 id`);
+      assert.ok(
+        Object.hasOwn(overridden, capability),
+        `${pack.product} 覆盖了 ${capability}，但 overview.overridden 里没有这个键（抽屉会渲染「被 0 个产品覆盖」）`,
+      );
+      assert.ok(
+        hostArray(overridden[capability]).includes(pack.product),
+        `overview.overridden.${capability} 必须包含 ${pack.product}，实际是 ${JSON.stringify(overridden[capability])}`,
+      );
+    }
+  }
+  assert.ok(seen > 0, "演示数据里至少要有一个产品覆盖过基线能力，否则这条不变式是空转的");
+});
+
+test("demo knowledge override map maps capabilities to real product names in both directions", async () => {
+  const api = client(true);
+  const packs = hostArray((await api.knowledgePacks()).products);
+  const products = new Set(packs.map((pack) => pack.product));
+  const caps = capabilityIds();
+  const overridden = hostObject((await api.knowledgeOverview()).overridden);
+
+  const keys = Object.keys(overridden);
+  assert.deepEqual(
+    keys,
+    [...keys].sort(),
+    "overview.overridden 的键按能力 id 升序（对齐 server/knowledge_packs.go:391-395）",
+  );
+  assert.ok(keys.length > 0, "演示里要能看到人工覆盖，否则 OverridesPane 永远空着");
+
+  for (const [capability, value] of Object.entries(overridden)) {
+    // 键域：能力 id。
+    assert.match(
+      capability,
+      /^[a-z][a-z0-9]*\.[a-z0-9_]+$/,
+      `overview.overridden 的键必须是能力 id，实际是 ${capability}`,
+    );
+    assert.ok(caps.has(capability), `${capability} 不是 capabilities.yaml 里的基线能力 id`);
+    // 值域：**产品名数组**，不是散文、不是 null。
+    assert.ok(Array.isArray(value), `overview.overridden.${capability} 必须是数组`);
+    const covering = hostArray(value);
+    assert.ok(covering.length > 0, `overview.overridden.${capability} 是空数组：没人覆盖的能力不该出现在这个 map 里`);
+    assert.deepEqual(covering, [...covering].sort(), `overview.overridden.${capability} 的值必须升序`);
+    for (const product of covering) {
+      assert.ok(
+        products.has(product),
+        `overview.overridden.${capability} 的值 ${JSON.stringify(product)} 不是演示包的产品名（散文出现在这里就是键值域用错）`,
+      );
+      // 反向：该产品自己的 overrides 必须点名这个能力（双向一致）。
+      const pack = packs.find((row) => row.product === product);
+      assert.ok(
+        hostArray(pack.overrides).includes(capability),
+        `${product}.overrides 必须包含 ${capability}：overview.overridden 与 pack.overrides 必须互相印证`,
+      );
+    }
+  }
+});
+
+test("demo knowledge overview fills capabilities, signals, techs and the override map", async () => {
+  // 评审变异 M27：一次性删掉 capabilities / signals / techs / overridden 四个字段，
+  // 测试全绿存活 ⇒ 统计卡与覆盖区会静静变成空白。这里逐字段钉住类型与量级。
+  const api = client(true);
+  const overview = await api.knowledgeOverview();
+  assert.equal(typeof overview.layout, "string");
+  assert.ok(overview.layout.length > 0, "layout 必须有值（页面按它选布局）");
+  for (const field of ["entries", "capabilities", "signals", "vulns", "techs", "products_loaded", "products_total"]) {
+    assert.equal(typeof overview[field], "number", `overview.${field} 必须是数字`);
+    assert.ok(overview[field] > 0, `overview.${field} 不能是 0：统计卡会显示成空白`);
+  }
+  const overridden = hostObject(overview.overridden);
+  assert.ok(Object.keys(overridden).length > 0, "overview.overridden 不能是空对象");
+  for (const [capability, value] of Object.entries(overridden)) {
+    assert.ok(Array.isArray(value), `overview.overridden.${capability} 必须是数组`);
+    assert.ok(hostArray(value).length > 0, `overview.overridden.${capability} 不能是空数组`);
+  }
+});
+
+test("demo knowledge comparison reports orphan grants for both cohorts", async () => {
+  // 评审变异 M25：删掉 total_orphan_grants ⇒ 全绿存活，而 metrics-panel.tsx:88 的
+  // orphan 列真正读它，:95-97 的 toNumber() 会把 undefined 静默吞成 0。
+  const api = client(true);
+  const comparison = await api.knowledgeComparison();
+  for (const cohort of ["enabled", "disabled"]) {
+    const group = hostObject(comparison[cohort]);
+    for (const field of [
+      "tasks",
+      "rounds",
+      "avg_armed",
+      "avg_parked",
+      "avg_na",
+      "avg_version_unknown_ratio",
+      "avg_findings",
+      "avg_confirmed_findings",
+      "total_missed_signals",
+      "total_orphan_grants",
+    ]) {
+      assert.equal(typeof group[field], "number", `${cohort}.${field} 必须是数字`);
+      assert.ok(Number.isFinite(group[field]), `${cohort}.${field} 必须是有限数`);
+    }
+    assert.ok(group.total_orphan_grants >= 0, `${cohort}.total_orphan_grants 不能是负数`);
+  }
+  // 两组要给不同的数：两列一模一样就看不出「开/关知识包」的差别。
+  assert.notEqual(
+    hostObject(comparison.enabled).total_orphan_grants,
+    hostObject(comparison.disabled).total_orphan_grants,
+    "两组的 orphan 授权数必须不同，否则对比列是假的",
+  );
+});
+
+test("demo create draft echoes whichever real product it was asked for", async () => {
+  // 评审变异 M15：把 product 硬编码成 "weblogic" 仍然全绿。这里用两个真实产品各建一次，
+  // 断言回显恰好等于请求值且彼此不同 ⇒ 硬编码任何一个值都活不下来。
+  const api = client(true);
+  const first = await api.knowledgeCreateDraft("bladex", "conv-demo-a");
+  const second = await api.knowledgeCreateDraft("h2", "conv-demo-b");
+  assert.equal(first.product, "bladex");
+  assert.equal(second.product, "h2");
+  assert.notEqual(first.id, second.id, "两条草稿不能共用同一个 id");
+  assert.equal(first.conversation_id, "conv-demo-a");
+  assert.equal(second.conversation_id, "conv-demo-b");
+});
+
+test("demo knowledge entries use validate.py surfaces and CVEs that exist in the real playbooks", async () => {
+  const api = client(true);
+  const packs = hostArray((await api.knowledgePacks()).products);
+  const surfaces = validSurfaces();
+  // 仓库里检索不到的编造编号：真实数据里不该出现（曾经有一条 CVE-2021-37701）。
+  const fabricated = new Set(["CVE-2021-37701"]);
+
+  for (const pack of packs) {
+    const text = realProductText(pack.product);
+    const entries = hostArray(pack.entries);
+    assert.ok(entries.length > 0, `${pack.product} 的 entries 不能是空的`);
+    for (const entry of entries) {
+      // surface 会被 pack-detail-sheet.tsx 原样渲染成 Badge，非法值就是给用户看假分类。
+      assert.ok(
+        surfaces.has(entry.surface),
+        `${entry.entry} 的 surface=${JSON.stringify(entry.surface)} 不在 validate.py 的 VALID_SURFACES 里`,
+      );
+      assert.ok(text.includes(entry.entry), `${entry.entry} 在 knowledge/vuln/${pack.product}/playbook.yaml 里找不到`);
+      assert.ok(Array.isArray(entry.cves), `${entry.entry}.cves 必须是数组`);
+      for (const cve of hostArray(entry.cves)) {
+        assert.match(cve, /^CVE-\d{4}-\d{4,7}$/, `${entry.entry} 的 CVE 写法不合规：${cve}`);
+        assert.ok(!fabricated.has(cve), `${entry.entry} 用了仓库里不存在的编造编号 ${cve}`);
+        assert.ok(text.includes(cve), `${entry.entry} 的 ${cve} 在 knowledge/vuln/${pack.product} 的真实数据里找不到`);
+      }
+    }
+    for (const vuln of hostArray(pack.vulns)) {
+      assert.ok(
+        surfaces.has(vuln.surface),
+        `${vuln.cve} 的 surface=${JSON.stringify(vuln.surface)} 不在 VALID_SURFACES 里`,
+      );
+      assert.match(vuln.cve, /^CVE-\d{4}-\d{4,7}$/, `${vuln.cve} 的 CVE 写法不合规`);
+      assert.ok(!fabricated.has(vuln.cve), `vulns 里出现编造编号 ${vuln.cve}`);
+      assert.ok(text.includes(vuln.cve), `${vuln.cve} 在 knowledge/vuln/${pack.product} 的真实数据里找不到`);
+      assert.ok(text.includes(vuln.playbook_entry), `${vuln.cve} 的 playbook_entry ${vuln.playbook_entry} 不存在`);
+    }
+  }
+});
+
+test("demo knowledge products are real product directories under knowledge/vuln", async () => {
+  const api = client(true);
+  const dirs = realProductDirs();
+  const packs = hostArray((await api.knowledgePacks()).products);
+  for (const pack of packs) {
+    // 产品名必须是真实存在的目录名（曾经写过一个并不存在的 weblogic）。
+    assert.ok(
+      dirs.has(pack.product),
+      `产品 ${pack.product} 不在 knowledge/vuln/ 的产品目录里：${[...dirs].join(", ")}`,
+    );
+    for (const entry of hostArray(pack.entries)) {
+      assert.equal(entry.product, pack.product, `entry ${entry.entry} 的 product 必须与所属包一致`);
+      assert.equal(
+        entry.source_file,
+        `${pack.product}/playbook.yaml`,
+        `entry ${entry.entry} 的 source_file 必须指向真实文件`,
+      );
+      assert.ok(
+        fs.existsSync(path.join(VULN_DIR, entry.source_file)),
+        `source_file ${entry.source_file} 在仓库里不存在`,
+      );
+    }
+    for (const vuln of hostArray(pack.vulns)) {
+      assert.equal(vuln.product, pack.product, `vuln ${vuln.cve} 的 product 必须与所属包一致`);
+    }
+  }
+  // 草稿的产品名同样要是真产品，否则抽屉里点开会去找一个不存在的包。
+  for (const draft of hostArray(await api.knowledgeDrafts())) {
+    assert.ok(dirs.has(draft.product), `草稿 ${draft.id} 的产品 ${draft.product} 不是真实产品目录`);
+  }
 });
