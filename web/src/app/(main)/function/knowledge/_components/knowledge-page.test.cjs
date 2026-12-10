@@ -419,6 +419,7 @@ test("a loaded overview renders six stat cards carrying their own values", async
   const text = visible(html);
   assert.match(text, /Severity distribution/);
   assert.match(text, /Layout: Layered/);
+  await useLanguage("zh-CN");
 });
 
 test("an overview with zero products renders the empty state and no stat cards", async () => {
@@ -438,6 +439,7 @@ test("an overview with zero products renders the empty state and no stat cards",
   assert.match(text, /No knowledge pack installed/);
   assert.match(text, /no knowledge pack directory configured/);
   assert.doesNotMatch(text, /Knowledge packs/);
+  await useLanguage("zh-CN");
 });
 
 // M-1 修法：fixture 必须是**语言相关**的。
@@ -501,6 +503,7 @@ test("a not-installed 503 renders the not-installed branch instead of a load fai
   assert.doesNotMatch(lookalikeText, /no knowledge pack directory configured/, lookalikeText);
   assert.match(lookalike, /text-destructive/);
   assert.equal(statCards(lookalike).length, 0);
+  await useLanguage("zh-CN");
 });
 
 test("other load failures render the failure alert with the server text", async () => {
@@ -518,6 +521,7 @@ test("other load failures render the failure alert with the server text", async 
   // destructive 告警才有 role="alert" + destructive 类；未安装分支用的是普通 Alert。
   assert.match(html, /role="alert"/);
   assert.match(html, /text-destructive/);
+  await useLanguage("zh-CN");
 });
 
 test("a fully failed product load keeps the cards, shows zero and flags the products card red", async () => {
@@ -560,6 +564,7 @@ test("a fully failed product load keeps the cards, shows zero and flags the prod
   assert.doesNotMatch(html, /data-slot="badge"[^>]*>\s*<span class="size-2 rounded-full bg-red-600/, html);
   // 告警是 destructive 的（红色 + role=alert），与「正常但没有数据」区分开。
   assert.match(html, /text-destructive/);
+  await useLanguage("zh-CN");
 });
 
 test("a partially failed product load still renders the severity bar", async () => {
@@ -579,6 +584,7 @@ test("a partially failed product load still renders the severity bar", async () 
   assert.match(text, /Critical 1/, text);
   // 5 条严重度 ⇒ 1/3 与 2/3 的段宽（分母 = severity 所有值之和）。
   assert.deepEqual(barWidths(html), [33.33333333333333, 66.66666666666666]);
+  await useLanguage("zh-CN");
 });
 
 test("a failed product list shows its own alert instead of the empty state", async () => {
@@ -598,6 +604,7 @@ test("a failed product list shows its own alert instead of the empty state", asy
   assert.match(text, /Could not load the product list: packs exploded/, text);
   assert.doesNotMatch(text, /No product packs yet/, text);
   assert.match(html, /text-destructive/);
+  await useLanguage("zh-CN");
 });
 
 test("error text is mapped at render time so a language switch retranslates the same error", async () => {
@@ -632,6 +639,7 @@ test("error text is mapped at render time so a language switch retranslates the 
   assert.match(visible(render(KnowledgeView, notInstalledProps)), /未安装知识包/);
   await useLanguage("en");
   assert.match(visible(render(KnowledgeView, notInstalledProps)), /Knowledge pack is not installed/);
+  await useLanguage("zh-CN");
 });
 
 // ───────────── R33：在**真实生产位置**（page.tsx 的 catch）钉住 M2 ─────────────
@@ -694,6 +702,7 @@ test("the page renders language-dependent error text from the same error object"
   assert.doesNotMatch(chinese, /Could not load/, chinese);
   // 同一个 error 对象、两次渲染，error 槽位的引用没被替换过。
   assert.equal(pageErrorSlot().err, err);
+  await useLanguage("zh-CN");
 });
 
 test("a lookalike message behind HTTP 500 is not treated as not-installed on the real catch path", async () => {
@@ -723,6 +732,7 @@ test("a lookalike message behind HTTP 500 is not treated as not-installed on the
   // 分支独有的说明文案 knowledge.empty.description——它只在那条分支渲染。
   assert.doesNotMatch(text, /no knowledge pack directory configured/, text);
   assert.equal(statCards(renderPage()).length, 0, "the failure branch must not render stat cards");
+  await useLanguage("zh-CN");
 });
 
 test("a 500 whose raw text equals the current language's not-installed wording is still a failure", async () => {
@@ -772,6 +782,7 @@ test("a 500 whose raw text equals the current language's not-installed wording i
   const enHtml = renderPage();
   assert.ok(visible(enHtml).includes(`Could not load the knowledge pack: ${enNotInstalled}`), visible(enHtml));
   assert.doesNotMatch(visible(enHtml), /no knowledge pack directory configured/, visible(enHtml));
+  await useLanguage("zh-CN");
 });
 
 // ───────────── Task 3：页面与产品列表的接线（真实 page.tsx） ─────────────
@@ -785,6 +796,10 @@ test("a 500 whose raw text equals the current language's not-installed wording i
 // 所以必须跑生产 catch/then。
 test("the page stores the products array out of the packs envelope", async () => {
   resetPage();
+  // M-1：这条用例断言英文文案，必须**自己**把语言钉到 en。少了这一行时，它的通过
+  // 只依赖前一条用例（「500 whose raw text …」）残留的 en 状态：单跑 / 提到文件最前
+  // / 任何重排都会红（复审实测 1/0/1）。顺序无关不是靠运气，是靠这句。
+  await useLanguage("en");
   const packs = [
     { product: "alpha", entries: [], vulns: [], severity: {}, overrides: [], issues: [] },
     { product: "beta", entries: [], vulns: [], severity: {}, overrides: [], issues: [] },
@@ -807,11 +822,37 @@ test("the page stores the products array out of the packs envelope", async () =>
   assert.match(text, /Product packs/, text);
   assert.match(text, /alpha/, text);
   assert.match(text, /beta/, text);
+  await useLanguage("zh-CN");
 });
 
 test("a failed packs request stops at the list instead of failing the whole page", async () => {
   resetPage();
   await useLanguage("en");
+
+  // 先成功一次，把列表槽位**真的填上数据**。
+  // M-2：page.tsx 里 packs 的 initial 就是 `[]`，且测试垫片首帧用 initial 填槽位，
+  // 所以「失败后 slot === []」在 catch 里根本没有 setPacks([]) 时照样成立——那是一条
+  // 恒真的空转断言（复审删掉 setPacks([]) 后 29/29 仍全绿）。只有先成功后失败，
+  // ③ 才有负荷：留着旧数据的实现会让槽位停在 stale-alpha/stale-beta。
+  await runLoadWith({
+    knowledgeOverview: () => Promise.resolve(overviewFixture()),
+    knowledgePacks: () =>
+      Promise.resolve({
+        loaded: 2,
+        total: 2,
+        products: [
+          { product: "stale-alpha", entries: [], vulns: [], severity: {}, overrides: [], issues: [] },
+          { product: "stale-beta", entries: [], vulns: [], severity: {}, overrides: [], issues: [] },
+        ],
+      }),
+  });
+  // 前置条件（先证明确实填上去了）：否则 ③ 又退化成「[] === []」。
+  assert.deepEqual(
+    pagePacksSlot().map((pack) => pack.product),
+    ["stale-alpha", "stale-beta"],
+  );
+  assert.equal(pagePacksErrorSlot(), null);
+
   const packsErr = apiError(500, "packs exploded");
   await runLoadWith({
     knowledgeOverview: () => Promise.resolve(overviewFixture()),
@@ -822,7 +863,8 @@ test("a failed packs request stops at the list instead of failing the whole page
   assert.equal(pageErrorSlot(), null, "a packs failure must not set the page error slot");
   // ② 列表错误单独落在自己的槽位里，且是**原始引用**（渲染期才映射文案）。
   assert.equal(pagePacksErrorSlot(), packsErr);
-  // ③ 列表数据被清空：留着上一轮的产品会让人以为它们是当前状态。
+  // ③ 列表数据被清空：删掉 page.tsx 的 setPacks([]) 时，槽位会留着上一轮的两个产品
+  //    ⇒ 这条变红（复审 M-2 的缺口就是补在这里）。
   assert.deepEqual(pagePacksSlot(), []);
   // ④ 渲染上：统计卡照常在，列表区改展错误告警（不是「还没有任何产品知识包」）。
   const html = renderPage();
@@ -830,6 +872,7 @@ test("a failed packs request stops at the list instead of failing the whole page
   assert.equal(statCards(html).length, 6, "the overview must still render");
   assert.match(text, /Could not load the product list: packs exploded/, text);
   assert.doesNotMatch(text, /No product packs yet/, text);
+  await useLanguage("zh-CN");
 });
 
 test("the page asks for the packs list on load", async () => {
@@ -904,6 +947,7 @@ test("mounting the page fetches once via useEffect and renders the six cards", a
     ],
   );
   assert.doesNotMatch(visible(html), /Loading the knowledge pack/, visible(html));
+  await useLanguage("zh-CN");
 });
 
 test("the severity bar renders badges, segments and the shared denominator", async () => {
@@ -945,6 +989,7 @@ test("the severity bar renders badges, segments and the shared denominator", asy
     classes.join(" | "),
   );
   assert.match(html, /class="size-2 rounded-full bg-red-600"/);
+  await useLanguage("zh-CN");
 });
 
 test("the severity bar aggregates unknown levels into a single other bucket", async () => {
@@ -971,6 +1016,7 @@ test("the severity bar aggregates unknown levels into a single other bucket", as
   const mixed = render(SeverityBar, { severity: { critical: 1, weird: 3 } });
   assert.equal(severitySummary({ critical: 1, weird: 3 }).total, 4);
   assert.deepEqual(barWidths(mixed), [25, 75]);
+  await useLanguage("zh-CN");
 });
 
 test("a pack whose surfaces are all critical is not reported as having no data", async () => {
@@ -980,6 +1026,7 @@ test("a pack whose surfaces are all critical is not reported as having no data",
   assert.doesNotMatch(text, /No exploit surfaces yet/);
   assert.match(text, /Critical 9/);
   assert.deepEqual(barWidths(html), [100]);
+  await useLanguage("zh-CN");
 });
 
 test("an empty severity object takes the empty-state branch", async () => {
@@ -989,6 +1036,7 @@ test("an empty severity object takes the empty-state branch", async () => {
   assert.match(visible(html), /No exploit surfaces yet/);
   assert.doesNotMatch(html, /flex h-2\.5 w-full overflow-hidden/, html);
   assert.equal(barWidths(html).length, 0);
+  await useLanguage("zh-CN");
 });
 
 // ───────────────── R35：labelKey 必须是静态字符串字面量 ─────────────────

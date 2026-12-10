@@ -180,6 +180,16 @@ test("a pack with issues renders a fully red row and lists its issue messages", 
   assert.match(status, /e1 is missing/, status);
   // 1 个 issue ⇒ 徽标要说 1（i18next 的单数回退；「1 issues」这种语法错也算失败）。
   assert.match(status, /\b1 issue\b/, status);
+
+  // ③ 徽标必须是 destructive（红色）变体。brief 要求「有 issue ⇒ 红色 Badge」，
+  // 而上一条只断言了**文案**：把 variant="destructive" 去掉时徽标变灰/无色，
+  // 文案一字不变 ⇒ 全绿（复审 M-3 实测 34/34）。所以这里断言 Badge 真实产出的
+  // **标记**：data-variant 与 destructive 配色类（Badge 由 cva 生成，两者同源）。
+  const badgeTag = (cell(r[0], COL.status).match(/<span data-slot="badge"[^>]*>/) || [""])[0];
+  assert.notEqual(badgeTag, "", `the issue count must be rendered as a Badge, got: ${cell(r[0], COL.status)}`);
+  assert.match(badgeTag, /data-variant="destructive"/, badgeTag);
+  assert.match(badgeTag, /text-destructive/, badgeTag);
+  await i18n.changeLanguage("zh-CN");
 });
 
 test("more than three issues are folded into an overflow counter", async () => {
@@ -200,6 +210,7 @@ test("more than three issues are folded into an overflow counter", async () => {
   // 折叠要给出真实的数量：5 个问题、显示 3 个 ⇒ 还有 2 条。
   assert.match(status, /5 issues/, status);
   assert.match(status, /2 more issues/, status);
+  await i18n.changeLanguage("zh-CN");
 });
 
 test("a pack without issues keeps its row unstyled and reports OK", async () => {
@@ -217,8 +228,11 @@ test("a pack without issues keeps its row unstyled and reports OK", async () => 
   for (const row of r) assert.doesNotMatch(row.className, /text-rose-600/, row.className);
   // 状态列给出明确的「正常」，而不是空白（空白会被读成「没检查」）。
   assert.match(cellText(r[0], COL.status), /OK/);
-  // 也不许出现任何 issue 徽标。
+  // 也不许出现任何 issue 徽标（结构侧：连 Badge 元素都不该有，不只是文案里没有
+  // 「issues」四个字——文案与结构两条腿都断掉，才不会出现「灰徽标也算没事」）。
   assert.doesNotMatch(cellText(r[0], COL.status), /issues/);
+  assert.doesNotMatch(cell(r[0], COL.status), /data-slot="badge"/, cell(r[0], COL.status));
+  await i18n.changeLanguage("zh-CN");
 });
 
 test("an empty pack list renders the empty state instead of a table", async () => {
@@ -236,7 +250,7 @@ test("an empty pack list renders the empty state instead of a table", async () =
     visible(render({ packs: [], onOpen: noop, generating: null, onGenerate: noop })),
     /还没有任何产品知识包/,
   );
-  await i18n.changeLanguage("en");
+  await i18n.changeLanguage("zh-CN");
 });
 
 test("the severity column reuses SeverityBar with its critical level and shared denominator", async () => {
@@ -261,6 +275,7 @@ test("the severity column reuses SeverityBar with its critical level and shared 
   assert.ok([...severityCell.matchAll(/data-slot="badge"/g)].length >= 2, severityCell);
   // 共享分母：5/8 = 62.5%、3/8 = 37.5%（若各档自己占 100%，这里会变成 [100,100]）。
   assert.deepEqual(barWidths(severityCell), [62.5, 37.5]);
+  await i18n.changeLanguage("zh-CN");
 });
 
 test("counts come from their own collections and overrides may be null", async () => {
@@ -287,6 +302,7 @@ test("counts come from their own collections and overrides may be null", async (
   const counts = rows(withOverrides)[0].cells.map((_, index) => index);
   assert.ok(counts.length >= 7);
   assert.equal(cellText(rows(withOverrides)[0], COL.overrides), "2");
+  await i18n.changeLanguage("zh-CN");
 });
 
 test("the row actions hand the row's own product name to the callbacks", async () => {
@@ -330,6 +346,7 @@ test("the row actions hand the row's own product name to the callbacks", async (
   for (const handler of handlers) handler.onClick();
   assert.deepEqual(opened, ["alpha", "beta"]);
   assert.deepEqual(generated, ["alpha", "beta"]);
+  await i18n.changeLanguage("zh-CN");
 });
 
 test("column headers are localised and cover every column in interface order", async () => {
@@ -346,5 +363,5 @@ test("column headers are localised and cover every column in interface order", a
     ),
   ].map((m) => visible(m[1]));
   assert.deepEqual(zhHeaders, ["产品", "利用面", "CVE", "严重度", "覆盖能力", "状态", "操作"]);
-  await i18n.changeLanguage("en");
+  await i18n.changeLanguage("zh-CN");
 });
