@@ -211,4 +211,13 @@ export const knowledgeMessages = {
   ],
   "knowledge.chat.revalidate": ["校验并把错误发回对话", "Validate and send errors back"],
   "knowledge.chat.sendFailed": ["发送失败：{{message}}", "Could not send: {{message}}"],
+  // ---- Agent 编辑器「无 shell」开关（Task 7）----
+  // 不复用 screen.* 家族：screen 键要同步改 screen-catalog.json + screen-pages.test.cjs。
+  "agentNoShell.label": ["无 shell", "No shell"],
+  // 两点必须讲清：① 它压过「交互式 Shell」（运行时 filterNoShellTools 让 no_shell 优先，
+  // 二者不是互斥开关）；② 关掉的只是 shell 工具族，网页搜索这类其余工具不受牵连。
+  "agentNoShell.hint": [
+    "开启后该 Agent 失去全部 shell 工具（交互式 Shell 的工具族也在内）；与「交互式 Shell」同时开启时以本开关为准，网页搜索等其余工具不受影响。",
+    "When on, this Agent loses every shell tool, including the interactive shell's tool family. If both are on, no_shell takes precedence; other tools such as web search are unaffected.",
+  ],
 } satisfies Record<string, readonly [string, string]>;

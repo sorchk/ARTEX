@@ -155,6 +155,7 @@ test("migrated pages reference existing keys and contain no hardcoded Chinese di
     "app/(main)/function/knowledge/_components/generate-dialog.tsx",
     "app/(main)/function/knowledge/_components/draft-list.tsx",
     "app/(main)/function/knowledge/_components/knowledge-author-chat.tsx",
+    "components/agent-editor.tsx",
   ];
   for (const file of files) {
     const source = fs.readFileSync(path.join(root, file), "utf8");
@@ -188,6 +189,54 @@ test("migrated pages reference existing keys and contain no hardcoded Chinese di
     };
     visit(tree);
   }
+});
+
+// Agent 编辑器的「无 shell」开关走 ui()，而上面的巡检只认 t/liveT/translate（见本文件
+// 扫描器与 lib 前缀规则 taskUI|schedule|notify|knowledge.），ui() 的键**不会被自动核对**。
+// 因此这里显式钉住：键在每个语言包里都存在、且非空，源码真的引用了它们（不是硬编码），
+// 同时两种语言下的取值确实不同。
+const AGENT_NO_SHELL_KEYS = ["agentNoShell.label", "agentNoShell.hint"];
+
+test("the agent no-shell switch translates from keys that exist in the English bundle", async () => {
+  const root = path.resolve(__dirname, "..");
+  for (const key of AGENT_NO_SHELL_KEYS) {
+    for (const [language, table] of Object.entries(resources)) {
+      assert.equal(typeof table.translation[key], "string", `${language}: ${key} must be a plain string key`);
+      assert.ok(table.translation[key].trim().length > 0, `${language}: ${key} must not be blank`);
+    }
+    assert.equal(
+      Object.hasOwn(resources.en.translation, key),
+      true,
+      `agent-editor.tsx calls ui("${key}") but the English bundle has no such key`,
+    );
+  }
+
+  // 键存在但没人引用（或改回了硬编码文案）同样是回归：ui() 不受巡检兜底，这里补上。
+  const source = fs.readFileSync(path.join(root, "components/agent-editor.tsx"), "utf8");
+  for (const key of AGENT_NO_SHELL_KEYS) {
+    assert.equal(source.includes(`ui("${key}")`), true, `agent-editor.tsx must read the switch text via ui("${key}")`);
+  }
+
+  // 两种语言下的取值必须真的不同，否则「键接对了」只是个摆设。
+  assert.notEqual(resources.en.translation["agentNoShell.label"], resources["zh-CN"].translation["agentNoShell.label"]);
+  assert.notEqual(resources.en.translation["agentNoShell.hint"], resources["zh-CN"].translation["agentNoShell.hint"]);
+
+  // 提示文案要讲清运行时的优先级（no_shell 压过交互式 shell），这条是产品要求，
+  // 掉了就等于把用户往错误的心智模型上带。
+  const englishHint = resources.en.translation["agentNoShell.hint"];
+  assert.match(englishHint, /interactive shell/i, "the hint must name the interactive shell it overrides");
+  assert.match(
+    englishHint,
+    /precedence/i,
+    "the hint must say no_shell takes precedence, not that the two are exclusive",
+  );
+
+  const i18n = createAppI18n();
+  await i18n.changeLanguage("en");
+  assert.equal(i18n.t("agentNoShell.label"), resources.en.translation["agentNoShell.label"]);
+  assert.equal(i18n.t("agentNoShell.hint"), resources.en.translation["agentNoShell.hint"]);
+  await i18n.changeLanguage("zh-CN");
+  assert.equal(i18n.t("agentNoShell.label"), resources["zh-CN"].translation["agentNoShell.label"]);
 });
 
 test("overview and conversation counts use English singular and plural forms", async () => {

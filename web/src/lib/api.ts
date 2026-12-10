@@ -1655,6 +1655,7 @@ export const api = {
       run_seconds?: number;
       web_search?: boolean;
       interactive_shell?: boolean;
+      no_shell?: boolean; // true=关闭全部 shell 工具族；false=恢复；缺省=不动
       trigger_run_mode?: "serial" | "parallel";
       trigger_merge_mode?: "by_task" | "all" | "none";
       trigger_max_parallel?: number;

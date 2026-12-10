@@ -79,6 +79,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   const [llmProfiles, setLlmProfiles] = React.useState<NonNullable<AgentDetail["llm_profiles"]>>([]);
   const [webSearch, setWebSearch] = React.useState(false);
   const [interactiveShell, setInteractiveShell] = React.useState(false);
+  const [noShell, setNoShell] = React.useState(false);
   const [wrapup, setWrapup] = React.useState("");
   const [wrapupDefault, setWrapupDefault] = React.useState("");
   const [wrapupTurns, setWrapupTurns] = React.useState("0");
@@ -129,6 +130,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
         setLlmProfiles(d.llm_profiles ?? []);
         setWebSearch(!!d.agent?.web_search);
         setInteractiveShell(!!d.agent?.interactive_shell);
+        setNoShell(!!d.agent?.no_shell);
         setWrapup(d.wrapup_prompt ?? "");
         setWrapupDefault(d.wrapup_default ?? "");
         setWrapupTurns(String(d.wrapup_max_turns ?? 0));
@@ -223,6 +225,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
       }
       if (showWebSearch) patch.web_search = webSearch;
       if (showInteractiveShell) patch.interactive_shell = interactiveShell;
+      if (showNoShell) patch.no_shell = noShell;
       await api.saveAgentConfig(agentKey, patch);
       toast.success(ui("screen.6ffe197cf62b31"));
       reload();
@@ -306,6 +309,9 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   const showWebSearch = agentKey !== "goals";
   // interactive shell (持久 PTY 会话工具族) 同样对除 goals 外的 agent 开放;无全局门控。
   const showInteractiveShell = agentKey !== "goals";
+  // 「无 shell」整体收回 shell 工具族:与 showConfig 同域(mainagent/goals 不展示、也不提交)。
+  // 它与 interactive_shell 在后端是两个独立字段(不互斥),运行时由 no_shell 压过前者。
+  const showNoShell = showConfig;
   // 每个 agent(含 goals/mainagent)都跑在某个 LLM 上,故「默认模型」绑定对所有 agent 开放。
   const showLLM = true;
   // triggers (P3) only attach to custom agents.
@@ -418,6 +424,17 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
                       {ui("screen.283290a088d37c")}
                     </Label>
                     <span className="text-muted-foreground text-xs">{ui("screen.1c249413abb12c")}</span>
+                  </div>
+                </div>
+              )}
+              {showNoShell && (
+                <div className="flex items-center gap-3 border-t pt-3">
+                  <Switch id="no-shell" checked={noShell} onCheckedChange={setNoShell} />
+                  <div className="grid gap-0.5">
+                    <Label htmlFor="no-shell" className="text-sm">
+                      {ui("agentNoShell.label")}
+                    </Label>
+                    <span className="text-muted-foreground text-xs">{ui("agentNoShell.hint")}</span>
                   </div>
                 </div>
               )}
