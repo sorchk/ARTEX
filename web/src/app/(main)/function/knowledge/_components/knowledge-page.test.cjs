@@ -65,6 +65,8 @@ const drawerState = {
   committed: [],
   dirty: false,
   renders: 0,
+  // 实例计数：updateDrawer 不许重挂，用例靠它证明「同一个抽屉实例只换 props」。
+  mounts: 0,
   calls: { pack: 0, overview: 0 },
   api: {
     knowledgePack: () => Promise.resolve(null),
@@ -1226,51 +1228,84 @@ function renderDrawer(props) {
   );
 }
 
-async function mountDrawer(props) {
+// 一帧：渲染抽屉 + 按 deps 语义提交它的 effect。依赖没变的 effect 沿用上一帧的
+// cleanup、**不重跑**（与 React 的浅比较一致）。「换产品要重新拉取」这条语义全靠
+// 这里才测得出：`pack-detail-sheet.tsx` 的 `}, []);` 会让 deps 恒等 ⇒ effect 一次都
+// 不重跑 ⇒ 抽屉永久停在旧数据/loading 上，下面的调用次数断言立刻红。
+function commitDrawerFrame(props) {
+  const html = renderDrawer(props);
+  drawerState.renders++;
+  const next = drawerState.pending;
+  drawerState.pending = [];
+  for (let i = 0; i < next.length; i++) {
+    const previous = drawerState.committed[i];
+    if (previous && sameDeps(previous.deps, next[i].deps)) {
+      next[i].cleanup = previous.cleanup;
+      continue;
+    }
+    if (previous?.cleanup) previous.cleanup();
+    next[i].cleanup = next[i].effect();
+  }
+  drawerState.committed = next;
+  return html;
+}
+
+// 把 setState 打出来的脏帧跑完（等 promise 链 flush → 重渲染 → 重跑变化的 effect）。
+// 帧数用尽仍然脏 ⇒ 状态永远稳定不下来，显式抛错（与 mountPage 同型）。
+async function drainDrawerFrames(props) {
+  let html = "";
+  for (let frame = 0; frame < MAX_MOUNT_FRAMES; frame++) {
+    await sleep(0);
+    if (!drawerState.dirty) break;
+    drawerState.dirty = false;
+    html = commitDrawerFrame(props);
+  }
+  if (drawerState.dirty) {
+    throw new Error(
+      `mountDrawer exceeded ${MAX_MOUNT_FRAMES} frames without reaching a stable state (renders=${drawerState.renders})`,
+    );
+  }
+  return html;
+}
+
+// 挂一个**新**抽屉实例并跑完首帧与后续帧。跑完**不卸载**：真实页面里 page.tsx 的
+// <PackDetailSheet/> 是长期挂载的，换产品只换 prop 不换实例，所以实例要活到
+// unmountDrawer() 为止（mountDrawer 是「挂上再卸掉」的便捷包装）。
+async function openDrawer(props) {
   drawerMounting = true;
+  drawerState.mounts++;
   drawerState.slots = [];
-  drawerState.cursor = 0;
   drawerState.pending = [];
   drawerState.committed = [];
   drawerState.dirty = false;
   drawerState.renders = 0;
-  try {
-    let html = renderDrawer(props);
-    drawerState.renders++;
-    drawerState.committed = drawerState.pending;
-    drawerState.pending = [];
-    for (const entry of drawerState.committed) entry.cleanup = entry.effect();
+  commitDrawerFrame(props);
+  return drainDrawerFrames(props);
+}
 
-    for (let frame = 0; frame < MAX_MOUNT_FRAMES; frame++) {
-      await sleep(0);
-      if (!drawerState.dirty) break;
-      drawerState.dirty = false;
-      html = renderDrawer(props);
-      drawerState.renders++;
-      const next = drawerState.pending;
-      drawerState.pending = [];
-      for (let i = 0; i < next.length; i++) {
-        const previous = drawerState.committed[i];
-        if (previous && sameDeps(previous.deps, next[i].deps)) {
-          next[i].cleanup = previous.cleanup;
-          continue;
-        }
-        if (previous?.cleanup) previous.cleanup();
-        next[i].cleanup = next[i].effect();
-      }
-      drawerState.committed = next;
-    }
-    if (drawerState.dirty) {
-      throw new Error(
-        `mountDrawer exceeded ${MAX_MOUNT_FRAMES} frames without reaching a stable state (renders=${drawerState.renders})`,
-      );
-    }
-    return html;
+// **同一个实例**只换 props：不重置槽位、不重新挂载。这是「用户点了另一行」的真实
+// 路径，与「重新挂载」是两条不同的路径 —— 前者只有 useEffect 的依赖里有 product
+// 才会重新取数，后者怎么都能跑首帧 effect。要钉住依赖就必须走这条。
+async function updateDrawer(props) {
+  assert.equal(drawerMounting, true, "updateDrawer requires a live drawer instance (call openDrawer first)");
+  commitDrawerFrame(props);
+  return drainDrawerFrames(props);
+}
+
+function unmountDrawer() {
+  for (const entry of drawerState.committed) {
+    if (entry?.cleanup) entry.cleanup();
+  }
+  drawerState.committed = [];
+  drawerState.pending = [];
+  drawerMounting = false;
+}
+
+async function mountDrawer(props) {
+  try {
+    return await openDrawer(props);
   } finally {
-    for (const entry of drawerState.committed) {
-      if (entry?.cleanup) entry.cleanup();
-    }
-    drawerMounting = false;
+    unmountDrawer();
   }
 }
 
@@ -1327,7 +1362,9 @@ test("clicking a pack row hands that product to the detail drawer, closing clear
   renderPageRecording();
   assert.equal(drawerElements()[0].props.product, null, "a closed drawer renders with product=null");
 
-  // ⑥ 换一个产品 ⇒ 抽屉重新拉取**新**产品（引用/参数都不能停在 alpha 上）。
+  // ⑥ 换一个产品 ⇒ 页面把**新**产品交给抽屉（引用/参数都不能停在 alpha 上）。
+  //    注意：这里走的是「重新挂载」路径（mountDrawer 每次清空槽位），只证明页面侧
+  //    的接线对；「同一实例、props 变更 ⇒ effect 重跑」由下一条用例单独钉住。
   viewButtons()[1].props.onClick();
   assert.equal(detailProductSlot(), "beta", "switching rows switches the selection");
   renderPageRecording();
@@ -1338,4 +1375,58 @@ test("clicking a pack row hands that product to the detail drawer, closing clear
   assert.deepEqual(requested, ["alpha", "beta"], "the second request carries the new product");
 
   await useLanguage("zh-CN");
+});
+
+// M-1 的第 5 条（复审 Medium-1）：上面那条用例的「换产品」是**重新挂载**（mountDrawer
+// 每次都清空槽位），所以即使 `pack-detail-sheet.tsx` 的 useEffect 依赖写成 `}, []);`
+// 也照样绿——重挂载时首帧 effect 总会跑一次。真实页面里不是这样：page.tsx 的
+// <PackDetailSheet/> 长期挂载，用户点另一行只是**换 prop**，effect 不重跑就永久停在
+// 旧数据上（首帧 product 为 null 时甚至永久停在 loading）。这条用例只走「同一实例、
+// 换 props」这条路径，且不碰页面渲染（renderPage 会重置抽屉槽位，等于偷偷重挂）。
+test("the same drawer instance refetches when it receives a new product prop", async () => {
+  resetPage();
+  await useLanguage("en");
+  const requested = [];
+  const statusAtRequest = [];
+  drawerState.calls = { pack: 0, overview: 0 };
+  drawerState.mounts = 0;
+  drawerState.api = {
+    knowledgePack: (product) => {
+      requested.push(product);
+      // 发起请求的那一刻抽屉应当是 loading：说明换产品时旧数据被清掉了，
+      // 不会出现「标题是 beta、内容还是 alpha」的错位。
+      statusAtRequest.push(drawerState.slots[0]?.status ?? null);
+      return Promise.resolve(drawerPack(product));
+    },
+    knowledgeOverview: () => Promise.resolve({ overridden: {} }),
+  };
+
+  try {
+    // ① 挂一次：抽屉为 alpha 请求一次知识包并落到 ready。
+    await openDrawer({ product: "alpha", onOpenChange: noop });
+    assert.equal(
+      drawerState.calls.pack,
+      1,
+      `the drawer must request the pack exactly once on mount; got ${drawerState.calls.pack}`,
+    );
+    assert.deepEqual(requested, ["alpha"], "the first request carries the mounted product");
+    assert.equal(drawerState.slots[0]?.status, "ready", "the first product settles to ready");
+    assert.equal(drawerState.slots[0]?.pack?.product, "alpha", "the drawer holds the first product's pack");
+
+    // ② **同一个实例**收到 beta（不重置槽位、不重新挂载）：effect 的依赖里必须有
+    //    product，否则它一次都不会重跑（`}, []);` 时下面的次数/实参断言直接红）。
+    await updateDrawer({ product: "beta", onOpenChange: noop });
+    assert.equal(drawerState.mounts, 1, "the product switch must reuse the mounted instance, not remount it");
+    assert.equal(
+      drawerState.calls.pack,
+      2,
+      `a new product prop must trigger a fresh request; got ${drawerState.calls.pack}`,
+    );
+    assert.deepEqual(requested, ["alpha", "beta"], "the requests carry the products in order");
+    assert.deepEqual(statusAtRequest, ["loading", "loading"], "every fetch first resets the pane to loading");
+    assert.equal(drawerState.slots[0]?.pack?.product, "beta", "the drawer shows the new pack, not the stale one");
+  } finally {
+    unmountDrawer();
+    await useLanguage("zh-CN");
+  }
 });
