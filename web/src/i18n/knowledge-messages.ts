@@ -90,4 +90,58 @@ export const knowledgeMessages = {
   // actions），硬编码中文会被 i18n 守门挡住，所以单独登记。
   "knowledge.detail.column.summary": ["摘要", "Summary"],
   "knowledge.detail.column.affectedVersions": ["受影响版本", "Affected versions"],
+  // ---- 实战度量（Task 5）----
+  // 两个统计窗口（7/30 天）× 八个指标，再加一组「开知识包 vs 关知识包」的对比。
+  // 「漏判候选」是**候选**：后端只做信号比对，判不判得准还得人看，文案不许说成
+  // 「漏判数」（`surface/knowledge_metrics.go` 的 missed_signals 语义）。同理
+  // 「过授候选」（orphan_grants）也不是判决。
+  "knowledge.metrics.title": ["实战度量", "Field metrics"],
+  "knowledge.metrics.window": ["近 {{days}} 天", "Last {{days}} days"],
+  "knowledge.metrics.column.taskCount": ["开启任务数", "Enabled tasks"],
+  "knowledge.metrics.column.rounds": ["度量轮次", "Rounds"],
+  "knowledge.metrics.column.armed": ["平均 armed", "Avg armed"],
+  "knowledge.metrics.column.parked": ["平均 parked", "Avg parked"],
+  "knowledge.metrics.column.na": ["平均 n/a", "Avg n/a"],
+  "knowledge.metrics.column.missed": ["漏判候选", "Missed signals"],
+  "knowledge.metrics.column.orphan": ["过授候选", "Orphan grants"],
+  "knowledge.metrics.column.revoked": ["收回授权", "Revoked grants"],
+  "knowledge.metrics.comparison": ["开启 vs 关闭（全部任务）", "Enabled vs disabled (all tasks)"],
+  "knowledge.metrics.comparison.enabled": ["开启知识包", "Pack enabled"],
+  "knowledge.metrics.comparison.disabled": ["关闭知识包", "Pack disabled"],
+  // 对比表第 3 列：分组里的 avg_findings。键表里 knowledge.metrics.column.* 已有
+  // 任务数/armed/漏判/过授四列，但「平均漏洞数」没有对应键，单列一条。
+  "knowledge.metrics.column.findings": ["平均漏洞数", "Avg findings"],
+  // 对比数据取不到时**必须**说「取不到」，不能画一串 0：0 个漏判和「没取到」
+  // 是两句完全不同的话，而后者几乎必然被读成前者。
+  "knowledge.metrics.comparisonFailed": [
+    "加载对比数据失败：{{message}}",
+    "Could not load the comparison: {{message}}",
+  ],
+  "knowledge.metrics.fillGap": ["带缺口生成知识包", "Generate from the gaps"],
+  "knowledge.metrics.empty": ["还没有度量数据。", "No measurements yet."],
+  // ---- 生成草稿弹窗（Task 5）----
+  "knowledge.generate.title": ["生成知识包", "Generate a knowledge pack"],
+  "knowledge.generate.description": [
+    "为产品创建一份草稿，随后用专用 agent 生成内容。",
+    "Create a draft for a product, then let the dedicated agent write it.",
+  ],
+  "knowledge.generate.product": ["产品名", "Product"],
+  // 提示必须写全后端的校验规则（server/knowledge_drafts.go:50-92）：小写字母/数字/
+  // 点/下划线/横线，**首字符**不能是 . _ -，**最长 64**。少写一条，用户就会拿着
+  // 一个前端放行、后端拒绝的名字去撞错。
+  "knowledge.generate.productHint": [
+    "小写字母、数字、点、下划线、横线，首字符须为字母或数字，最长 64 字符，例如 weblogic",
+    "Lowercase letters, digits, dots, underscores and dashes; must start with a letter or digit; at most 64 characters, e.g. weblogic",
+  ],
+  "knowledge.generate.submit": ["创建并开始", "Create and start"],
+  "knowledge.generate.failed": ["创建草稿失败：{{message}}", "Could not create the draft: {{message}}"],
+  "knowledge.generate.created": ["已创建草稿：{{product}}", "Draft created: {{product}}"],
+  // 产品名在前端先校验（非法时一个请求都不发）。这条既是提示，也是「为什么没反应」
+  // 的解释——否则用户点了按钮什么都没发生。
+  "knowledge.generate.invalidProduct": [
+    "产品名不合法：只允许小写字母、数字与 . _ -，首字符不能是 . _ -，最长 64 字符",
+    "Invalid product name: lowercase letters, digits, . _ - only; it must not start with . _ -; at most 64 characters",
+  ],
+  // 新建会话的标题（Task 5 的生成流程先建 knowledge_author 会话，再建草稿）。
+  "knowledge.chat.title": ["生成 {{product}} 知识包", "Generate the {{product}} knowledge pack"],
 } satisfies Record<string, readonly [string, string]>;

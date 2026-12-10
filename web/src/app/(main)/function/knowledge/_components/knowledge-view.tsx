@@ -13,6 +13,7 @@ import { knowledgeError } from "@/lib/knowledge-error";
 import type { KnowledgeIssue, KnowledgeOverview, KnowledgePack } from "@/lib/types";
 
 import type { KnowledgeLoadError } from "./knowledge-load-error";
+import { MetricsPanel } from "./metrics-panel";
 import { PackTable } from "./pack-table";
 import { SeverityBar } from "./severity-bar";
 import { StatTile } from "./stat-tile";
@@ -43,6 +44,12 @@ export interface KnowledgeViewProps {
   generating: string | null;
   onOpen: (product: string) => void;
   onGenerate: (product: string) => void;
+  /**
+   * 实战度量区「带缺口生成知识包」：打开生成弹窗（产品名留空）。
+   * 放在 view 层而不是 page 层，是因为度区块本身住在 view 里（page 的 overview
+   * 可能是 null，若由 page 取 metrics 会在错误分支里丢字段）。
+   */
+  onFillGap: (product: string) => void;
 }
 
 // 后端只吐两种布局（surface/packlayer.go 的 LayoutLayered / LayoutLegacy）。
@@ -67,6 +74,7 @@ export function KnowledgeView({
   generating,
   onOpen,
   onGenerate,
+  onFillGap,
 }: KnowledgeViewProps) {
   const { t: translate } = useLiveTranslation();
 
@@ -157,6 +165,10 @@ export function KnowledgeView({
             <StatTile label={translate("knowledge.stats.vulns")} value={String(overview.vulns)} />
             <StatTile label={translate("knowledge.stats.techs")} value={String(overview.techs)} />
           </div>
+
+          {/* 实战度量区：紧跟统计卡（同一个「这个知识包现在什么样」的语境）。
+              它自己取对比数据，所以这里只传 metrics + 打开弹窗的回调。 */}
+          <MetricsPanel metrics={overview.metrics} onFillGap={onFillGap} />
 
           <Card size="sm" className="gap-2">
             <CardHeader>

@@ -9,6 +9,7 @@ import { api } from "@/lib/api";
 import { knowledgeError } from "@/lib/knowledge-error";
 import type { KnowledgeOverview, KnowledgePack } from "@/lib/types";
 
+import { GenerateDialog } from "./_components/generate-dialog";
 import type { KnowledgeLoadError } from "./_components/knowledge-load-error";
 import { toLoadError } from "./_components/knowledge-load-error";
 import { KnowledgeView } from "./_components/knowledge-view";
@@ -29,10 +30,6 @@ import { PackDetailSheet } from "./_components/pack-detail-sheet";
 // 列表失败**不清 overview**，但列表数据要清空：留着上一轮的列表会让人以为那些
 // 产品是当前的真实状态。
 
-// Task 4 已把 onOpen 接到 detailProduct（明细抽屉）。onGenerate（Task 5 的生成弹窗）
-// 还没有状态可接，所以仍是模块级空实现：稳定引用、不参与页面重渲染，也不假装做了事。
-const ignoreProduct = (_product: string): void => undefined;
-
 export default function KnowledgePage() {
   const { liveT } = useLiveTranslation();
   // 声明顺序即状态槽位下标（测试垫片按顺序接管 useState）：前三个保持
@@ -44,8 +41,13 @@ export default function KnowledgePage() {
   const [packsError, setPacksError] = React.useState<unknown | null>(null);
   // 明细抽屉选中的产品：null = 关着（抽屉在 null 时渲染 <Sheet open={false}> 且不发请求）。
   const [detailProduct, setDetailProduct] = React.useState<string | null>(null);
-  // 正在生成知识包的产品：真正的生成流程要到 Task 5 才有，现在没有「生成中」这个
-  // 状态。留常量而不是 useState，页面状态槽位少一个，「取数 → 渲染」的数据流也更清楚。
+  // 生成弹窗（Task 5）：generateOpen 是开合，generateProduct 是打开时预填的产品名
+  // （产品列表行内「生成」= 该行产品名，度量区的「带缺口生成」= 空串，由用户填）。
+  // 两个都排在 detailProduct 之后，既有槽位下标不变。
+  const [generateOpen, setGenerateOpen] = React.useState(false);
+  const [generateProduct, setGenerateProduct] = React.useState("");
+  // 列表行的「生成中」状态：生成动作已经搬进弹窗（pending 在弹窗内部），页面不再
+  // 需要跟踪某一行的进度。留常量而不是 useState，稳定引用、不假装做了事。
   const generating: string | null = null;
 
   // toast 文案是**一次性**提示（不是渲染输出），它需要「此刻」的语言；而错误文案
@@ -110,12 +112,31 @@ export default function KnowledgePage() {
         packsError={packsError}
         generating={generating}
         onOpen={setDetailProduct}
-        onGenerate={ignoreProduct}
+        // 行内「生成」：把该行产品名预填进弹窗。两个回调都是内联箭头而不是
+        // useCallback —— 页面里**只有一个** useCallback（load）是有意为之：
+        // 测试垫片按调用顺序接管 useCallback，多一个就会覆盖 load 的槽位。
+        onGenerate={(product) => {
+          setGenerateProduct(product);
+          setGenerateOpen(true);
+        }}
+        onFillGap={() => {
+          setGenerateProduct("");
+          setGenerateOpen(true);
+        }}
       />
       <PackDetailSheet
         product={detailProduct}
         onOpenChange={(open) => {
           if (!open) setDetailProduct(null);
+        }}
+      />
+      <GenerateDialog
+        open={generateOpen}
+        initialProduct={generateProduct}
+        onOpenChange={setGenerateOpen}
+        // 本任务只刷新列表（草稿是否真被 agent 写出来，下一轮刷新才看得到）。
+        onCreated={() => {
+          load();
         }}
       />
     </>

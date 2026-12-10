@@ -221,7 +221,14 @@ function apiError(status, message) {
 }
 // Task 3 起 KnowledgeView 多了产品列表相关的 props。这里给一份「列表为空、没有
 // 列表错误」的最小值，各用例按需覆盖——只关心统计卡/严重度的用例不必逐条写。
-const viewExtras = { packs: [], packsError: null, generating: null, onOpen: noop, onGenerate: noop };
+const viewExtras = {
+  packs: [],
+  packsError: null,
+  generating: null,
+  onOpen: noop,
+  onGenerate: noop,
+  onFillGap: noop,
+};
 function packIssue(product, ref, message) {
   return { product, kind: "product_load_failed", ref, message };
 }
@@ -334,6 +341,8 @@ const KnowledgePage = load(pageUrl).default;
 // M-1 的接线断言要按**组件身份**从记录里挑元素，所以这两个模块必须用同一个 loader
 // 实例（同一份缓存）取出来，模块身份才和 page.tsx / pack-table.tsx 里的一致。
 const { PackDetailSheet } = load(path.join(__dirname, "pack-detail-sheet.tsx"));
+// Task 5：生成草稿弹窗（按组件身份从元素日志里挑出来）。
+const { GenerateDialog } = load(path.join(__dirname, "generate-dialog.tsx"));
 const { Button } = load(`${base}/src/components/ui/button.tsx`);
 
 // 把页面摆回初始态（loading=true、无数据、无错误），并清掉上一用例残留的失败。
@@ -1219,6 +1228,53 @@ function drawerElements() {
   return jsxLog.filter((element) => element.type === PackDetailSheet);
 }
 
+// ─────────────── Task 5：生成草稿弹窗的接线 ───────────────
+// 页面 useState 的第 7/8 个槽位：0=overview 1=loading 2=error 3=packs 4=packsError
+// 5=detailProduct 6=generateOpen 7=generateProduct。
+function generateOpenSlot() {
+  return pageState.slots[6];
+}
+function generateProductSlot() {
+  return pageState.slots[7];
+}
+// 这一帧传给 GenerateDialog 的 props（页面永远渲染一个弹窗，open=false 时是关着的）。
+function generateElements() {
+  return jsxLog.filter((element) => element.type === GenerateDialog);
+}
+// PackTable 行内的「生成」按钮（en = knowledge.packs.generate）。
+function packGenerateButtons() {
+  return jsxLog.filter((element) => element.type === Button && element.props.children === "Generate");
+}
+// 度区块的「带缺口生成知识包」按钮（en = knowledge.metrics.fillGap）。
+function fillGapButtons() {
+  return jsxLog.filter((element) => element.type === Button && element.props.children === "Generate from the gaps");
+}
+// 两个窗口都有任务、其中一个窗口有漏判 ⇒ 度区块会渲染「带缺口」入口。
+function gapMetrics() {
+  return {
+    window_7d: {
+      tasks: 4,
+      rounds: 9,
+      avg_armed: 1,
+      avg_parked: 0,
+      avg_na: 0,
+      missed_signals: 2,
+      orphan_grants: 0,
+      revoked_grants: 0,
+    },
+    window_30d: {
+      tasks: 6,
+      rounds: 12,
+      avg_armed: 1,
+      avg_parked: 0,
+      avg_na: 0,
+      missed_signals: 0,
+      orphan_grants: 1,
+      revoked_grants: 0,
+    },
+  };
+}
+
 // 单独把抽屉按页面交给它的 props 挂起来，跑它的 useEffect：这一步才证明
 // 「抽屉为这个产品请求了一次知识包」，而不只是 props 传对了。
 function renderDrawer(props) {
@@ -1429,4 +1485,69 @@ test("the same drawer instance refetches when it receives a new product prop", a
     unmountDrawer();
     await useLanguage("zh-CN");
   }
+});
+
+// ─────────────── Task 5：页面 ↔ 生成草稿弹窗的接线 ───────────────
+//
+// 两处入口都要落到「弹窗真的打开、且带着正确的预填产品名」：
+//   - PackTable 行内「生成」⇒ 预填该行的产品名；
+//   - 度区块「带缺口生成」⇒ 预填**空串**（产品名由用户在弹窗里填）。
+// 只断言 setState 的槽位不够：把 <GenerateDialog> 整个删掉时槽位照样对，页面也照样
+// 什么都不显示。所以两条用例都同时断言「槽位」与「这一帧传给弹窗的 props」。
+
+test("the packs table generate button opens the draft dialog with that product", async () => {
+  resetPage();
+  await useLanguage("en");
+  await runLoadWith({
+    knowledgeOverview: () => Promise.resolve(overviewFixture()),
+    knowledgePacks: () => Promise.resolve({ loaded: 2, total: 2, products: [drawerPack("alpha"), drawerPack("beta")] }),
+  });
+
+  renderPageRecording();
+  assert.equal(generateOpenSlot(), false, "the dialog starts closed");
+  assert.equal(generateProductSlot(), "", "no product is prefilled before the first click");
+  const buttons = packGenerateButtons();
+  assert.equal(buttons.length, 2, "every pack row renders its generate button");
+  assert.equal(generateElements().length, 1, "the page always renders exactly one draft dialog");
+  assert.equal(generateElements()[0].props.open, false, "the dialog starts closed");
+
+  // 点第二行「生成」⇒ 预填 beta 并打开（写成 noop 时这里恒空串/false）。
+  buttons[1].props.onClick();
+  assert.equal(generateProductSlot(), "beta", "the row's generate button prefills that row's product");
+  assert.equal(generateOpenSlot(), true, "the row's generate button opens the dialog");
+
+  // 重渲染后弹窗**收到** props（删掉 <GenerateDialog/> 时这里没有元素）。
+  renderPageRecording();
+  const dialogs = generateElements();
+  assert.equal(dialogs.length, 1, "the page must still hand the dialog its props");
+  assert.equal(dialogs[0].props.open, true, "the dialog receives open=true");
+  assert.equal(dialogs[0].props.initialProduct, "beta", "the dialog receives the clicked product");
+  assert.equal(typeof dialogs[0].props.onOpenChange, "function", "the dialog keeps its close wiring");
+  assert.equal(typeof dialogs[0].props.onCreated, "function", "the dialog keeps its created wiring");
+  await useLanguage("zh-CN");
+});
+
+test("the metrics fill-gap button opens the draft dialog with an empty product", async () => {
+  resetPage();
+  await useLanguage("en");
+  await runLoadWith({
+    knowledgeOverview: () => Promise.resolve(overviewFixture({ metrics: gapMetrics() })),
+    knowledgePacks: () => Promise.resolve({ loaded: 0, total: 0, products: [] }),
+  });
+
+  renderPageRecording();
+  assert.equal(generateOpenSlot(), false, "the dialog starts closed");
+  const gaps = fillGapButtons();
+  assert.equal(gaps.length, 1, "a window with missed signals renders exactly one fill-gap button");
+
+  gaps[0].props.onClick();
+  assert.equal(generateOpenSlot(), true, "the fill-gap button opens the dialog");
+  assert.equal(generateProductSlot(), "", "the fill-gap entry prefills no product");
+
+  renderPageRecording();
+  const dialogs = generateElements();
+  assert.equal(dialogs.length, 1);
+  assert.equal(dialogs[0].props.open, true);
+  assert.equal(dialogs[0].props.initialProduct, "", "an empty prefill makes the user name the product");
+  await useLanguage("zh-CN");
 });
