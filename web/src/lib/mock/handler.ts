@@ -36,6 +36,7 @@ import type {
 } from "../types";
 import { MAX_TASK_REMARK_RUNES, MAX_TASK_WORKER_COUNT } from "../types";
 import * as D from "./data";
+import { createMockKnowledge } from "./knowledge";
 import { createMockNotifications } from "./notifications";
 import { createMockSchedules } from "./schedules";
 import { mockTaskFileRead, mockTaskFiles } from "./task-files";
@@ -56,6 +57,7 @@ const mockTaskCategories = structuredClone(D.taskCategories);
 const mockConversations = structuredClone(D.conversations);
 const mockNotifications = createMockNotifications();
 const mockSchedules = createMockSchedules();
+const mockKnowledge = createMockKnowledge();
 const mockRetests: FindingRetest[] = [];
 const mockRetestMessages: Record<number, Activity[]> = {};
 
@@ -1158,6 +1160,9 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (seg[0] === "schedules") return mockSchedules(m, path, b, new Set(mockTaskAssetIDs.values()));
 
   if (seg[0] === "notify") return mockNotifications(m, path, q, b, D.settings);
+
+  // 漏洞知识包：产品包只读、草稿有状态，整段交给独立子模块（与 notify/schedules 同款）。
+  if (seg[0] === "knowledge") return mockKnowledge(m, path, q, b);
 
   // No intelligence is generated in the preview. Return the real list contract
   // for both entry points instead of falling through to the generic {} reply.

@@ -2,6 +2,7 @@ import {
   Activity,
   Ban,
   BellRing,
+  BookOpen,
   Bot,
   Box,
   Brain,
@@ -81,6 +82,7 @@ export const sidebarItems: NavGroup[] = [
       { id: "assets", title: "资产", url: "/function/assets", icon: Network },
       { id: "sync", title: "资产同步", url: "/function/sync", icon: FolderSync },
       { id: "workspace", title: "工作空间", url: "/function/workspace", icon: FolderOpen },
+      { id: "knowledge", title: "漏洞知识包", url: "/function/knowledge", icon: BookOpen },
     ],
   },
   {

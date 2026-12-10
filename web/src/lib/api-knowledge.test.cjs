@@ -328,3 +328,175 @@ test("every known knowledge failure rule is matched by status and message", () =
     "knowledge.drafts.validateFailedToast|草稿缺少 playbook.yaml：无法校验（没有 playbook.yaml 的产品目录不会被校验器识别）",
   );
 });
+
+// ── 演示模式（NEXT_PUBLIC_MOCK=1）路径：Task 8 ────────────────────────────────
+// 这些用例走 client(true)：api.ts 的 http() 在 MOCK 下直接短路到
+// mock/handler.ts 的 route()。所以它们钉住的是「演示模式打开知识包页时，九个端点
+// 都有数据、且形状与线上契约一致」——mock 分支少一个，对应断言立刻变红。
+//
+// 顺序独立性：草稿状态在 handler.ts 的模块级实例里（createMockKnowledge() 只跑一次），
+// 所以**所有会改状态的用例都在自建草稿上做**，种子草稿（一条 validated、一条
+// editing）只读。这样随机打乱顺序也不会让「两种徽章都在」的断言失真。
+
+test("demo knowledge overview loads products and both metric windows", async () => {
+  const api = client(true);
+  const overview = await api.knowledgeOverview();
+  assert.ok(overview.products_loaded > 0, "演示模式必须真的装进至少一个产品包");
+  assert.ok(overview.products_total >= overview.products_loaded, "总数不能小于已装载数");
+  assert.equal(typeof overview.layout, "string");
+  assert.ok(Object.keys(hostObject(overview.severity)).length > 0, "严重度分布不能是空的");
+  // 两个窗口的字段必须齐全：metrics-panel 逐字段读，缺一个就是空白单元格。
+  for (const key of ["window_7d", "window_30d"]) {
+    const window = hostObject(overview.metrics[key]);
+    for (const field of Object.keys(ZERO_WINDOW)) {
+      assert.equal(typeof window[field], "number", `${key}.${field} 必须是数字`);
+    }
+  }
+  // 演示数据要让「实战度量」有内容，否则那一区永远是一排 0，看不出效果。
+  assert.ok(hostObject(overview.metrics.window_7d).rounds > 0, "7 天窗口要有轮次");
+});
+
+test("demo knowledge packs keep the object envelope and list both products", async () => {
+  const api = client(true);
+  const packs = await api.knowledgePacks();
+  assert.equal(typeof packs, "object");
+  assert.ok(!Array.isArray(packs), "GET /knowledge/packs 返回对象 {loaded,total,products}，不是数组");
+  assert.equal(typeof packs.loaded, "number");
+  assert.equal(typeof packs.total, "number");
+  assert.ok(Array.isArray(packs.products), "products 必须是数组");
+  assert.ok(hostArray(packs.products).length >= 2, "演示数据至少两个产品包");
+  assert.deepEqual(
+    hostArray(packs.products)
+      .map((pack) => pack.product)
+      .sort(),
+    ["bladex", "weblogic"],
+  );
+});
+
+test("demo knowledge pack detail resolves per product and carries entries, vulns and severity", async () => {
+  const api = client(true);
+  const packs = await api.knowledgePacks();
+  const products = hostArray(packs.products);
+  const first = products[0];
+  const detail = await api.knowledgePack(first.product);
+  assert.equal(detail.product, first.product);
+  assert.ok(Array.isArray(detail.entries) && hostArray(detail.entries).length > 0, "entries 不能是空数组");
+  assert.ok(Array.isArray(detail.vulns) && hostArray(detail.vulns).length > 0, "vulns 不能是空数组");
+  assert.equal(typeof detail.severity, "object");
+  assert.ok(Object.keys(hostObject(detail.severity)).length > 0, "severity 不能是空对象");
+  for (const vuln of hostArray(detail.vulns)) {
+    assert.ok(hostArray(vuln.affected_versions).length > 0, "affected_versions 必须有内容");
+  }
+  // 另一个产品必须取到它自己那份，不能一律回同一个包。
+  const other = products.find((pack) => pack.product !== first.product);
+  const otherDetail = await api.knowledgePack(other.product);
+  assert.equal(otherDetail.product, other.product);
+  assert.ok(hostArray(otherDetail.vulns).length > 0);
+  const ownCVEs = new Set(hostArray(detail.vulns).map((vuln) => vuln.cve));
+  assert.ok(
+    hostArray(otherDetail.vulns).every((vuln) => !ownCVEs.has(vuln.cve)),
+    "两个产品不能共用同一批 CVE",
+  );
+});
+
+test("demo knowledge drafts carry both the editing and the validated badge", async () => {
+  const api = client(true);
+  const drafts = await api.knowledgeDrafts();
+  assert.ok(Array.isArray(drafts));
+  const statuses = hostArray(drafts).map((draft) => draft.status);
+  assert.ok(statuses.includes("validated"), "演示里要能看到「已校验」徽章");
+  assert.ok(statuses.includes("editing"), "演示里要能看到「编辑中」徽章");
+  for (const draft of hostArray(drafts)) {
+    assert.ok(typeof draft.id === "string" && draft.id.length > 0);
+    assert.equal(typeof draft.product, "string");
+    assert.equal(typeof draft.created_at, "string");
+    assert.equal(typeof draft.updated_at, "string");
+  }
+});
+
+test("demo create draft echoes the requested product and lands in the list", async () => {
+  const api = client(true);
+  const draft = await api.knowledgeCreateDraft("weblogic", "conv-demo");
+  assert.equal(draft.product, "weblogic");
+  assert.equal(draft.conversation_id, "conv-demo");
+  assert.ok(["editing", "validated", "adopted"].includes(draft.status));
+  assert.ok(typeof draft.id === "string" && draft.id.length > 0);
+  // 刷新列表必须还能看到它，否则「生成完草稿」这一步在演示里等于丢了。
+  const drafts = await api.knowledgeDrafts();
+  assert.ok(
+    hostArray(drafts).some((row) => row.id === draft.id),
+    "新建的草稿要出现在列表里",
+  );
+});
+
+test("demo draft validation surfaces both errors and warnings", async () => {
+  const api = client(true);
+  // 自建草稿：校验在线上会把状态改成 validated，用种子草稿会污染徽章断言。
+  const draft = await api.knowledgeCreateDraft("bladex", "conv-demo");
+  const result = await api.knowledgeValidateDraft(draft.id);
+  assert.equal(typeof result.ok, "boolean");
+  assert.ok(Array.isArray(result.errors), "errors 必须是数组");
+  assert.ok(hostArray(result.errors).length >= 1, "演示里要能看到具体错误行");
+  assert.ok(hostArray(result.warnings).length >= 1, "演示里要能看到警告行");
+  for (const line of [...hostArray(result.errors), ...hostArray(result.warnings)]) {
+    assert.equal(typeof line, "string");
+    assert.ok(line.trim().length > 0, "空字符串不是一条错误");
+  }
+});
+
+test("demo draft adopt reports a non-empty backup path", async () => {
+  const api = client(true);
+  const draft = await api.knowledgeCreateDraft("weblogic", "conv-demo");
+  const result = await api.knowledgeAdoptDraft(draft.id);
+  assert.equal(result.adopted, true);
+  assert.equal(typeof result.backup, "string");
+  // backup 为空串时 draft-list 会走「已采纳（无备份）」分支，演示里必须看到留备份那句。
+  assert.ok(result.backup.trim().length > 0, "backup 必须是非空串");
+});
+
+test("demo draft discard returns no body and does not throw", async () => {
+  const api = client(true);
+  const draft = await api.knowledgeCreateDraft("bladex", "conv-demo");
+  const discarded = await api.knowledgeDiscardDraft(draft.id);
+  // 后端丢弃草稿是 204 无响应体。
+  assert.equal(discarded, undefined);
+  const drafts = await api.knowledgeDrafts();
+  assert.ok(!hostArray(drafts).some((row) => row.id === draft.id), "丢弃之后列表里不能再有它");
+});
+
+test("demo knowledge comparison fills both cohorts", async () => {
+  const api = client(true);
+  const comparison = await api.knowledgeComparison();
+  for (const cohort of ["enabled", "disabled"]) {
+    const group = hostObject(comparison[cohort]);
+    for (const field of ["tasks", "rounds", "avg_armed", "avg_findings", "total_missed_signals"]) {
+      assert.equal(typeof group[field], "number", `${cohort}.${field} 必须是数字`);
+    }
+    assert.ok(group.tasks > 0, `${cohort} 组要有任务数，否则对比区是一片空白`);
+  }
+});
+
+test("the demo knowledge mock itself never emits null where a list is expected", async () => {
+  // api.ts 侧的 arr() 会把 null 兜成 []，所以上面那些用例看不出 mock 自己是否守规矩；
+  // 这里直接调 mock 子模块，钉住「空集合返回 []，不是 null」。
+  const { createMockKnowledge } = require("./mock/knowledge.ts");
+  const raw = createMockKnowledge();
+  const q = new URLSearchParams();
+  const overview = raw("GET", "/knowledge/overview", q, {});
+  assert.ok(Array.isArray(overview.issues), "overview.issues 必须是 []（演示里两个包都加载成功）");
+  assert.equal(overview.issues.length, 0);
+  const packs = raw("GET", "/knowledge/packs", q, {});
+  assert.ok(Array.isArray(packs.products));
+  for (const pack of packs.products) {
+    assert.ok(Array.isArray(pack.entries));
+    assert.ok(Array.isArray(pack.vulns));
+    assert.ok(Array.isArray(pack.overrides), "overrides 空着也要是 []");
+    assert.ok(Array.isArray(pack.issues), "issues 空着也要是 []");
+    for (const entry of pack.entries) assert.ok(Array.isArray(entry.cves));
+  }
+  const drafts = raw("GET", "/knowledge/drafts", q, {});
+  assert.ok(Array.isArray(drafts) && drafts.length > 0);
+  // 未知路径交给 handler 的默认兜底，mock 自己不该把 null 漏出去。
+  const unknown = raw("GET", "/knowledge/nope", q, {});
+  assert.notEqual(unknown, null);
+});
