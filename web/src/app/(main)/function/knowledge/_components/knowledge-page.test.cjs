@@ -29,6 +29,54 @@ const cache = new Map();
 // 由各用例重置内部状态。
 const moduleStubs = new Map();
 let pageReactShim = null;
+
+// ───────────────── M-1：记录 page.tsx 创建的 JSX 元素 ─────────────────
+//
+// 缺口：page.tsx 的两条接线（`onOpen={setDetailProduct}`、`<PackDetailSheet .../>`）
+// 在上一轮**零覆盖**——把 onOpen 改成 noop、或把抽屉整行删掉，40 条用例全绿。
+// 静态渲染出来的 HTML 里这两样东西都不落字（抽屉走 Portal，本来就是空串），
+// 所以只能记「元素 + props」：React 19 的 JSX 走 react/jsx-runtime，垫一层
+// 只做记录、原样透传的运行时，被测组件（含 PackTable / PackDetailSheet）仍是真实实现。
+const jsxRuntime = req("react/jsx-runtime");
+const jsxLog = [];
+let jsxRecording = false;
+// 只记组件元素（type 是函数）：宿主元素（div 等）对这几条断言没用，记下来只是噪音。
+function recordElement(type, props) {
+  if (jsxRecording && typeof type === "function") jsxLog.push({ type, props: props ?? {} });
+}
+moduleStubs.set("react/jsx-runtime", {
+  ...jsxRuntime,
+  jsx(type, props, key) {
+    recordElement(type, props);
+    return jsxRuntime.jsx(type, props, key);
+  },
+  jsxs(type, props, key) {
+    recordElement(type, props);
+    return jsxRuntime.jsxs(type, props, key);
+  },
+});
+
+// 抽屉自己的 react 垫片 + 状态：用来在**页面把 product 交给抽屉之后**真跑一次抽屉的
+// useEffect，从而断言「抽屉为这个产品请求了一次知识包」（不只是 props 传对了）。
+const drawerState = {
+  slots: [],
+  cursor: 0,
+  pending: [],
+  committed: [],
+  dirty: false,
+  renders: 0,
+  calls: { pack: 0, overview: 0 },
+  api: {
+    knowledgePack: () => Promise.resolve(null),
+    knowledgeOverview: () => Promise.resolve(null),
+  },
+};
+let drawerReactShim = null;
+// mountDrawer 期间为 true：区分「抽屉请求概览」与「页面请求概览」。
+// 用模块级 let 而不是 drawerState 上的字面量属性：属性会被推断成 never-truthy，
+// biome 的 noUnnecessaryConditions 会误报（那是给可变状态用的，不是常量）。
+let drawerMounting = false;
+
 const pageState = {
   slots: [],
   cursor: 0,
@@ -74,18 +122,16 @@ function load(inputFile) {
       resolveJsonModule: true,
     },
   }).outputText;
-  const custom = (id) =>
-    id.endsWith(".css")
-      ? {}
-      : moduleStubs.has(id)
-        ? moduleStubs.get(id)
-        : id === "react" && pageReactShim && file.endsWith("/knowledge/page.tsx")
-          ? pageReactShim
-          : id.startsWith("@/")
-            ? load(`${base}/src/${id.slice(2)}`)
-            : id.startsWith(".")
-              ? load(path.resolve(path.dirname(file), id))
-              : req(id);
+  // 分支写成 if 链：每加一个垫片就多一层嵌套三元，读不动也过不了 biome 的 noNestedTernary。
+  const custom = (id) => {
+    if (id.endsWith(".css")) return {};
+    if (moduleStubs.has(id)) return moduleStubs.get(id);
+    if (id === "react" && pageReactShim && file.endsWith("/knowledge/page.tsx")) return pageReactShim;
+    if (id === "react" && drawerReactShim && file.endsWith("/pack-detail-sheet.tsx")) return drawerReactShim;
+    if (id.startsWith("@/")) return load(`${base}/src/${id.slice(2)}`);
+    if (id.startsWith(".")) return load(path.resolve(path.dirname(file), id));
+    return req(id);
+  };
   vm.runInThisContext(`(function(require,module,exports,__filename,__dirname){${compiled}\n})`, {
     filename: file,
   })(custom, mod, mod.exports, file, path.dirname(file));
@@ -240,10 +286,42 @@ function installPageHarness() {
       pageState.pending.push({ effect, deps });
     },
   };
+  // M-1：抽屉也挂一个 react 垫片（槽位下标 = pack-detail-sheet.tsx 里 useState 的
+  // 声明顺序：0=detail、1=overview），effect 收集起来由 mountDrawer 提交。
+  drawerReactShim = {
+    ...React,
+    useState(initial) {
+      const index = drawerState.cursor++;
+      if (!(index in drawerState.slots)) drawerState.slots[index] = initial;
+      return [
+        drawerState.slots[index],
+        (next) => {
+          drawerState.slots[index] = typeof next === "function" ? next(drawerState.slots[index]) : next;
+          drawerState.dirty = true;
+        },
+      ];
+    },
+    useEffect(effect, deps) {
+      drawerState.pending.push({ effect, deps });
+    },
+  };
   moduleStubs.set("@/lib/api", {
     api: {
-      knowledgeOverview: (...args) => pageState.api.knowledgeOverview(...args),
+      // 概览两处都在用：页面 load 的这一路（pageState.api）与抽屉自带的那一路
+      // （drawerState.api）。用 mounting 开关分辨，各自的桩互不干扰。
+      knowledgeOverview: (...args) => {
+        if (drawerMounting) {
+          drawerState.calls.overview += 1;
+          return drawerState.api.knowledgeOverview(...args);
+        }
+        return pageState.api.knowledgeOverview(...args);
+      },
       knowledgePacks: (...args) => pageState.api.knowledgePacks(...args),
+      // 页面自己不请求知识包；这是抽屉那一路，计次用于 M-1 的「只请求一次」。
+      knowledgePack: (...args) => {
+        drawerState.calls.pack++;
+        return drawerState.api.knowledgePack(...args);
+      },
     },
   });
 }
@@ -251,6 +329,10 @@ installPageHarness();
 
 const pageUrl = path.join(base, "src/app/(main)/function/knowledge/page.tsx");
 const KnowledgePage = load(pageUrl).default;
+// M-1 的接线断言要按**组件身份**从记录里挑元素，所以这两个模块必须用同一个 loader
+// 实例（同一份缓存）取出来，模块身份才和 page.tsx / pack-table.tsx 里的一致。
+const { PackDetailSheet } = load(path.join(__dirname, "pack-detail-sheet.tsx"));
+const { Button } = load(`${base}/src/components/ui/button.tsx`);
 
 // 把页面摆回初始态（loading=true、无数据、无错误），并清掉上一用例残留的失败。
 // 槽位清空后 useState 会重新采用各自的 initial（overview=null、loading=true、error=null）。
@@ -265,6 +347,9 @@ function resetPage() {
 function renderPage() {
   pageState.cursor = 0;
   pageState.callbackCursor = 0;
+  // 抽屉的 useState 槽位下标也要归零：页面每次渲染都会真实渲染一次抽屉。
+  drawerState.cursor = 0;
+  drawerState.slots = [];
   return renderToStaticMarkup(React.createElement(I18nextProvider, { i18n }, React.createElement(KnowledgePage)));
 }
 // 触发生产位置的 load()，并把 API 结果/错误灌进去。返回 promise 供 await。
@@ -1094,4 +1179,163 @@ test("every severity labelKey is a plain string literal registered in the resour
     "knowledge.severity.medium",
     "knowledge.severity.unknown",
   ]);
+});
+
+// ───────────── M-1：抽屉接线（真实 page.tsx → PackTable → PackDetailSheet） ─────────────
+//
+// 复审实测：把 page.tsx 的 `onOpen={setDetailProduct}` 换成 noop（NA）、或把整行
+// `<PackDetailSheet .../>` 删掉（NB），上一轮 40 条用例一条都不红。原因是静态渲染里
+// 两样东西都不落字：抽屉走 Portal（`<Sheet open>` 输出空串），而 onOpen 只有点下去
+// 才执行。这里补上记录式 jsx 运行时（见文件上方）与抽屉的 react 垫片，把「点按钮 →
+// 页面状态 → 传给抽屉的 props → 抽屉真的去拉这个产品」整条链路钉住。
+
+// 产品列表的极小 pack（表格只要 product 能渲染出「查看」按钮）。
+function drawerPack(product) {
+  return { product, entries: [], vulns: [], severity: {}, overrides: [], issues: [] };
+}
+// 页面 useState 的第 6 个槽位：0=overview 1=loading 2=error 3=packs 4=packsError 5=detailProduct。
+function detailProductSlot() {
+  return pageState.slots[5];
+}
+// 渲染一次真实 page.tsx，并记录这一帧创建的组件元素。
+function renderPageRecording() {
+  jsxLog.length = 0;
+  jsxRecording = true;
+  try {
+    return renderPage();
+  } finally {
+    jsxRecording = false;
+  }
+}
+// PackTable 的「查看」按钮（en）。用**真实 PackTable** 渲染，不 stub：按钮缺失、
+// 或 onOpen 没接到 setDetailProduct，都要让用例红。
+function viewButtons() {
+  return jsxLog.filter((element) => element.type === Button && element.props.children === "View");
+}
+// 这一帧传给 PackDetailSheet 的 props（页面永远渲染一个抽屉，product 为 null 时是关着的）。
+function drawerElements() {
+  return jsxLog.filter((element) => element.type === PackDetailSheet);
+}
+
+// 单独把抽屉按页面交给它的 props 挂起来，跑它的 useEffect：这一步才证明
+// 「抽屉为这个产品请求了一次知识包」，而不只是 props 传对了。
+function renderDrawer(props) {
+  drawerState.cursor = 0;
+  return renderToStaticMarkup(
+    React.createElement(I18nextProvider, { i18n }, React.createElement(PackDetailSheet, props)),
+  );
+}
+
+async function mountDrawer(props) {
+  drawerMounting = true;
+  drawerState.slots = [];
+  drawerState.cursor = 0;
+  drawerState.pending = [];
+  drawerState.committed = [];
+  drawerState.dirty = false;
+  drawerState.renders = 0;
+  try {
+    let html = renderDrawer(props);
+    drawerState.renders++;
+    drawerState.committed = drawerState.pending;
+    drawerState.pending = [];
+    for (const entry of drawerState.committed) entry.cleanup = entry.effect();
+
+    for (let frame = 0; frame < MAX_MOUNT_FRAMES; frame++) {
+      await sleep(0);
+      if (!drawerState.dirty) break;
+      drawerState.dirty = false;
+      html = renderDrawer(props);
+      drawerState.renders++;
+      const next = drawerState.pending;
+      drawerState.pending = [];
+      for (let i = 0; i < next.length; i++) {
+        const previous = drawerState.committed[i];
+        if (previous && sameDeps(previous.deps, next[i].deps)) {
+          next[i].cleanup = previous.cleanup;
+          continue;
+        }
+        if (previous?.cleanup) previous.cleanup();
+        next[i].cleanup = next[i].effect();
+      }
+      drawerState.committed = next;
+    }
+    if (drawerState.dirty) {
+      throw new Error(
+        `mountDrawer exceeded ${MAX_MOUNT_FRAMES} frames without reaching a stable state (renders=${drawerState.renders})`,
+      );
+    }
+    return html;
+  } finally {
+    for (const entry of drawerState.committed) {
+      if (entry?.cleanup) entry.cleanup();
+    }
+    drawerMounting = false;
+  }
+}
+
+test("clicking a pack row hands that product to the detail drawer, closing clears it", async () => {
+  resetPage();
+  await useLanguage("en");
+  const requested = [];
+  drawerState.calls = { pack: 0, overview: 0 };
+  drawerState.api = {
+    knowledgePack: (product) => {
+      requested.push(product);
+      return Promise.resolve(drawerPack(product));
+    },
+    knowledgeOverview: () => Promise.resolve({ overridden: {} }),
+  };
+
+  await runLoadWith({
+    knowledgeOverview: () => Promise.resolve(overviewFixture()),
+    knowledgePacks: () => Promise.resolve({ loaded: 2, total: 2, products: [drawerPack("alpha"), drawerPack("beta")] }),
+  });
+
+  // ① 取数 → 真实 PackTable 渲染出每行一个「查看」按钮；此时还没有选中产品。
+  renderPageRecording();
+  assert.equal(detailProductSlot(), null, "no product is selected before the first click");
+  assert.equal(viewButtons().length, 2, "every pack row renders its view button");
+  assert.equal(drawerElements().length, 1, "the page renders exactly one detail drawer");
+  assert.equal(drawerElements()[0].props.product, null, "the drawer starts closed");
+
+  // ② 点第一行「查看」⇒ setDetailProduct("alpha")（NA：写成 noop 时这里恒 null）。
+  viewButtons()[0].props.onClick();
+  assert.equal(detailProductSlot(), "alpha", "the row's view button selects that row's product");
+
+  // ③ 重渲染后抽屉**收到** product（NB：删掉 <PackDetailSheet/> 时这里没有元素）。
+  renderPageRecording();
+  const opened = drawerElements();
+  assert.equal(opened.length, 1, "the page must still hand the drawer its product prop");
+  assert.equal(opened[0].props.product, "alpha", "the drawer receives the selected product");
+  assert.equal(typeof opened[0].props.onOpenChange, "function", "the drawer keeps its close wiring");
+
+  // ④ 抽屉拿着这份 props 真挂一次：为 alpha 请求一次知识包，且只请求一次。
+  await mountDrawer({ product: opened[0].props.product, onOpenChange: opened[0].props.onOpenChange });
+  assert.equal(
+    drawerState.calls.pack,
+    1,
+    `the drawer must request the pack exactly once; got ${drawerState.calls.pack}`,
+  );
+  assert.deepEqual(requested, ["alpha"], "the drawer requests the product the user clicked");
+
+  // ⑤ 抽屉请求关闭 ⇒ 页面把 detailProduct 置回 null；open=true 不许清空。
+  opened[0].props.onOpenChange(true);
+  assert.equal(detailProductSlot(), "alpha", "open=true must not clear the selection");
+  opened[0].props.onOpenChange(false);
+  assert.equal(detailProductSlot(), null, "closing the drawer must clear the selection");
+  renderPageRecording();
+  assert.equal(drawerElements()[0].props.product, null, "a closed drawer renders with product=null");
+
+  // ⑥ 换一个产品 ⇒ 抽屉重新拉取**新**产品（引用/参数都不能停在 alpha 上）。
+  viewButtons()[1].props.onClick();
+  assert.equal(detailProductSlot(), "beta", "switching rows switches the selection");
+  renderPageRecording();
+  const switched = drawerElements()[0];
+  assert.equal(switched.props.product, "beta", "the drawer follows the newly selected product");
+  await mountDrawer({ product: switched.props.product, onOpenChange: switched.props.onOpenChange });
+  assert.equal(drawerState.calls.pack, 2, "switching products requests the pack again");
+  assert.deepEqual(requested, ["alpha", "beta"], "the second request carries the new product");
+
+  await useLanguage("zh-CN");
 });

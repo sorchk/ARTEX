@@ -478,3 +478,112 @@ test("task runtime validation preserves unknown details and schedule validation 
   assert.equal(taskError(new Error("备注最多 200 个字符"), translate), "备注最多 200 个字符");
   assert.equal(translate("taskUI.phase.snapshot_database"), "创建数据库快照");
 });
+
+// ───────────── M-7：复数键的**基键**必须存在 ─────────────
+//
+// 缺口：上面「migrated pages reference existing keys」那条检查对 `key_other` 也放行
+// （`Object.hasOwn(base) || Object.hasOwn(base + "_other")`）。于是基键被删掉时，
+// `t("knowledge.detail.overriddenBy")`（**不带 count**）照样通过检查，而运行时
+// i18next 找不到基键，直接把原始 key 显示给用户——一个只在界面上看得见的假文案。
+//
+// 只增不删：不改上面那条老检查，另加两条独立检查：
+//   ① 资源侧：凡是存在 `_one`/`_other` 变体的键，其基键必须存在；
+//   ② 用法侧：调用点引用的字面量键，若**不带 count**，必须命中基键（不许靠 `_other` 兜底）。
+// 历史例外只登记、不删检查：下面这 17 个键自 i18next 迁移起就是「只有复数变体」的
+// plural-only 键，调用点一律带 count（`t("notify.total", { count })`），是合法用法。
+const LEGACY_PLURAL_ONLY_KEYS = [
+  "notify.assets",
+  "notify.defaultRate",
+  "notify.excludeWords",
+  "notify.hours",
+  "notify.includeWords",
+  "notify.minutes",
+  "notify.seconds",
+  "notify.tasks",
+  "notify.total",
+  "schedule.confirmBulkDelete",
+  "schedule.deleted",
+  "schedule.recentRecords",
+  "schedule.rows",
+  "schedule.selectedSchedules",
+  "schedule.selectedTasks",
+  "schedule.started",
+  "schedule.total",
+];
+const PLURAL_SUFFIX = /_(one|other)$/;
+
+test("every pluralised key keeps its base key in every language", () => {
+  const violations = [];
+  for (const [language, table] of Object.entries(resources)) {
+    const translation = table.translation;
+    for (const key of Object.keys(translation)) {
+      if (!PLURAL_SUFFIX.test(key)) continue;
+      const base = key.replace(PLURAL_SUFFIX, "");
+      if (LEGACY_PLURAL_ONLY_KEYS.includes(base)) continue;
+      if (!Object.hasOwn(translation, base)) violations.push(`${language}: ${key} (base ${base} missing)`);
+    }
+  }
+  assert.deepEqual(
+    violations.sort(),
+    [],
+    `a plural variant without its base key renders the raw key for any count-less lookup:\n${violations.join("\n")}`,
+  );
+});
+
+test("a call without a count must resolve to a base key, never to a bare _other variant", () => {
+  // ② 用法侧：扫全量源码里 t / liveT / translate / i18n.t 的字面量键。
+  // 带 count 的调用允许只有复数变体（i18next 的 plural 解析），不带 count 的必须有基键。
+  // 对象参数里出现展开（{...opts}）时无法静态判定，跳过——宁可漏判，不误杀。
+  const root = path.resolve(__dirname, "..");
+  const translation = resources.en.translation;
+  const violations = [];
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!/\.(ts|tsx)$/.test(entry.name) || /\.test\./.test(entry.name)) continue;
+      const file = path.relative(root, full);
+      const tree = ts.createSourceFile(
+        full,
+        fs.readFileSync(full, "utf8"),
+        ts.ScriptTarget.Latest,
+        true,
+        ts.ScriptKind.TSX,
+      );
+      const visit = (node) => {
+        if (
+          ts.isCallExpression(node) &&
+          /^(t|liveT|translate)$|\.(t|liveT|translate)$/.test(node.expression.getText(tree)) &&
+          ts.isStringLiteral(node.arguments[0])
+        ) {
+          const key = node.arguments[0].text;
+          const options = node.arguments[1];
+          const objectOptions = options && ts.isObjectLiteralExpression(options) ? options : null;
+          const unknown = objectOptions?.properties.some((property) => ts.isSpreadAssignment(property)) ?? false;
+          const hasCount =
+            objectOptions?.properties.some(
+              (property) =>
+                (ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property)) &&
+                property.name?.getText(tree) === "count",
+            ) ?? false;
+          if (!unknown && !hasCount && LEGACY_PLURAL_ONLY_KEYS.includes(key) === false) {
+            if (!Object.hasOwn(translation, key) && Object.hasOwn(translation, `${key}_other`)) {
+              violations.push(`${file}: ${key} (only ${key}_other exists, but this call passes no count)`);
+            }
+          }
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(tree);
+    }
+  };
+  walk(path.join(root, "app"));
+  walk(path.join(root, "components"));
+  walk(path.join(root, "hooks"));
+  walk(path.join(root, "lib"));
+  walk(path.join(root, "i18n"));
+  assert.deepEqual(violations.sort(), [], `count-less lookups must hit a base key:\n${violations.join("\n")}`);
+});

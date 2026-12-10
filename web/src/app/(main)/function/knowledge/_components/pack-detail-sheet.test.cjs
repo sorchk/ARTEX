@@ -43,6 +43,13 @@ let detailReactShim = null;
 // 记录式 Sheet 替身收集到的调用（每条用例开头清空）。
 const sheetRecords = { roots: [], contents: [] };
 
+// 分页配对记录（M-4/M-5）：TabsTrigger 与 TabsContent 的 value 分别记下来，用例断言
+// 「每个触发器都有同名内容页」以及 Tabs 的 defaultValue。真实 radix 在 SSR 下只渲染
+// 选中分页，触发器与内容页的 value 写错（例如 "vulns" → "vulnz"）时页面白屏，
+// 但只测「三个标签都在」完全抓不住。defaultValue 同理：换成任何别的值都会让首屏
+// 落在另一页上，却没有断言盯着它。
+const tabRecords = { triggers: [], contents: [], defaults: [] };
+
 // 抽屉自身的可写状态：槽位下标就是 pack-detail-sheet.tsx 里 useState 的声明顺序
 // （0=detail、1=overview）。请求计数放在这里，供「不发请求 / 只请求一次」断言。
 const detailState = {
@@ -109,6 +116,11 @@ function sameDeps(a, b) {
 }
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const MAX_MOUNT_FRAMES = 8;
+// 健康路径的帧数预算：首帧 + 取数 settle 后的一帧 = 2 帧。留 1 帧余量。
+// mountSheet 会在超过 MAX_MOUNT_FRAMES 时**抛错**，所以「renders <= MAX_MOUNT_FRAMES」
+// 是一条恒真的近空转断言（M-6）；这里改断言**收紧的健康预算**：一旦抽屉多转了几圈
+// （例如在 effect 里无条件 setState 造成的额外重渲染），它仍有负荷。
+const HEALTHY_MOUNT_FRAMES = 3;
 
 // ───────────────────────── 替身 + react 垫片 ─────────────────────────
 function installSheetHarness() {
@@ -127,12 +139,23 @@ function installSheetHarness() {
     SheetFooter: ({ children }) => React.createElement("div", { "data-slot": "sheet-footer" }, children),
   });
   moduleStubs.set("@/components/ui/tabs", {
-    Tabs: realTabs.Tabs,
+    // Tabs / TabsList / TabsTrigger 仍用真实实现，只在外层**记录** value：
+    // 生产代码里 TabsTrigger value 与 TabsContent value 必须逐条对上（M-4），
+    // Tabs 的 defaultValue 必须是首屏那一页（M-5）。
+    Tabs: (props) => {
+      tabRecords.defaults.push(props.defaultValue);
+      return realTabs.Tabs(props);
+    },
     TabsList: realTabs.TabsList,
-    TabsTrigger: realTabs.TabsTrigger,
+    TabsTrigger: (props) => {
+      tabRecords.triggers.push(props.value);
+      return realTabs.TabsTrigger(props);
+    },
     // 渲染所有分页（不仅是选中页），理由见文件头注释 2。
-    TabsContent: (props) =>
-      React.createElement("div", { "data-slot": "tabs-content", "data-value": props.value }, props.children),
+    TabsContent: (props) => {
+      tabRecords.contents.push(props.value);
+      return React.createElement("div", { "data-slot": "tabs-content", "data-value": props.value }, props.children);
+    },
   });
   detailReactShim = {
     ...React,
@@ -213,12 +236,14 @@ function entryFixture(patch = {}) {
     ...patch,
   };
 }
+// surface 用**唯一词**（graphql / smb），不能再用 jsonrpc：summary 里也含 jsonrpc，
+// 那样「surface 列渲染了吗」这条断言会被 summary 兜住（M-2：删掉 surface 单元格仍全绿）。
 function vulnFixture(patch = {}) {
   return {
     cve: "CVE-2024-1111",
     product: "widget",
     severity: "high",
-    surface: "jsonrpc",
+    surface: "graphql",
     summary: "Unauthenticated command execution through jsonrpc",
     playbook_entry: "E-ALPHA",
     affected_versions: ["1.0.0", "1.1.0"],
@@ -252,7 +277,7 @@ function packFixture(patch = {}) {
       vulnFixture({
         cve: "CVE-2024-2222",
         severity: "low",
-        surface: "rest",
+        surface: "smb",
         summary: "Weak session cookie attributes",
         affected_versions: [],
       }),
@@ -279,6 +304,9 @@ function renderSheet(product) {
   // 记录只保留**最后一帧**的调用：挂载循环会渲染多帧，累计会把同一棵树数成多棵。
   sheetRecords.roots = [];
   sheetRecords.contents = [];
+  tabRecords.triggers = [];
+  tabRecords.contents = [];
+  tabRecords.defaults = [];
   return renderToStaticMarkup(
     React.createElement(
       I18nextProvider,
@@ -377,8 +405,12 @@ test("opening the drawer titles it with the product and fetches pack plus overvi
       text.includes("Exploit surfaces, capability vocabulary and CVE snapshots"),
       `the sheet description is localised; got: ${text}`,
     );
-    // 挂载必须收敛：状态一直不稳定会撞上限抛错（见 mountSheet）。
-    assert.ok(detailState.renders <= MAX_MOUNT_FRAMES);
+    // 挂载必须收敛（M-6：这里原来断言 renders <= MAX_MOUNT_FRAMES，而 mountSheet
+    // 超限就抛错，等于恒真）。改成健康预算：多转一圈就红。
+    assert.ok(
+      detailState.renders <= HEALTHY_MOUNT_FRAMES,
+      `a healthy drawer mount settles in <= ${HEALTHY_MOUNT_FRAMES} frames, got ${detailState.renders}`,
+    );
   });
 });
 
@@ -429,6 +461,12 @@ test("the entries pane renders every backend field of an exploit surface", async
     // 三个分页的触发器都在（radix 真实实现）。
     assert.equal((html.match(/role="tab"/g) || []).length, 3, "the drawer exposes exactly three tabs");
     assert.ok(visible(html).includes("Overrides and impact"), "the third tab label is localised");
+    // M-3（MK）：有数据时不许再打空态文案——把 entriesEmpty 无条件画出来时这条变红。
+    assert.equal(
+      text.includes("This product has no exploit surfaces yet."),
+      false,
+      `the empty case must not render when entries exist; got: ${text}`,
+    );
   });
 });
 
@@ -446,6 +484,18 @@ test("the CVE pane renders severity, surface, summary and affected versions", as
     assert.ok(text.includes("1.1.0"));
     assert.ok(text.includes("—"), "an empty affected_versions list renders an explicit placeholder");
     assert.ok(text.includes("Affected versions"), "the versions column is labelled");
+    // M-2（MF/MF2）：surface 列必须渲染**每一条**自己的 surface。两个词都取唯一值
+    // （graphql / smb，不在 summary / cve / product 里出现），所以换绑到
+    // playbook_entry（E-ALPHA）或删掉这个单元格时，下面两条都会红。
+    assert.ok(text.includes("graphql"), `the surface column renders the snapshot's own surface; got: ${text}`);
+    assert.ok(text.includes("smb"), `every snapshot renders its surface, not just the first; got: ${text}`);
+    assert.equal(text.includes("E-ALPHA"), false, "the surface column must not fall back to the entry id");
+    // M-3（MX）：有数据时不许再打空态文案。
+    assert.equal(
+      text.includes("No CVE snapshots yet."),
+      false,
+      `the empty case must not render when snapshots exist; got: ${text}`,
+    );
   });
 });
 
@@ -453,7 +503,10 @@ test("the overrides pane counts covering products by baseline capability id", as
   await pinned("en", async () => {
     const html = await mountSheet("widget", {
       pack: () => Promise.resolve(packFixture()),
-      overview: () => Promise.resolve(overviewFixture({ "t.c1": ["alpha", "beta"] })),
+      // 额外塞一条以**产品名**为 key 的项（"widget" ⇒ 3 个覆盖产品）：写错的实现
+      // （overview.overridden[product]）会把 3 当成两个能力 id 的覆盖数。
+      overview: () =>
+        Promise.resolve(overviewFixture({ "t.c1": ["alpha", "beta"], widget: ["alpha", "beta", "gamma"] })),
     });
     const text = paneText(html, "overrides");
     assert.ok(text.includes("t.c1"), `the overridden baseline capability id is listed; got: ${text}`);
@@ -468,7 +521,20 @@ test("the overrides pane counts covering products by baseline capability id", as
       text.includes("Overridden by 0 products"),
       `a capability missing from overview.overridden degrades to 0 instead of crashing; got: ${text}`,
     );
-    assert.equal(text.includes("Overridden by 1 products"), false, "counts must agree with the fixture");
+    // M-6：原来这里是 `includes("Overridden by 1 products") === false`，而夹具里只有
+    // 2 和 0 两个数，1 永远不可能出现 ⇒ 近空转。改成有负荷的版本：产品名 key 的
+    // 长度是 3，按产品名取数就会打出 "Overridden by 3 products"。
+    assert.equal(
+      text.includes("Overridden by 3 products"),
+      false,
+      `a product-name lookup would report the product's own coverers; got: ${text}`,
+    );
+    // M-3（MK2）：有覆盖项时不许再打空态文案。
+    assert.equal(
+      text.includes("This product overrides no baseline capability."),
+      false,
+      `the empty case must not render when overrides exist; got: ${text}`,
+    );
   });
 });
 
@@ -535,5 +601,23 @@ test("every product detail label follows the pinned language", async () => {
     assert.ok(text.includes("Overrides and impact"), "en label for the third tab");
     assert.deepEqual(tabLabels(html), ["Surfaces", "CVEs", "Overrides and impact"], "en tab labels");
     assert.equal(text.includes("利用面数"), false, "no Chinese may leak into the en render");
+  });
+});
+
+test("every tab trigger is paired with a pane of the same value and entries is the default pane", async () => {
+  await pinned("en", async () => {
+    await mountSheet("widget");
+    // M-4：TabsTrigger 与 TabsContent 的 value 必须逐条对上。真实 radix 的
+    // TabsContent 只渲染选中页，所以「点第二个标签白屏」（trigger 写 vulnz、content
+    // 写 vulns）在静态渲染里看不出来——必须把两边的 value 都记下来配对断言。
+    assert.deepEqual(tabRecords.triggers, ["entries", "vulns", "overrides"], "trigger values");
+    assert.deepEqual(
+      tabRecords.contents,
+      tabRecords.triggers,
+      "every tab trigger must own a pane carrying the same value",
+    );
+    // M-5：首屏默认页必须是「利用面」。改成别的值会让抽屉一打开就落在 CVE 页上，
+    // 而三个标签、三页内容都还在，别的用例一条都不会红。
+    assert.deepEqual(tabRecords.defaults, ["entries"], "the drawer opens on the entries pane");
   });
 });
