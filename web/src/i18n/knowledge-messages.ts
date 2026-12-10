@@ -215,16 +215,24 @@ export const knowledgeMessages = {
   // ---- Agent 编辑器「无 shell」开关（Task 7）----
   // 不复用 screen.* 家族：screen 键要同步改 screen-catalog.json + screen-pages.test.cjs。
   "agentNoShell.label": ["无 shell", "No shell"],
-  // 三点必须讲清（终审 Medium 3 修正：原文案说「只是 shell 工具族」是错的）：
+  // 四点必须讲清（终审 Medium 3 + 复审 Medium：文案方向与优先级口径都要对）：
   //   ① no_shell 剔除 agent.NoShellToolNames() 那一族 shell 工具（Bash / shell_open /
   //      shell_send / shell_read / shell_close / shell_list）；
   //   ② 它**还会**剔除 kind 为 command / script 的自定义工具
-  //      （server/assembly.go:408-411 的 filterNoShellTools + filterNoShellCommandTools）；
-  //   ③ 开启后不绑定会拉起子进程的 MCP 服务（后端本轮把 server/dto.go:629 与
-  //      agent/promptcatalog.go:137 的承诺补成真的：反向封锁，已绑 MCP 时不允许开 no_shell）。
-  // 内置作者 agent `knowledge_author` 就是 noShell:true，所以这两句是用户唯一能看到的说明。
+  //      （server/assembly.go:426-427 的 filterNoShellTools + filterNoShellCommandTools）；
+  //   ③ 开启后不绑定会拉起子进程的 MCP 服务（db 层双向门禁，见 db/config.go 的
+  //      SetAgentNoShell；后端把 server/dto.go:629 与 agent/promptcatalog.go:137 的
+  //      承诺补成真的：反向封锁，已绑 MCP 时不允许开 no_shell）；
+  //   ④ **它压过「交互式 Shell」**：interactive_shell 分支在 server/assembly.go:403-412
+  //      注入 shell_* 工具，no_shell 分支跑在**之后**（server/assembly.go:426-427），
+  //      所以那里注入的 shell_* 工具也会被剔掉。
+  // 内置作者 agent `knowledge_author` 就是 noShell:true，所以这一句是用户唯一能看到的说明。
+  //
+  // 方向：开关语义是「开 = 无 shell」⇒ 中文必须写「开启后」（旧文案写「关闭后」，方向反了，
+  // 会让用户以为「把开关关掉才会禁 shell」）；英文写 "When on"。
+  // 优先级：「no_shell 压过交互式 Shell」是**真实产品行为**（见 ④），必须说出来，不能禁。
   "agentNoShell.hint": [
-    "关闭后该 Agent 不再获得 shell 工具族（Bash 等）与命令行/脚本类自定义工具，也不能绑定 MCP 服务；网页搜索等其余工具不受影响。",
-    "When on, the agent gets no shell tools (Bash etc.), no command/script-style custom tools, and cannot bind MCP services; other tools such as web search are unaffected.",
+    "开启后该 Agent 不再获得 shell 工具族（Bash 等）与命令行/脚本类自定义工具，也不能绑定 MCP 服务；与「交互式 Shell」同时开启时以本开关为准，网页搜索等其余工具不受影响。",
+    "When on, the agent gets no shell tools (Bash etc.), no command/script-style custom tools, and cannot bind MCP services; if both are on, no_shell takes precedence; other tools such as web search are unaffected.",
   ],
 } satisfies Record<string, readonly [string, string]>;

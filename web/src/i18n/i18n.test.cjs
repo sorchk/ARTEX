@@ -221,15 +221,31 @@ test("the agent no-shell switch translates from keys that exist in the English b
   assert.notEqual(resources.en.translation["agentNoShell.label"], resources["zh-CN"].translation["agentNoShell.label"]);
   assert.notEqual(resources.en.translation["agentNoShell.hint"], resources["zh-CN"].translation["agentNoShell.hint"]);
 
-  // 提示文案必须讲清 no_shell 真正关掉了什么。终审 Medium 3：旧文案写「只是 shell
-  // 工具族 + 与交互式 Shell 的优先级」，两处都与实现不符——server/assembly.go:408-411
-  // 还会按 kind=command/script 剔除自定义工具，本轮后端又把「不绑定 MCP 服务」补成真的
-  // （server/dto.go:629 / agent/promptcatalog.go:137）。三种语言各钉一遍：
-  // 少说一件，用户就会以为「关了也没事」。
+  // 提示文案必须讲清 no_shell 真正关掉了什么。终审 Medium 3 + 复审 Medium：
+  //   - server/assembly.go:426-427 还会按 kind=command/script 剔除自定义工具，
+  //     后端又把「不绑定 MCP 服务」补成真的（server/dto.go:629 / agent/promptcatalog.go:137）；
+  //   - 开关语义是「开 = 无 shell」⇒ 方向必须写对（zh「开启后」/ en "When on"）；
+  //   - 「no_shell 压过交互式 Shell」是**真实产品行为**（no_shell 分支跑在
+  //     interactive_shell 注入之后：server/assembly.go:403-412 注入 shell_*，
+  //     :426-427 再把它们剔掉），所以这句话**必须被说出来**，上一轮把它当
+  //     「旧说法」禁掉是错的，本轮改成正向断言。
+  // 两种语言各钉一遍：少说一件，用户就会以为「开了也没事」。
   const HINT_REQUIREMENTS = {
     en: ["shell tools", "Bash", "command", "script", "MCP", "web search"],
     "zh-CN": ["shell 工具族", "Bash", "命令行", "脚本", "MCP", "网页搜索"],
   };
+  // 优先级（正向）：no_shell 与交互式 Shell 同时开启时以 no_shell 为准——真事实，必须说出来。
+  const HINT_PRECEDENCE = { en: "takes precedence", "zh-CN": "以本开关为准" };
+  // 方向：开关语义是「开 = 无 shell」。中文若写「关闭后」，用户会以为**关掉**开关才禁 shell。
+  const HINT_DIRECTION = {
+    en: { required: "When on", forbidden: "When off" },
+    "zh-CN": { required: "开启后", forbidden: "关闭后" },
+  };
+  // 反向：禁的是旧文案里**确实不完整**的那两句——「失去全部 shell 工具」/
+  // 「loses every shell tool」只提 shell 工具族，漏掉了 kind=command/script 的自定义工具
+  // 与 MCP 绑定 ⇒ 用户会以为「不绑定 MCP 服务」那半句根本没写。这两句才是旧的不完整文案
+  // （上一轮禁的「以本开关为准」/「takes precedence」禁错了，那条是事实不是旧说法）。
+  const HINT_STALE = { en: "loses every shell tool", "zh-CN": "失去全部 shell 工具" };
   for (const [language, needles] of Object.entries(HINT_REQUIREMENTS)) {
     const hint = resources[language].translation["agentNoShell.hint"];
     assert.equal(typeof hint, "string", `${language}: agentNoShell.hint 必须是单条字符串`);
@@ -239,13 +255,22 @@ test("the agent no-shell switch translates from keys that exist in the English b
         `${language}: agentNoShell.hint 必须点名「${needle}」（shell 工具族 / 命令行脚本类自定义工具 / MCP 绑定 / 其余工具不受影响）`,
       );
     }
-    // 反向：旧文案的两处错误说法不许回来——「只是 shell 工具族」和「以本开关为准」
-    // （no_shell 与交互式 Shell 的优先级说法；新文案已改为「不绑定 MCP 服务」口径）。
-    const stale = { en: "takes precedence", "zh-CN": "以本开关为准" };
+    // 正向：优先级这条真实产品行为必须出现在文案里。
+    assert.ok(
+      hint.includes(HINT_PRECEDENCE[language]),
+      `${language}: agentNoShell.hint 必须说明与「交互式 Shell」同时开启时的优先级（「${HINT_PRECEDENCE[language]}」）`,
+    );
+    // 方向：必须写「开 = 无 shell」，且不得出现相反方向的说法。
+    const direction = HINT_DIRECTION[language];
+    assert.ok(
+      hint.includes(direction.required) && !hint.includes(direction.forbidden),
+      `${language}: agentNoShell.hint 的方向必须写「${direction.required}」（开 = 无 shell），且不得出现「${direction.forbidden}」`,
+    );
+    // 反向：旧的不完整文案不许回来。
     assert.equal(
-      hint.includes(stale[language]),
+      hint.includes(HINT_STALE[language]),
       false,
-      `${language}: agentNoShell.hint 不能退回旧说法「${stale[language]}」`,
+      `${language}: agentNoShell.hint 不能退回旧的不完整说法「${HINT_STALE[language]}」（它漏掉 kind=command/script 自定义工具与 MCP 绑定）`,
     );
   }
 
@@ -485,7 +510,7 @@ test("task summaries, archive eligibility and category scope labels switch witho
         )),
   );
   const helpers = vm.runInNewContext(
-    ts.transpileModule(declarations.map((node) => node.getText(tree)).join("\n") + `\n;({${names.join(",")}})`, {
+    ts.transpileModule(`${declarations.map((node) => node.getText(tree)).join("\n")}\n;({${names.join(",")}})`, {
       compilerOptions: { target: ts.ScriptTarget.ES2022 },
     }).outputText,
   );

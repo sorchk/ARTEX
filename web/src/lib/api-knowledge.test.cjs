@@ -602,6 +602,25 @@ function realProductText(product) {
     .join("\n");
 }
 
+// 直读 knowledge/vuln/<product>/playbook.yaml，按 `entry:` id 建索引 → entry 的
+// severity_hint 原值（不抄进测试里，抄一次就会跟着 mock 一起错）。
+// 形状：entries 列表项以「  - entry: <id>」开头，字段在 4 空格缩进上（severity_hint 在其中）。
+function playbookSeverityHints(product) {
+  const file = path.join(VULN_DIR, product, "playbook.yaml");
+  const source = fs.readFileSync(file, "utf8");
+  const hints = new Map();
+  // 第一段是文件头（product: / product_aliases: / entries:），不是 entry 条目。
+  for (const block of source.split(/^ {2}- entry: /m).slice(1)) {
+    const newline = block.indexOf("\n");
+    const id = (newline === -1 ? block : block.slice(0, newline)).trim();
+    const hit = block.match(/^ {4}severity_hint:[ \t]*(\S+)[ \t]*$/m);
+    assert.ok(hit, `${product}/playbook.yaml 的 entry ${id} 没有 severity_hint，解析坏了`);
+    hints.set(id, hit[1]);
+  }
+  assert.ok(hints.size > 0, `${product}/playbook.yaml 一条 entry 都没解析出来`);
+  return hints;
+}
+
 test("demo knowledge overrides name baseline capabilities the overview maps back to the product", async () => {
   // 不变式（评审 Medium 的本体）：对每个 pack.overrides 里的能力 id c，
   //   overview.overridden[c] 必须**存在**且**包含本产品名**。
@@ -895,4 +914,35 @@ test("demo knowledge severity is derived from entries' severity_hint, never from
   // 反例锚点：bladex 的 vulns 是 7、entries 是 4，两者不可能同时等于同一个合计——
   // 只要有人把计数口径换回 vulns，上面两条必然有一条红。
   assert.notEqual(overview.entries, overview.vulns, "样例数据必须保留 entries ≠ vulns 的差异（否则这条口径测不出来）");
+});
+
+// ─────────── 终审复审 Minor C-2：mock 的 entry 明细要有外部锚点 ───────────
+//
+// 复审的变异 13：把 mock 首条 entry 的 severity_hint 由 critical 改成 medium
+// （内部仍自洽——severity 派生那条用例照样绿）⇒ 90 个测试全绿 ⇒ mock 的 entry 明细
+// 与真实 knowledge/vuln/*/playbook.yaml 之间**没有外部锚点**（capabilities/signals/
+// techs 有锚点，surface/CVE 有锚点，severity_hint 没有）。
+// 这里直读 playbook.yaml、按 `entry:` id 建索引，mock 每条 entry 的 severity_hint
+// 必须与真实 playbook 里同名 entry **逐字相同**（不抄常量进测试，抄一次就会跟着 mock 一起错）。
+test("demo knowledge entries mirror the real playbook severity_hint verbatim", async () => {
+  const api = client(true);
+  const packs = hostArray((await api.knowledgePacks()).products);
+  let checked = 0;
+  for (const pack of packs) {
+    const hints = playbookSeverityHints(pack.product);
+    const entries = hostArray(pack.entries);
+    assert.ok(entries.length > 0, `${pack.product} 的 entries 不能是空的`);
+    for (const entry of entries) {
+      const real = hints.get(entry.entry);
+      assert.ok(real !== undefined, `${entry.entry} 不在 knowledge/vuln/${pack.product}/playbook.yaml 的 entries 里`);
+      assert.equal(
+        entry.severity_hint,
+        real,
+        `${entry.entry} 的 severity_hint 必须与 knowledge/vuln/${pack.product}/playbook.yaml 逐字相同`,
+      );
+      checked += 1;
+    }
+  }
+  // 锚点覆盖面：mock 现在有 7 条 entry（bladex 4 + h2 3），锚少了等于没锚。
+  assert.ok(checked >= 7, `只锚了 ${checked} 条 entry，样本太少，锚不住`);
 });
