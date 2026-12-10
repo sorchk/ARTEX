@@ -31,6 +31,9 @@ import { PackDetailSheet } from "./_components/pack-detail-sheet";
 //
 // 列表失败**不清 overview**，但列表数据要清空：留着上一轮的列表会让人以为那些
 // 产品是当前的真实状态。
+//
+// 草稿列表（Task 8 Medium 1）走同一口径：失败记录 draftsError（草稿区渲染错误提示 +
+// 重试按钮）+ toast，**不能**用一个空数组冒充「本来就没有草稿」。
 
 export default function KnowledgePage() {
   const { liveT } = useLiveTranslation();
@@ -55,6 +58,12 @@ export default function KnowledgePage() {
   // 正在看的那份草稿（null = 抽屉关着）。两个槽位排在最后，既有下标不变。
   const [drafts, setDrafts] = React.useState<KnowledgeDraft[]>([]);
   const [chatDraft, setChatDraft] = React.useState<KnowledgeDraft | null>(null);
+  // 草稿取数的**持久**错误态（Task 8 终审 Medium 1）：原实现 catch 里只 `setDrafts([])`
+  // + 一次 toast，于是 DraftList 因 rows.length === 0 渲染「还没有草稿。」——把「取不到」
+  // 说成「本来就没有」，与本页产品列表（packsError ⇒ 错误提示 + 重试）的口径自相矛盾。
+  // toast 是一次性的、会消失；错误必须留在页面上，直到重试成功。
+  // 槽位排在最后（10），既有下标不变。
+  const [draftsError, setDraftsError] = React.useState<unknown | null>(null);
 
   // toast 文案是**一次性**提示（不是渲染输出），它需要「此刻」的语言；而错误文案
   // 仍然在渲染期映射（见上面注释）。两者都要求 load 不去依赖 liveT 的**引用**：
@@ -72,18 +81,22 @@ export default function KnowledgePage() {
   const load = React.useCallback((): Promise<KnowledgeDraft[]> => {
     setLoading(true);
 
-    // 草稿列表也单独兜住：失败只 toast（并清空），不进整页 error —— 草稿是附带信息，
-    // 它挂了不该把统计卡和产品列表一起抹掉。
+    // 草稿列表也单独兜住：失败只记录 draftsError（草稿区展示它 + 重试按钮）+ toast，
+    // 不进整页 error —— 草稿是附带信息，它挂了不该把统计卡和产品列表一起抹掉。
+    // 注意失败**不能**只留一个空数组：那样草稿区会显示「还没有草稿。」这句假陈述。
     const draftsRequest = api
       .knowledgeDrafts()
       .then((rows) => {
         // api.knowledgeDrafts() 已经把 null 归一化成数组，这里再兜一层防御。
         const list = Array.isArray(rows) ? rows : [];
         setDrafts(list);
+        setDraftsError(null);
         return list;
       })
       .catch((e: unknown) => {
+        // 数据要清空（留着上一轮的列表会被当成当前真实状态），但错误必须持久保留。
         setDrafts([]);
+        setDraftsError(e);
         const current = liveTRef.current;
         toast.error(current("knowledge.drafts.loadFailed", { message: knowledgeError(e, current) }));
         return [] as KnowledgeDraft[];
@@ -153,6 +166,13 @@ export default function KnowledgePage() {
       />
       <DraftList
         drafts={drafts}
+        // 取数失败时的**持久**错误：草稿区据此渲染错误提示 + 重试，而不是空态。
+        error={draftsError}
+        onRetry={() => {
+          // 内联箭头（不是 useCallback）：页面里只有一个 useCallback（load），
+          // 测试垫片按调用顺序接管它，多一个就会覆盖 load 的槽位。
+          void load();
+        }}
         // 校验 / 采纳 / 丢弃都会改草稿状态（后端把 validated 降回 editing 也算），
         // 所以统一重拉整页：概览里的缺口也可能随之变化。
         onChanged={() => {

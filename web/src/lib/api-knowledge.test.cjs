@@ -27,6 +27,17 @@ function loadKnowledgeError() {
   return exports.knowledgeError;
 }
 
+// 同一份转译产物的**全部**导出：终审 M5 要直接断言 isKnowledgeNotInstalled
+// （页面「未安装」空态的判定来源），只测文案函数抓不到这个缺陷。
+function loadKnowledgeErrorModule() {
+  const output = ts.transpileModule(fs.readFileSync(path.join(__dirname, "knowledge-error.ts"), "utf8"), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+  }).outputText;
+  const exports = {};
+  vm.runInNewContext(output, { exports });
+  return exports;
+}
+
 // api.ts 在 vm 的独立 realm 里跑：它兜底出来的 {} / [] 带的是那个 realm 自己的
 // 原型。跨 realm 的对象不能直接和宿主 realm 的字面量做 deepStrictEqual
 // （原型不同 ⇒ 「结构相同但不是同一个」），所以比较之前先展开/拷贝进宿主 realm：
@@ -272,14 +283,25 @@ test("the unrelated 503 flavours stay verbatim instead of claiming the pack is m
   assert.equal(knowledgeError(database, t), "数据库未启用");
 
   // 第三种无关 503：管理后台数据源没连上（server/server_mgmt.go:71）。
-  // 按排除法口径，除被排除的那几种以外，所有 503 都判「未安装知识包」。
+  // 终审 Medium 5：这一条以前被断言成 "NOT_INSTALLED"，等于把缺陷钉成了契约——
+  // 管理库一断，草稿区就宣布「未安装知识包」。它必须原样透传。
   const pg = { status: 503, message: "管理后台数据源(PostgreSQL)未连接" };
-  assert.equal(knowledgeError(pg, t), "NOT_INSTALLED");
+  assert.equal(knowledgeError(pg, t), pg.message);
+  assert.equal(knowledgeError(pg, t), "管理后台数据源(PostgreSQL)未连接");
 
   // 排除法是「除了被排除的以外都算没装」：真正的「未安装知识包」仍然要落到那条键，
   // 不能被排除规则顺手一起排除掉。
   const missing = { status: 503, message: "未安装知识包" };
   assert.equal(knowledgeError(missing, t), "NOT_INSTALLED");
+
+  // 页面的「未安装」空态走 isKnowledgeNotInstalled（server 原文判定），
+  // 不走文案函数。两者必须同口径，否则文案对了、空态还是错的。
+  const { isKnowledgeNotInstalled } = loadKnowledgeErrorModule();
+  assert.equal(isKnowledgeNotInstalled(pg), false, "管理库未连接不是「未安装知识包」");
+  assert.equal(isKnowledgeNotInstalled(database), false, "「数据库未启用」不是「未安装知识包」");
+  assert.equal(isKnowledgeNotInstalled(validator), false, "校验器不可用不是「未安装知识包」");
+  assert.equal(isKnowledgeNotInstalled(missing), true, "真正的「未安装知识包」仍然是 true");
+  assert.equal(isKnowledgeNotInstalled({ status: 500, message: "未安装知识包" }), false, "只有 503 才谈「未安装」");
 });
 
 test("known knowledge failures map to their i18n key and unknown ones stay verbatim", () => {
@@ -792,4 +814,85 @@ test("demo knowledge products are real product directories under knowledge/vuln"
   for (const draft of hostArray(await api.knowledgeDrafts())) {
     assert.ok(dirs.has(draft.product), `草稿 ${draft.id} 的产品 ${draft.product} 不是真实产品目录`);
   }
+});
+
+// ─────────── 终审 Medium 6：capabilities / signals / techs 必须锚在真实 yaml 上 ───────────
+//
+// demo overview 曾经写 capabilities: 27 / signals: 19（真实是 53 / 52），而原来那条
+// 「overview fills ...」只断言 typeof === number && > 0——数字对不对没人管。
+// 这里把**仓库文件当外部锚点**现读一遍，不把 53/52/5 抄进测试：常量再抄错一次也
+// 不会自洽（抄错就红），而真文件改了测试会跟着改口。
+
+// 数 yaml 里「  - <key>:」条目数（顶层列表项缩进恰好两空格）。
+function yamlItemCount(file, key) {
+  const source = fs.readFileSync(path.join(VULN_DIR, file), "utf8");
+  const count = [...source.matchAll(new RegExp(`^  - ${key}:`, "gm"))].length;
+  assert.ok(count > 0, `${file} 里一条「  - ${key}:」都没解析出来，解析大概率坏了`);
+  return count;
+}
+
+test("demo knowledge counts capabilities, signals and techs from the real knowledge/vuln yaml", async () => {
+  const api = client(true);
+  const overview = await api.knowledgeOverview();
+  // 真实语义（server/knowledge_packs.go 的 overview DTO）：
+  //   capabilities = len(p.Capabilities) —— capabilities.yaml 的基线条目数；
+  //   signals      = len(p.Signals)      —— signals.yaml 的 caps 条目数（根级基线）；
+  //   techs        = len(p.Techs)        —— signals.yaml 的 techs 条目数。
+  assert.equal(
+    overview.capabilities,
+    yamlItemCount("capabilities.yaml", "id"),
+    "overview.capabilities 必须等于 capabilities.yaml 的条目数",
+  );
+  assert.equal(
+    overview.signals,
+    yamlItemCount("signals.yaml", "id"),
+    "overview.signals 必须等于 signals.yaml 的 caps 条目数",
+  );
+  assert.equal(
+    overview.techs,
+    yamlItemCount("signals.yaml", "product"),
+    "overview.techs 必须等于 signals.yaml 的 techs 条目数",
+  );
+});
+
+// ─────────── 终审 Medium 2：severity 按 entries 的 severity_hint 派生，不按 vulns ───────────
+//
+// 生产实现（server/knowledge_packs.go:334-344/407/482）数的是**entries 的
+// severity_hint**（去空白，空记 unknown）。demo 里 bladex 有 4 条 entry、7 条 vuln，
+// 旧 mock 手写 severity 合计 7 ⇒ 页面上「4 条 entry、7 个高危」自相矛盾。
+
+test("demo knowledge severity is derived from entries' severity_hint, never from vulns", async () => {
+  const api = client(true);
+  const packs = hostArray((await api.knowledgePacks()).products);
+  assert.ok(packs.length >= 2, "样例至少要有两个产品包");
+
+  let packTotal = 0;
+  for (const pack of packs) {
+    const entries = hostArray(pack.entries);
+    const severity = { ...hostObject(pack.severity) };
+
+    // 不变式 1（派生）：逐档必须等于「按该包 entries 的 severity_hint 现算」的结果。
+    // 手写常量（含按 vulns 数出来的 7）在这里直接红。
+    const expected = {};
+    for (const entry of entries) {
+      const hint = String(entry.severity_hint ?? "").trim() || "unknown";
+      expected[hint] = (expected[hint] ?? 0) + 1;
+    }
+    assert.deepEqual(severity, expected, `${pack.product}.severity 必须由该包 entries 的 severity_hint 派生`);
+
+    // 不变式 2：合计等于 entries 数（不是 vulns 数）。
+    const total = Object.values(severity).reduce((sum, count) => sum + count, 0);
+    assert.equal(total, entries.length, `sum(${pack.product}.severity) 必须等于 entries 数`);
+    packTotal += total;
+  }
+
+  const overview = await api.knowledgeOverview();
+  const overviewSeverity = { ...hostObject(overview.severity) };
+  const overviewTotal = Object.values(overviewSeverity).reduce((sum, count) => sum + count, 0);
+  // 不变式 3：overview 的 severity 是 entries 的聚合，合计等于 entries。
+  assert.equal(overviewTotal, overview.entries, "sum(overview.severity) 必须等于 overview.entries");
+  assert.equal(overviewTotal, packTotal, "overview.severity 合计必须等于各包 severity 之和");
+  // 反例锚点：bladex 的 vulns 是 7、entries 是 4，两者不可能同时等于同一个合计——
+  // 只要有人把计数口径换回 vulns，上面两条必然有一条红。
+  assert.notEqual(overview.entries, overview.vulns, "样例数据必须保留 entries ≠ vulns 的差异（否则这条口径测不出来）");
 });

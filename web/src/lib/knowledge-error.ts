@@ -69,19 +69,29 @@ function errorParams(err: unknown): Record<string, unknown> {
     : {};
 }
 
-// 503 里**不属于**「未安装知识包」的两类原文：
+// 503 里**不属于**「未安装知识包」的三类原文：
 //   - 装了包但校验器不可用（`server/knowledge_validate.go:100` 的
 //     「未找到可用的校验器 %s：%s；…」与 `:96` 的「未找到校验器：…」两条措辞）；
-//   - 「数据库未启用」——与知识包无关。
+//   - 「数据库未启用」——与知识包无关；
+//   - 「管理后台数据源(PostgreSQL)未连接」——管理库没连上（终审 M5）：
+//     原文见 `server/server_mgmt.go:71`（`writeErr(w, 503, "管理后台数据源(PostgreSQL)未连接")`，
+//     由 s.pg(w) 发出，草稿列表 / 校验 / 采纳 / 生成都会撞上）。它同样与知识包无关，
+//     漏在这里的后果是：管理库一断，草稿区就断言「未安装知识包」。
 // 只在这里维护一份，`isKnowledgeNotInstalled` 与 `knowledgeError` 的 503 分支共用，
 // 免得页面的「未安装」判定和文案映射各写一套口径。
-const NOT_INSTALLED_EXCLUSIONS = ["未找到可用的校验器", "未找到校验器", "数据库未启用"] as const;
+const NOT_INSTALLED_EXCLUSIONS = [
+  "未找到可用的校验器",
+  "未找到校验器",
+  "数据库未启用",
+  "管理后台数据源(PostgreSQL)未连接",
+] as const;
 
 /**
  * isKnowledgeNotInstalled 判断一个错误是不是「知识包未安装」。
  *
  * 语义与 `knowledgeError` 的 503 分支**完全一致**：只有 `status === 503` 且原文
- * 不属于上面那两类无关 503 时才算「未安装」。页面用它区分「未安装知识包」空态
+ * 不属于上面那几类无关 503（校验器不可用 / 数据库未启用 / 管理后台 PostgreSQL 未连接）
+ * 时才算「未安装」。页面用它区分「未安装知识包」空态
  * 与其它加载失败——不能把 503 当成「0 个产品」的空数据展示。
  */
 export function isKnowledgeNotInstalled(err: unknown): boolean {
@@ -130,8 +140,8 @@ export function knowledgeError(err: unknown, t: KnowledgeTranslate | TFunction):
   //   - 「未找到可用的校验器 <path>：<原因>：…」⇒ 装了包但校验器不可用；
   //   - 「数据库未启用」⇒ 与知识包无关；
   //   - 「管理后台数据源(PostgreSQL)未连接」等 ⇒ 与知识包无关。
-  // 所以用排除法：除「校验器不可用」和「数据库未启用」这两种外，所有 503 都判
-  // 「未安装知识包」。响应体不是 JSON 时 http() 的兜底文案
+  // 所以用排除法：除「校验器不可用」「数据库未启用」「管理后台 PostgreSQL 未连接」这几种外，
+  // 所有 503 都判「未安装知识包」。响应体不是 JSON 时 http() 的兜底文案
   // （GET /knowledge/overview: 503）也落在这个分支里。
   //
   // 排除串必须同时覆盖**后端两条**校验器措辞：

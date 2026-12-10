@@ -2,7 +2,7 @@
 
 import * as React from "react";
 
-import { ClipboardListIcon } from "lucide-react";
+import { AlertTriangleIcon, ClipboardListIcon, RefreshCwIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -25,11 +25,12 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { localizedError } from "@/i18n/errors";
 import { useLiveTranslation } from "@/i18n/use-live-translation";
 import { api } from "@/lib/api";
+import { knowledgeError } from "@/lib/knowledge-error";
 import type { KnowledgeDraft, KnowledgeValidationResult } from "@/lib/types";
 
 // 草稿列表（Task 6）：把「校验 → 采纳 / 丢弃」这条闭环画出来。
 //
-// 三件事必须在这里做对，且都有渲染级测试（draft-list.test.cjs）：
+// 四件事必须在这里做对，且都有渲染级测试（draft-list.test.cjs）：
 //
 // 1. **「采纳」只在 status === "validated" 时可用**。后端（server/knowledge_validate.go）
 //    要求 status === "validated" **且**库里的校验报告 ok=true，否则 409。前端若把
@@ -40,6 +41,10 @@ import type { KnowledgeDraft, KnowledgeValidationResult } from "@/lib/types";
 //    「校验未通过：0 个错误」，要单独说「校验器没有给出具体错误」。
 // 3. **采纳的 backup 可能是空串**。后端只在产品目录已存在时才备份，所以
 //    「备份在 {{backup}}」在 backup==="" 时会渲染成一句残句，改用 adoptedSimple。
+//
+// 4. **取数失败 ≠「没有草稿」**（Task 8 Medium 1）。页面在 catch 里把 drafts 清成 []
+//    并记下 error；若这里只按 rows.length 渲染，失败会显示「还没有草稿。」这句假陈述。
+//    所以 error 有值时优先渲染错误提示 + 重试按钮（文案用 loadFailed，不复用 empty）。
 //
 // 丢弃是**删行**（后端 204 无响应体），所以这里不读返回值，成功后只刷新列表。
 
@@ -63,13 +68,21 @@ function formatUpdated(raw: string): string {
 
 export interface DraftListProps {
   drafts: KnowledgeDraft[];
+  /**
+   * 草稿列表**取数失败**时页面记下的原始错误（Task 8 Medium 1）。
+   * 有值时必须渲染错误提示 + 重试，**不能**落到「还没有草稿。」——
+   * 那是把「取不到」说成「本来就没有」，与产品列表的 packsError 口径相矛盾。
+   */
+  error: unknown | null;
+  /** 错误态的重试入口（页面传 load）。 */
+  onRetry: () => void;
   /** 任何一次状态变更（校验 / 采纳 / 丢弃）之后刷新列表。 */
   onChanged: () => void;
   /** 打开该草稿的会话抽屉。 */
   onOpenChat: (draft: KnowledgeDraft) => void;
 }
 
-export function DraftList({ drafts, onChanged, onOpenChat }: DraftListProps) {
+export function DraftList({ drafts, error, onRetry, onChanged, onOpenChat }: DraftListProps) {
   const { t: translate } = useLiveTranslation();
   // 校验结果按草稿 id 存：一次校验只影响那一行，刷新列表不该把别人的报告清掉。
   const [reports, setReports] = React.useState<Record<string, KnowledgeValidationResult>>({});
@@ -121,6 +134,34 @@ export function DraftList({ drafts, onChanged, onOpenChat }: DraftListProps) {
       setBusy(null);
     }
   };
+
+  // 取数失败 vs「本来就没有草稿」是两个**不同的事实**，必须渲染成两句不同的话
+  // （Task 8 Medium 1）。失败分支必须在前：失败时页面会把 drafts 清成 []，只按
+  // rows.length 判断就会把「取不到」说成「还没有草稿。」——一句看着正常、实则假的陈述。
+  // 文案不复用 knowledge.drafts.empty，重试入口照产品列表的 onRetry 范式。
+  if (error !== null && error !== undefined) {
+    return (
+      <Card size="sm" className="gap-2">
+        <CardHeader>
+          <CardTitle className="text-sm">{translate("knowledge.drafts.title")}</CardTitle>
+        </CardHeader>
+        <CardContent>
+          <Alert variant="destructive">
+            <AlertTriangleIcon />
+            <AlertTitle>
+              {translate("knowledge.drafts.loadFailed", { message: knowledgeError(error, translate) })}
+            </AlertTitle>
+            <AlertDescription>
+              <Button variant="outline" size="sm" className="w-fit" onClick={onRetry}>
+                <RefreshCwIcon />
+                {translate("common.retry")}
+              </Button>
+            </AlertDescription>
+          </Alert>
+        </CardContent>
+      </Card>
+    );
+  }
 
   if (rows.length === 0) {
     return (

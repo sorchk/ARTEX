@@ -71,6 +71,21 @@ function overriddenMap(): Record<string, string[]> {
   return out;
 }
 
+// ── 根目录级的三项统计（终审 M6）─────────────────────────────────────────────
+//
+// 生产口径（surface/pack.go + server/knowledge_packs.go）：
+//   Capabilities = len(p.Capabilities) ← knowledge/vuln/capabilities.yaml 的 `capabilities:` 条目
+//   Signals      = len(p.Signals)      ← knowledge/vuln/signals.yaml 的 `caps:` 条目
+//   Techs        = len(p.Techs)        ← knowledge/vuln/signals.yaml 的 `techs:` 条目
+// 三者都由**知识包根目录**解析出来、挂到每个 Pack 上，是全局量：与本次加载了几个产品包
+// 无关（真实的根目录里 5 个产品目录全在，演示只挑 2 个产品包展示）。
+//
+// 演示数据在浏览器里跑，读不到仓库文件，所以只能镜像成常量；正确性由
+// src/lib/api-knowledge.test.cjs 直读那两个 yaml 做**外部锚点**（不抄常量进测试）。
+const CAPABILITY_COUNT = 53;
+const SIGNAL_COUNT = 52;
+const TECH_COUNT = 5;
+
 // ── bladex（knowledge/vuln/bladex/playbook.yaml）──────────────────────────────
 const bladexEntries: KnowledgeEntry[] = [
   {
@@ -241,8 +256,12 @@ const seedPacks: KnowledgePack[] = [
     product: "bladex",
     entries: bladexEntries,
     vulns: bladexVulns,
-    // 严重度分布是「资产上实际命中的档位」，与 vulns 条数不必相等。
-    severity: { critical: 1, high: 5, medium: 1 },
+    // 严重度分布**只由 entries 的 severity_hint 派生**：后端
+    // server/knowledge_packs.go 的 knowledgeSeverityCounts 就是这么数的
+    // （overview: knowledgeSeverityCounts(p.Entries)、pack 明细同一函数），
+    // 所以「某包 severity 合计 == 该包 entries 数」是它的不变式。
+    // 手写常量（曾经是 {critical:1, high:5, medium:1} = 7）会当场违反它。
+    severity: severityCounts(bladexEntries),
     // 本产品覆盖的基线能力 id（升序），从 CAPABILITY_OVERRIDES 派生，见文件上方注释。
     overrides: productOverrides("bladex"),
     issues: [],
@@ -251,7 +270,7 @@ const seedPacks: KnowledgePack[] = [
     product: "h2",
     entries: h2Entries,
     vulns: h2Vulns,
-    severity: { critical: 2, high: 1 },
+    severity: severityCounts(h2Entries),
     overrides: productOverrides("h2"),
     issues: [],
   },
@@ -265,14 +284,17 @@ function sumVulns(packs: KnowledgePack[]): number {
   return packs.reduce((total, pack) => total + pack.vulns.length, 0);
 }
 
-function mergeSeverity(packs: KnowledgePack[]): Record<string, number> {
-  const merged: Record<string, number> = {};
-  for (const pack of packs) {
-    for (const [level, count] of Object.entries(pack.severity)) {
-      merged[level] = (merged[level] ?? 0) + count;
-    }
+// 对齐 server/knowledge_packs.go 的 knowledgeSeverityCounts(entries []surface.Entry)：
+// 按**每条 entry 的 severity_hint** 计数，去空白后为空记 "unknown"。
+// 单一源头 ⇒ sum(severity) 恒等于 entries 数（手写常量做不到）。
+function severityCounts(entries: KnowledgeEntry[]): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const entry of entries) {
+    const hint = entry.severity_hint.trim();
+    const level = hint === "" ? "unknown" : hint;
+    out[level] = (out[level] ?? 0) + 1;
   }
-  return merged;
+  return out;
 }
 
 const WINDOW_7D: KnowledgeWindowMetrics = {
@@ -382,13 +404,22 @@ export function createMockKnowledge() {
     products_loaded: packs.length,
     products_total: packs.length,
     entries: sumEntries(packs),
-    // 能力/信号/技术指纹这三项只存在于 playbook.yaml 的 requires/detect 里，
-    // mock 不解析它们，用与两个产品包量级相符的固定值，保证统计卡不是一排 0。
-    capabilities: 27,
-    signals: 19,
+    // 能力 / 信号 / 技术指纹的**来源**（曾经这条注释写反了，见终审 M7）：
+    //   - capabilities 来自 knowledge/vuln/capabilities.yaml 的 `capabilities:` 条目，
+    //   - signals 来自 knowledge/vuln/signals.yaml 的 `caps:` 条目，
+    //   - techs 来自 knowledge/vuln/signals.yaml 的 `techs:`（每个产品一个 tech 指纹）。
+    // playbook.yaml 顶层只有 product / product_aliases / entries，**不含**这三项。
+    // 生产口径是 len(p.Capabilities) / len(p.Signals) / len(p.Techs)（surface/pack.go
+    // 把根目录那两个文件装进每个 Pack），都是**根目录级**的全局量，不随产品包个数变。
+    // 演示模式在浏览器里跑，读不到仓库文件，所以这里是镜像常量（不是手写的「量级相符」
+    // 的假数）；api-knowledge.test.cjs 直读那两个真实文件做外部锚点，任一侧漂移都会红。
+    capabilities: CAPABILITY_COUNT,
+    signals: SIGNAL_COUNT,
     vulns: sumVulns(packs),
-    techs: packs.length,
-    severity: mergeSeverity(packs),
+    techs: TECH_COUNT,
+    // overview 的 severity 与 entries 同源（都按 entries 的 severity_hint 数），
+    // 所以 sum(severity) === entries 恒成立——与后端 knowledgeSeverityCounts 一致。
+    severity: severityCounts(packs.flatMap((pack) => pack.entries)),
     // 人工覆盖例子：key 是**基线能力 id**、value 是覆盖它的**产品名**（可为空数组，
     // 但绝不 null）。与 pack.overrides 同源，故「被 N 个产品覆盖」不会是假陈述。
     overridden: overriddenMap(),

@@ -1688,3 +1688,117 @@ test("a draft row's chat button opens the same drawer instance", async () => {
   assert.equal(chatElements()[0].props.draft, draft, "the drawer receives the row's draft");
   await useLanguage("zh-CN");
 });
+
+// ─────────────── 终审 Medium 1：草稿「取不到」≠「本来就没有」───────────────
+//
+// 原实现的 catch 只 `setDrafts([])` + 一次 toast ⇒ DraftList 因 rows.length === 0
+// 渲染 knowledge.drafts.empty「还没有草稿。」——把「取数失败」说成「本来就没有」，
+// 与本页产品列表（packsError ⇒ 错误提示 + 重试）的口径自相矛盾。toast 会消失，
+// 假陈述会一直留在页面上。
+//
+// 下面两条用例必须互相**区分**：一条失败、一条空数据，各自只认自己那句话。
+// 只断言「有字」或者只断言一种状态，都抓不住这个 Medium。
+
+// 页面 useState 的第 11 个槽位：0=overview 1=loading 2=error 3=packs 4=packsError
+// 5=detailProduct 6=generateOpen 7=generateProduct 8=drafts 9=chatDraft 10=draftsError。
+function draftsErrorSlot() {
+  return pageState.slots[10];
+}
+// 草稿区的两句文案（en）：错误态用 loadFailed，空态用 empty。两者必须互斥。
+function draftsErrorCopy() {
+  return i18n.t("knowledge.drafts.loadFailed", { message: " " }).trim();
+}
+function draftsEmptyCopy() {
+  return i18n.t("knowledge.drafts.empty");
+}
+// 草稿区里的「重试」按钮（en = common.retry）：children 是 [<RefreshCwIcon/>, "Retry"]。
+function draftRetryButtons() {
+  return jsxLog.filter(
+    (element) =>
+      element.type === Button && Array.isArray(element.props.children) && element.props.children.includes("Retry"),
+  );
+}
+
+test("a failed draft fetch renders a persistent error, never the empty state", async () => {
+  resetPage();
+  await useLanguage("en");
+
+  // 真实形状的错误：管理后台 PostgreSQL 没连上时后端对 /knowledge/drafts 就发这个 503。
+  const failure = apiError(503, "管理后台数据源(PostgreSQL)未连接");
+  await runLoadWith({
+    knowledgeOverview: () => Promise.resolve(overviewFixture()),
+    knowledgePacks: () => Promise.resolve({ loaded: 0, total: 0, products: [] }),
+    knowledgeDrafts: () => Promise.reject(failure),
+  });
+
+  const text = visible(renderPageRecording());
+  // 1) 渲染的是**错误**文案（knowledge.drafts.loadFailed）…
+  assert.ok(text.includes(draftsErrorCopy()), `取数失败必须渲染错误文案，实际渲染：${text}`);
+  // 2) …而且**没有**把失败说成「还没有草稿。」（这一条是 Medium 的本体）。
+  assert.equal(
+    text.includes(draftsEmptyCopy()),
+    false,
+    "草稿取数失败时说「还没有草稿。」= 把「取不到」说成「本来就没有」",
+  );
+  // 3) 错误是**持久状态**，不是一闪而过的 toast：原始错误留在页面状态里。
+  assert.equal(draftsErrorSlot(), failure, "页面必须把原始 error 存进 draftsError 槽位（引用不变）");
+  assert.deepEqual(draftsSlot(), [], "失败时列表要清空：留着上一轮的草稿会被当成当前真实状态");
+  // 4) 错误必须**交给草稿区**，否则它仍然按 rows.length 渲染空态。
+  assert.equal(draftListElements().length, 1, "页面永远渲染一个草稿区");
+  assert.equal(draftListElements()[0].props.error, failure, "草稿区必须拿到 error（否则它就是空态）");
+  assert.equal(typeof draftListElements()[0].props.onRetry, "function", "错误态要有重试入口");
+  // 5) 重试按钮真的渲染出来了（不是只挂在 props 上）。
+  assert.equal(draftRetryButtons().length, 1, "错误态必须渲染一个「重试」按钮");
+  await useLanguage("zh-CN");
+});
+
+test("an empty draft list renders the empty state, not an error", async () => {
+  resetPage();
+  await useLanguage("en");
+
+  await runLoadWith({
+    knowledgeOverview: () => Promise.resolve(overviewFixture()),
+    knowledgePacks: () => Promise.resolve({ loaded: 0, total: 0, products: [] }),
+    // 取数**成功**且确实是空列表：这才轮得到「还没有草稿。」。
+    knowledgeDrafts: () => Promise.resolve([]),
+  });
+
+  const text = visible(renderPageRecording());
+  assert.ok(text.includes(draftsEmptyCopy()), `空列表必须渲染空态文案，实际渲染：${text}`);
+  // 空态**不能**出现错误文案（否则错误态与空态在界面上分不开）。
+  assert.equal(text.includes(draftsErrorCopy()), false, "没有错误的时候不能渲染错误提示");
+  assert.equal(draftsErrorSlot(), null, "成功取数要把 draftsError 清回 null");
+  assert.equal(draftListElements()[0].props.error, null, "空数据不是错误：error 必须是 null");
+  await useLanguage("zh-CN");
+});
+
+test("a successful draft fetch after a failure clears the error state", async () => {
+  resetPage();
+  await useLanguage("en");
+
+  let calls = 0;
+  await runLoadWith({
+    knowledgeOverview: () => Promise.resolve(overviewFixture()),
+    knowledgePacks: () => Promise.resolve({ loaded: 0, total: 0, products: [] }),
+    knowledgeDrafts: () => {
+      calls++;
+      // 第一次失败、第二次成功：重试路径必须真的把错误态收掉。
+      return calls === 1 ? Promise.reject(apiError(500, "读取草稿失败: boom")) : Promise.resolve([draftFixture()]);
+    },
+  });
+  assert.equal(calls, 1, "页面 load 取一次草稿");
+  assert.ok(visible(renderPageRecording()).includes(draftsErrorCopy()), "第一次失败后是错误态");
+
+  // 生产位置：草稿区「重试」按钮 → 页面的 onRetry。
+  draftRetryButtons()[0].props.onClick();
+  await sleep(0);
+  await sleep(0);
+
+  assert.equal(calls, 2, "重试必须真的重新取一次草稿（onRetry 不能是 noop）");
+  const text = visible(renderPageRecording());
+  assert.equal(text.includes(draftsErrorCopy()), false, "重试成功后错误态必须消失");
+  assert.ok(text.includes(draftsEmptyCopy()) === false, "拿到草稿时既不显示错误、也不显示空态");
+  assert.equal(draftsErrorSlot(), null, "成功后 draftsError 要清回 null");
+  assert.equal(draftsSlot().length, 1, "重试拿到的草稿进入页面状态");
+  await useLanguage("zh-CN");
+});

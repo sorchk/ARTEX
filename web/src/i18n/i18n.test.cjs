@@ -221,15 +221,33 @@ test("the agent no-shell switch translates from keys that exist in the English b
   assert.notEqual(resources.en.translation["agentNoShell.label"], resources["zh-CN"].translation["agentNoShell.label"]);
   assert.notEqual(resources.en.translation["agentNoShell.hint"], resources["zh-CN"].translation["agentNoShell.hint"]);
 
-  // 提示文案要讲清运行时的优先级（no_shell 压过交互式 shell），这条是产品要求，
-  // 掉了就等于把用户往错误的心智模型上带。
-  const englishHint = resources.en.translation["agentNoShell.hint"];
-  assert.match(englishHint, /interactive shell/i, "the hint must name the interactive shell it overrides");
-  assert.match(
-    englishHint,
-    /precedence/i,
-    "the hint must say no_shell takes precedence, not that the two are exclusive",
-  );
+  // 提示文案必须讲清 no_shell 真正关掉了什么。终审 Medium 3：旧文案写「只是 shell
+  // 工具族 + 与交互式 Shell 的优先级」，两处都与实现不符——server/assembly.go:408-411
+  // 还会按 kind=command/script 剔除自定义工具，本轮后端又把「不绑定 MCP 服务」补成真的
+  // （server/dto.go:629 / agent/promptcatalog.go:137）。三种语言各钉一遍：
+  // 少说一件，用户就会以为「关了也没事」。
+  const HINT_REQUIREMENTS = {
+    en: ["shell tools", "Bash", "command", "script", "MCP", "web search"],
+    "zh-CN": ["shell 工具族", "Bash", "命令行", "脚本", "MCP", "网页搜索"],
+  };
+  for (const [language, needles] of Object.entries(HINT_REQUIREMENTS)) {
+    const hint = resources[language].translation["agentNoShell.hint"];
+    assert.equal(typeof hint, "string", `${language}: agentNoShell.hint 必须是单条字符串`);
+    for (const needle of needles) {
+      assert.ok(
+        hint.includes(needle),
+        `${language}: agentNoShell.hint 必须点名「${needle}」（shell 工具族 / 命令行脚本类自定义工具 / MCP 绑定 / 其余工具不受影响）`,
+      );
+    }
+    // 反向：旧文案的两处错误说法不许回来——「只是 shell 工具族」和「以本开关为准」
+    // （no_shell 与交互式 Shell 的优先级说法；新文案已改为「不绑定 MCP 服务」口径）。
+    const stale = { en: "takes precedence", "zh-CN": "以本开关为准" };
+    assert.equal(
+      hint.includes(stale[language]),
+      false,
+      `${language}: agentNoShell.hint 不能退回旧说法「${stale[language]}」`,
+    );
+  }
 
   const i18n = createAppI18n();
   await i18n.changeLanguage("en");

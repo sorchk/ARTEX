@@ -93,7 +93,8 @@ export const knowledgeMessages = {
   // ---- 实战度量（Task 5）----
   // 两个统计窗口（7/30 天）× 八个指标，再加一组「开知识包 vs 关知识包」的对比。
   // 「漏判候选」是**候选**：后端只做信号比对，判不判得准还得人看，文案不许说成
-  // 「漏判数」（`surface/knowledge_metrics.go` 的 missed_signals 语义）。同理
+  // 「漏判数」（真实实现在 `surface/metrics.go:128-134` 的 `(*Pack).missedSignals`；
+  // 曾经误写成不存在的 surface/knowledge_metrics.go，终审 M4 修正）。同理
   // 「过授候选」（orphan_grants）也不是判决。
   "knowledge.metrics.title": ["实战度量", "Field metrics"],
   "knowledge.metrics.window": ["近 {{days}} 天", "Last {{days}} days"],
@@ -214,10 +215,16 @@ export const knowledgeMessages = {
   // ---- Agent 编辑器「无 shell」开关（Task 7）----
   // 不复用 screen.* 家族：screen 键要同步改 screen-catalog.json + screen-pages.test.cjs。
   "agentNoShell.label": ["无 shell", "No shell"],
-  // 两点必须讲清：① 它压过「交互式 Shell」（运行时 filterNoShellTools 让 no_shell 优先，
-  // 二者不是互斥开关）；② 关掉的只是 shell 工具族，网页搜索这类其余工具不受牵连。
+  // 三点必须讲清（终审 Medium 3 修正：原文案说「只是 shell 工具族」是错的）：
+  //   ① no_shell 剔除 agent.NoShellToolNames() 那一族 shell 工具（Bash / shell_open /
+  //      shell_send / shell_read / shell_close / shell_list）；
+  //   ② 它**还会**剔除 kind 为 command / script 的自定义工具
+  //      （server/assembly.go:408-411 的 filterNoShellTools + filterNoShellCommandTools）；
+  //   ③ 开启后不绑定会拉起子进程的 MCP 服务（后端本轮把 server/dto.go:629 与
+  //      agent/promptcatalog.go:137 的承诺补成真的：反向封锁，已绑 MCP 时不允许开 no_shell）。
+  // 内置作者 agent `knowledge_author` 就是 noShell:true，所以这两句是用户唯一能看到的说明。
   "agentNoShell.hint": [
-    "开启后该 Agent 失去全部 shell 工具（交互式 Shell 的工具族也在内）；与「交互式 Shell」同时开启时以本开关为准，网页搜索等其余工具不受影响。",
-    "When on, this Agent loses every shell tool, including the interactive shell's tool family. If both are on, no_shell takes precedence; other tools such as web search are unaffected.",
+    "关闭后该 Agent 不再获得 shell 工具族（Bash 等）与命令行/脚本类自定义工具，也不能绑定 MCP 服务；网页搜索等其余工具不受影响。",
+    "When on, the agent gets no shell tools (Bash etc.), no command/script-style custom tools, and cannot bind MCP services; other tools such as web search are unaffected.",
   ],
 } satisfies Record<string, readonly [string, string]>;
