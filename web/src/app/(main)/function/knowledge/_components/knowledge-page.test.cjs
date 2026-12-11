@@ -630,6 +630,43 @@ test("other load failures render the failure alert with the server text", async 
   await useLanguage("zh-CN");
 });
 
+test("disabled products are counted apart from failed ones and do not flag the card red", async () => {
+  await i18n.changeLanguage("en");
+  // 3 个产品里 1 个被停用、2 个正常加载：停用是**主动**关掉的，不是加载失败，
+  // 所以产品卡不许标红（标红会被读成「这个包坏了」），提示里要单独说出来。
+  const html = render(
+    KnowledgeView,
+    {
+      overview: overviewFixture({ products_loaded: 2, products_total: 3, products_disabled: 1 }),
+      loading: false,
+      error: null,
+      onRetry: noop,
+      ...viewExtras,
+    },
+  );
+  const cards = statCards(html);
+  assert.equal(cards[0].value, "2");
+  assert.doesNotMatch(cards[0].valueClass, /text-rose-600/, cards[0].valueClass);
+  assert.doesNotMatch(cards[0].hintClass ?? "", /text-rose-600/, cards[0].hintClass ?? "");
+  assert.match(cards[0].hint, /1 disabled/, cards[0].hint);
+
+  // 真有加载失败时仍然标红：停用不许掩盖失败。
+  const failed = statCards(
+    render(
+      KnowledgeView,
+      {
+        overview: overviewFixture({ products_loaded: 1, products_total: 3, products_disabled: 1 }),
+        loading: false,
+        error: null,
+        onRetry: noop,
+        ...viewExtras,
+      },
+    ),
+  );
+  assert.match(failed[0].valueClass, /text-rose-600/, failed[0].valueClass);
+  await i18n.changeLanguage("zh-CN");
+});
+
 test("a fully failed product load keeps the cards, shows zero and flags the products card red", async () => {
   await useLanguage("en");
   const html = render(KnowledgeView, {

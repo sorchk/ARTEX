@@ -349,6 +349,72 @@ test("the row actions hand the row's own product name to the callbacks", async (
   await i18n.changeLanguage("zh-CN");
 });
 
+test("a disabled pack shows the disabled badge and dashes instead of counts", async () => {
+  await i18n.changeLanguage("en");
+  const html = render({
+    packs: [packFixture({ product: "alpha", enabled: false })],
+    onOpen: noop,
+    generating: null,
+    onGenerate: noop,
+  });
+  const row = rows(html)[0];
+
+  // 停用是一等状态：状态列直接说「已停用」，而不是让数字列显示 0。
+  // 0 会被读成「这个产品是空的」，而真相是「它根本没被加载」。
+  const status = cellText(row, COL.status);
+  assert.match(status, /Disabled/, status);
+  assert.equal(cellText(row, COL.entries), "—");
+  assert.equal(cellText(row, COL.vulns), "—");
+  assert.equal(cellText(row, COL.overrides), "—");
+  // 严重度列也不能画条形图（画了就是「这个产品没有严重度」这个假陈述）。
+  assert.doesNotMatch(cell(row, COL.severity), /style="width:/, cell(row, COL.severity));
+
+  // 反向断言：停用的行**不能**显示「正常」（那会说它没问题，而它其实是关着的）。
+  assert.doesNotMatch(status, /\bOK\b/, status);
+  await i18n.changeLanguage("zh-CN");
+});
+
+test("the toggle button hands the target state and the row's own product to the callback", async () => {
+  await i18n.changeLanguage("en");
+  const toggles = [];
+  const props = {
+    packs: [packFixture({ product: "alpha" }), packFixture({ product: "beta", enabled: false })],
+    onOpen: noop,
+    generating: null,
+    onGenerate: noop,
+    onToggleEnabled: (product, enabled) => toggles.push([product, enabled]),
+  };
+  const html = render(props);
+
+  // 每行一个开关：启用的行给「停用」，停用的行给「启用」。
+  assert.equal([...html.matchAll(/>Disable</g)].length, 1);
+  assert.equal([...html.matchAll(/>Enable</g)].length, 1);
+
+  // 行为侧：直接调用组件函数拿元素树，逐个触发开关的 onClick。
+  // enabled 传的是**目标状态**：对启用的行传 false，对停用的行传 true。
+  // 传反了就会出现「点停用结果启用了」这种倒错，静态 HTML 看不出来。
+  const tree = PackTable(props);
+  const handlers = [];
+  const walk = (node) => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) return node.forEach(walk);
+    if (node.props) {
+      if (typeof node.props.onClick === "function") handlers.push(node.props);
+      walk(node.props.children);
+    }
+  };
+  walk(tree);
+  // 每行三个按钮（开关 / 查看 / 生成）。
+  const togglers = handlers.filter((h) => h.children === "Disable" || h.children === "Enable");
+  assert.equal(togglers.length, 2, "each row renders one toggle button");
+  for (const handler of togglers) handler.onClick();
+  assert.deepEqual(toggles, [
+    ["alpha", false],
+    ["beta", true],
+  ]);
+  await i18n.changeLanguage("zh-CN");
+});
+
 test("column headers are localised and cover every column in interface order", async () => {
   await i18n.changeLanguage("en");
   const html = render({ packs: [packFixture()], onOpen: noop, generating: null, onGenerate: noop });
