@@ -143,43 +143,51 @@ export default function KnowledgePage() {
 
   return (
     <>
-      <KnowledgeView
-        overview={overview}
-        loading={loading}
-        error={error}
-        onRetry={load}
-        packs={packs}
-        packsError={packsError}
-        generating={generating}
-        onOpen={setDetailProduct}
-        // 行内「生成」：把该行产品名预填进弹窗。两个回调都是内联箭头而不是
-        // useCallback —— 页面里**只有一个** useCallback（load）是有意为之：
-        // 测试垫片按调用顺序接管 useCallback，多一个就会覆盖 load 的槽位。
-        onGenerate={(product) => {
-          setGenerateProduct(product);
-          setGenerateOpen(true);
-        }}
-        onFillGap={() => {
-          setGenerateProduct("");
-          setGenerateOpen(true);
-        }}
-      />
-      <DraftList
-        drafts={drafts}
-        // 取数失败时的**持久**错误：草稿区据此渲染错误提示 + 重试，而不是空态。
-        error={draftsError}
-        onRetry={() => {
-          // 内联箭头（不是 useCallback）：页面里只有一个 useCallback（load），
-          // 测试垫片按调用顺序接管它，多一个就会覆盖 load 的槽位。
-          void load();
-        }}
-        // 校验 / 采纳 / 丢弃都会改草稿状态（后端把 validated 降回 editing 也算），
-        // 所以统一重拉整页：概览里的缺口也可能随之变化。
-        onChanged={() => {
-          void load();
-        }}
-        onOpenChat={setChatDraft}
-      />
+      <div className="flex flex-col gap-4 md:gap-6">
+        <KnowledgeView
+          overview={overview}
+          loading={loading}
+          error={error}
+          onRetry={load}
+          packs={packs}
+          packsError={packsError}
+          generating={generating}
+          onOpen={setDetailProduct}
+          // 行内「生成」：把该行产品名预填进弹窗。两个回调都是内联箭头而不是
+          // useCallback —— 页面里**只有一个** useCallback（load）是有意为之：
+          // 测试垫片按调用顺序接管 useCallback，多一个就会覆盖 load 的槽位。
+          onGenerate={(product) => {
+            setGenerateProduct(product);
+            setGenerateOpen(true);
+          }}
+          onFillGap={() => {
+            setGenerateProduct("");
+            setGenerateOpen(true);
+          }}
+          // 页头「新建知识包」：产品名留空，由用户在弹窗里填 —— 这是新建一个
+          // **新**产品知识包的入口（行内「生成」只能重生成已有产品）。
+          onCreateNew={() => {
+            setGenerateProduct("");
+            setGenerateOpen(true);
+          }}
+        />
+        <DraftList
+          drafts={drafts}
+          // 取数失败时的**持久**错误：草稿区据此渲染错误提示 + 重试，而不是空态。
+          error={draftsError}
+          onRetry={() => {
+            // 内联箭头（不是 useCallback）：页面里只有一个 useCallback（load），
+            // 测试垫片按调用顺序接管它，多一个就会覆盖 load 的槽位。
+            void load();
+          }}
+          // 校验 / 采纳 / 丢弃都会改草稿状态（后端把 validated 降回 editing 也算），
+          // 所以统一重拉整页：概览里的缺口也可能随之变化。
+          onChanged={() => {
+            void load();
+          }}
+          onOpenChat={setChatDraft}
+        />
+      </div>
       <KnowledgeAuthorChat
         draft={chatDraft}
         onOpenChange={(open) => {

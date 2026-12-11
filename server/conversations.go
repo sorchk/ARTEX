@@ -190,6 +190,25 @@ func (s *Server) convByID(w http.ResponseWriter, r *http.Request) (*db.DB, *db.C
 	return pg, c, true
 }
 
+// pgGetConversation returns one conversation's current state: the profile pin
+// (llm_profile_id) and whether a turn is running.
+//
+// 为什么需要这个端点：对话页从列表接口里拿这些字段，但知识包作者抽屉只握着一个
+// conversation_id（草稿行里那一列），没有列表可读——不读就没法显示「这个会话现在
+// 用的是哪个模型」，也没法在切换后把选择持久化下来。响应形状与列表项一致
+// （conversationListItem 内嵌 *db.Conversation，字段是平的），前端两个地方都能用。
+func (s *Server) pgGetConversation(w http.ResponseWriter, r *http.Request) {
+	_, c, ok := s.convByID(w, r)
+	if !ok {
+		return
+	}
+	s.fillConversationSandbox(c)
+	s.chatMu.Lock()
+	running := s.chatBusy[s.convBusyKey(c.ID)]
+	s.chatMu.Unlock()
+	writeJSON(w, 200, conversationListItem{Conversation: c, Running: running})
+}
+
 func (s *Server) pgRenameConversation(w http.ResponseWriter, r *http.Request) {
 	pg, c, ok := s.convByID(w, r)
 	if !ok {

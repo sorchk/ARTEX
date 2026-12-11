@@ -1,6 +1,6 @@
 "use client";
 
-import { AlertTriangleIcon, PackageSearchIcon, RefreshCwIcon } from "lucide-react";
+import { AlertTriangleIcon, PackageSearchIcon, PlusIcon, RefreshCwIcon } from "lucide-react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -50,6 +50,17 @@ export interface KnowledgeViewProps {
    * 可能是 null，若由 page 取 metrics 会在错误分支里丢字段）。
    */
   onFillGap: (product: string) => void;
+  /**
+   * 页面标题旁的「新建知识包」：**新建一个产品**的知识包（产品名在弹窗里填）。
+   *
+   * 它与两个已有入口的区别是「产品名从哪来」：
+   *   - 行内「生成知识包」：产品名 = 该行已有产品（重生成一份草稿）；
+   *   - 度量区「带缺口生成知识包」：产品名留空，但那个按钮**只在有漏判候选时**
+   *     才出现（没缺口时给这个按钮等于鼓励用户重复生成一份没问题的知识包）；
+   *   - 本按钮：恒显示，是「我就是要新建一个产品包」的唯一稳定入口。
+   * 所以它挂在页头（恒可见），而不是挂在任何一个会消失的分支里。
+   */
+  onCreateNew: () => void;
 }
 
 // 后端只吐两种布局（surface/packlayer.go 的 LayoutLayered / LayoutLegacy）。
@@ -75,6 +86,7 @@ export function KnowledgeView({
   onOpen,
   onGenerate,
   onFillGap,
+  onCreateNew,
 }: KnowledgeViewProps) {
   const { t: translate } = useLiveTranslation();
 
@@ -92,10 +104,20 @@ export function KnowledgeView({
   const hiddenFailureIssues = Math.max(0, failureIssues.length - MAX_FAILURE_ISSUES);
 
   return (
-    <div className="flex flex-1 flex-col gap-4 md:gap-6">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight">{translate("knowledge.title")}</h1>
-        <p className="text-muted-foreground text-sm">{translate("knowledge.description")}</p>
+    // flex-1 已移除：外层 page.tsx 现在是一个 flex 容器（见那里的 gap），
+    // 这里若还留 flex-1，视图会被拉满整屏高度，把草稿区顶到首屏之外。
+    <div className="flex flex-col gap-4 md:gap-6">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight">{translate("knowledge.title")}</h1>
+          <p className="text-muted-foreground text-sm">{translate("knowledge.description")}</p>
+        </div>
+        {/* 新建产品知识包：恒显示。挂在页头而不是产品列表里，是为了让
+            「一个产品都还没有」时也看得见入口。 */}
+        <Button size="sm" onClick={onCreateNew}>
+          <PlusIcon />
+          {translate("knowledge.packs.create")}
+        </Button>
       </div>
 
       {loading ? (

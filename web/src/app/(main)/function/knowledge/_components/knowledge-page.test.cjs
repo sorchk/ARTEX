@@ -746,6 +746,39 @@ test("error text is mapped at render time so a language switch retranslates the 
   await useLanguage("zh-CN");
 });
 
+// ───────────── 页头「新建知识包」在**任何状态**下都得看得见 ─────────────
+//
+// 入口挂在页头（而不是产品列表里）的唯一理由：用户最需要它的时候，恰恰是
+// 「一个产品都还没有」「后端还没装包」「还在加载」这些列表里根本没东西的状态。
+// 所以这三种状态都要各自渲染出这个按钮 —— 只要有一个状态把它藏起来，用户就会
+// 得出「这里没法新建知识包」的结论（这正是最初反馈的那句话）。
+test("the header create entry stays reachable in every state: loading, error and empty", async () => {
+  await useLanguage("en");
+  const base = {
+    overview: null,
+    loading: false,
+    error: null,
+    onRetry: noop,
+    packs: [],
+    packsError: null,
+    generating: false,
+    onOpen: noop,
+    onGenerate: noop,
+    onFillGap: noop,
+    onCreateNew: noop,
+  };
+  const states = [
+    { ...base, loading: true },
+    { ...base, error: { err: new Error("boom"), notInstalled: false } },
+    { ...base, overview: overviewFixture({ products_loaded: 0, products_total: 0 }) },
+  ];
+  for (const props of states) {
+    const html = visible(render(KnowledgeView, props));
+    assert.ok(html.includes("New knowledge pack"), `the create entry is missing in this state: ${html.slice(0, 300)}`);
+  }
+  await useLanguage("zh-CN");
+});
+
 // ───────────── R33：在**真实生产位置**（page.tsx 的 catch）钉住 M2 ─────────────
 //
 // 这一组用例装的是真实 page.tsx，跑的是它自己的 load() 与其 catch。复审的核心
@@ -1558,6 +1591,50 @@ test("the metrics fill-gap button opens the draft dialog with an empty product",
   assert.equal(dialogs.length, 1);
   assert.equal(dialogs[0].props.open, true);
   assert.equal(dialogs[0].props.initialProduct, "", "an empty prefill makes the user name the product");
+  await useLanguage("zh-CN");
+});
+
+// ─────────────── 页头「新建知识包」：新建**新**产品的唯一稳定入口 ───────────────
+//
+// 之前的两个入口都覆盖不到「一个产品都还没有」的情况：行内「生成」只存在于已有
+// 产品的行里；「带缺口生成」只在**有漏判候选**时出现（没缺口时给这个按钮等于鼓励
+// 用户重复生成一份没问题的知识包）。于是「我要新建一个 weblogic」这件事在页面上
+// 根本没有入口 —— 用户只能看到「没有创建按钮，不知道怎么建」。
+// 页头这个按钮恒显示（连空态/错误态都在），预填空产品名：名字由用户在弹窗里填。
+function createNewButtons() {
+  // 按钮的 children 是 [图标元素, 文案]，所以按「数组里含这个字符串」找，
+  // 不能像行内按钮那样按 children === "..." 精确比。
+  return jsxLog.filter(
+    (element) =>
+      element.type === Button &&
+      Array.isArray(element.props.children) &&
+      element.props.children.some((child) => typeof child === "string" && child.includes("New knowledge pack")),
+  );
+}
+
+test("the header create button opens the draft dialog with an empty product even with no packs", async () => {
+  resetPage();
+  await useLanguage("en");
+  await runLoadWith({
+    // 一个产品都还没有（空态）：这正是「我要新建一个产品」的时刻。
+    knowledgeOverview: () => Promise.resolve(overviewFixture({ products_loaded: 0, products_total: 0 })),
+    knowledgePacks: () => Promise.resolve({ loaded: 0, total: 0, products: [] }),
+  });
+
+  renderPageRecording();
+  const buttons = createNewButtons();
+  assert.equal(buttons.length, 1, "the header always renders exactly one create button");
+  assert.equal(generateOpenSlot(), false, "the dialog starts closed");
+
+  buttons[0].props.onClick();
+  assert.equal(generateOpenSlot(), true, "the create button opens the dialog");
+  assert.equal(generateProductSlot(), "", "the create entry prefills no product");
+
+  renderPageRecording();
+  const dialogs = generateElements();
+  assert.equal(dialogs.length, 1);
+  assert.equal(dialogs[0].props.open, true);
+  assert.equal(dialogs[0].props.initialProduct, "", "an empty prefill makes the user name the new product");
   await useLanguage("zh-CN");
 });
 

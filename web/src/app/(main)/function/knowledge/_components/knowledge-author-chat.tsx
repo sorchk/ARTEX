@@ -215,7 +215,9 @@ export function KnowledgeAuthorChat({ draft, onOpenChange, onValidated }: Knowle
 
   return (
     <Sheet open={draft !== null} onOpenChange={onOpenChange}>
-      <SheetContent side="right" className="flex w-full flex-col gap-0 p-0 sm:max-w-xl">
+      {/* 与知识包详情抽屉同宽（屏幕的 1/3，sm 以上）：聊天里的 diff/文件卡片
+          在 36rem 宽下几乎每行都要折行，读起来断断续续。sm 以下仍然全宽。 */}
+      <SheetContent side="right" className="flex w-full flex-col gap-0 p-0 sm:max-w-1/3">
         <SheetHeader className="border-b">
           <SheetTitle>{translate("knowledge.chat.drawerTitle", { product: draft?.product ?? "" })}</SheetTitle>
           <SheetDescription>{draft?.dir ?? ""}</SheetDescription>

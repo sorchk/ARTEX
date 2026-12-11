@@ -621,3 +621,16 @@ test("every tab trigger is paired with a pane of the same value and entries is t
     assert.deepEqual(tabRecords.defaults, ["entries"], "the drawer opens on the entries pane");
   });
 });
+
+// 抽屉宽度：知识包详情一屏要同时放下利用面列表、CVE 表与覆盖能力表，固定窄宽
+// （sm:max-w-xl / 36rem）会把表头挤断。这里钉的是「宽度上限」这个 class——
+// 写回固定像素宽度时这条立刻红。
+test("the drawer takes a third of the screen instead of a fixed narrow width", async () => {
+  await pinned("en", async () => {
+    await mountSheet("widget");
+    assert.equal(sheetRecords.contents.length, 1, "an open drawer renders exactly one sheet content");
+    const className = sheetRecords.contents[0].className ?? "";
+    assert.ok(className.includes("sm:max-w-1/3"), `the drawer must take a third of the screen; got: ${className}`);
+    assert.ok(!className.includes("sm:max-w-xl"), `the old fixed width must be gone; got: ${className}`);
+  });
+});

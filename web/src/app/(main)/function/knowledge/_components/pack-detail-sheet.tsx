@@ -94,7 +94,10 @@ export function PackDetailSheet({ product, onOpenChange }: PackDetailSheetProps)
 
   return (
     <Sheet open onOpenChange={onOpenChange}>
-      <SheetContent side="right" className="w-full sm:max-w-xl">
+      {/* 宽度取屏幕的 1/3（sm 以上）：知识包里一屏要放利用面列表 + CVE 表 +
+          覆盖能力表，sm:max-w-xl（36rem）那点宽度会把表头挤成两行、卡片文字
+          断成竖排。sm 以下仍然全宽。 */}
+      <SheetContent side="right" className="w-full sm:max-w-1/3">
         <SheetHeader>
           <SheetTitle>{product}</SheetTitle>
           <SheetDescription>{translate("knowledge.description")}</SheetDescription>

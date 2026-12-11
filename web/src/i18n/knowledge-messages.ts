@@ -53,6 +53,9 @@ export const knowledgeMessages = {
   "knowledge.packs.column.actions": ["操作", "Actions"],
   "knowledge.packs.view": ["查看", "View"],
   "knowledge.packs.generate": ["生成知识包", "Generate"],
+  // 页头的「新建知识包」：与行内「生成知识包」的区别是**产品名从哪来**——
+  // 行内那个只能重生成已有产品，这个新建的是一个**新**产品（名字在弹窗里填）。
+  "knowledge.packs.create": ["新建知识包", "New knowledge pack"],
   "knowledge.packs.issueCount": ["{{count}} 个问题", "{{count}} issues"],
   // 单数变体：仓库既有的 `_one`/`_other` 惯例（见 overview.taskCount）。没有它时
   // count=1 会渲染成「1 issues」——英文界面上的一句语法错。

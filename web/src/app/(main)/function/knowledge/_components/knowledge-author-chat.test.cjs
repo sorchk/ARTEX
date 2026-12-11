@@ -101,6 +101,8 @@ const records = {
   validated: [],
   toast: { success: [], error: [] },
   sheets: [],
+  // SheetContent 的 props（抽屉宽度就是从这里断言的）。
+  contents: [],
   validatedCallback: 0,
   openChange: [],
   // detail 取数的两条通道：会话级（正确）与 task 级（Transcript 的默认回落，错误）。
@@ -184,7 +186,10 @@ function installStubs() {
       records.sheets.push(props);
       return props.open ? (props.children ?? null) : null;
     },
-    SheetContent: (props) => React.createElement("div", { "data-slot": "sheet-content" }, props.children),
+    SheetContent: (props) => {
+      records.contents.push(props);
+      return React.createElement("div", { "data-slot": "sheet-content" }, props.children);
+    },
     SheetHeader: ({ children }) => React.createElement("div", { "data-slot": "sheet-header" }, children),
     SheetTitle: ({ children }) => React.createElement("h2", { "data-slot": "sheet-title" }, children),
     SheetDescription: ({ children }) => React.createElement("p", { "data-slot": "sheet-description" }, children),
@@ -323,6 +328,7 @@ function resetChat() {
   records.validated = [];
   records.toast = { success: [], error: [] };
   records.sheets = [];
+  records.contents = [];
   records.validatedCallback = 0;
   records.openChange = [];
   records.msgDetail = [];
@@ -772,4 +778,16 @@ test("抽屉标题渲染 knowledge.chat.drawerTitle（英文），而不是 Task
   } finally {
     await useLanguage("zh-CN");
   }
+});
+
+// 抽屉宽度：会话内容（diff / 文件卡片 / 校验结论）在 36rem 宽下几乎每行都折行，
+// 所以宽度取**屏幕的 1/3**（sm 以上），sm 以下仍然全宽。这里钉的是 className 里
+// 的那个上限——宽度一旦被写回固定值（sm:max-w-xl 之类），这条立刻红。
+test("会话抽屉宽度取屏幕的 1/3，而不是固定窄抽屉", async () => {
+  await mountChat();
+  // 挂载会渲染多帧（轮询 effect），所以按「至少渲染过一次」+ 取**最后一帧**断言。
+  assert.ok(records.contents.length >= 1, "the drawer renders a sheet content");
+  const className = records.contents.at(-1).className ?? "";
+  assert.ok(className.includes("sm:max-w-1/3"), `抽屉宽度必须是屏幕的 1/3，实际: ${className}`);
+  assert.ok(!className.includes("sm:max-w-xl"), `旧的固定宽度必须已经去掉，实际: ${className}`);
 });
