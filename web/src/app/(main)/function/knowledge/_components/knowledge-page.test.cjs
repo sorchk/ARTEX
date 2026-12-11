@@ -203,6 +203,8 @@ function overviewFixture(overrides = {}) {
     layout: "layered",
     products_loaded: 3,
     products_total: 3,
+    // 停用的产品数：既不算已加载，也不算作废（PLAN-C）。
+    products_disabled: 0,
     entries: 1234,
     capabilities: 4321,
     signals: 77,

@@ -254,6 +254,7 @@ const h2Vulns: KnowledgeVuln[] = [
 const seedPacks: KnowledgePack[] = [
   {
     product: "bladex",
+    enabled: true,
     entries: bladexEntries,
     vulns: bladexVulns,
     // 严重度分布**只由 entries 的 severity_hint 派生**：后端
@@ -268,6 +269,7 @@ const seedPacks: KnowledgePack[] = [
   },
   {
     product: "h2",
+    enabled: true,
     entries: h2Entries,
     vulns: h2Vulns,
     severity: severityCounts(h2Entries),
@@ -403,6 +405,7 @@ export function createMockKnowledge() {
     layout: "layered",
     products_loaded: packs.length,
     products_total: packs.length,
+    products_disabled: 0,
     entries: sumEntries(packs),
     // 能力 / 信号 / 技术指纹的**来源**（曾经这条注释写反了，见终审 M7）：
     //   - capabilities 来自 knowledge/vuln/capabilities.yaml 的 `capabilities:` 条目，

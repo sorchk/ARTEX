@@ -255,7 +255,19 @@ func (p *Pack) loadLayered(dir string) error {
 		products = append(products, name)
 	}
 	sort.Strings(products)
+
+	// 先定停用集合（<产品>/status.yaml）。停用的产品**不加载**：它的利用面、
+	// CVE、tech 规则、能力覆盖与 signal 覆盖一条都不进包——「不加载」比
+	// 「加载后再撤回」更干净，撤回只对已经进来的东西才有意义。
+	disabled := p.markDisabledProducts(dir, products)
+	disabledSet := map[string]bool{}
+	for _, name := range disabled {
+		disabledSet[name] = true
+	}
 	for _, product := range products {
+		if disabledSet[product] {
+			continue
+		}
 		p.loadProduct(dir, product)
 	}
 
@@ -272,6 +284,11 @@ func (p *Pack) loadLayered(dir string) error {
 	// Pack.Issues 里让页面标红。loadProduct 阶段已回滚的失败产品在这里只是
 	// 再过滤一次（没有残留条目）。
 	skipped := p.skippedProducts()
+	// 停用的产品与作废的产品同一条过滤线：根层 signals.yaml 的 tech 规则按
+	// product 字段归属，不撤就会让停用的产品照样授能力（只停用加载是不够的）。
+	for _, name := range disabled {
+		skipped[name] = true
+	}
 	loaded := products
 	if len(skipped) > 0 {
 		p.Entries = withoutSkippedEntries(p.Entries, skipped)

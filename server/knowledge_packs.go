@@ -144,22 +144,28 @@ type knowledgeOverviewDTO struct {
 	// 的产品总数。两者分开是因为"包里有 5 个产品、其中 1 个被标红"和
 	// "包里有 4 个产品"在页面上是两回事；旧名字 products 会被读成总数，
 	// 所以叫 products_loaded。
-	ProductsLoaded int                         `json:"products_loaded"`
-	ProductsTotal  int                         `json:"products_total"`
-	Entries        int                         `json:"entries"`
-	Capabilities   int                         `json:"capabilities"`
-	Signals        int                         `json:"signals"`
-	Vulns          int                         `json:"vulns"`
-	Techs          int                         `json:"techs"`
-	Severity       map[string]int              `json:"severity"`
-	Overridden     map[string][]string         `json:"overridden"`
-	Issues         []knowledgeIssueDTO         `json:"issues"`
-	Metrics        knowledgeOverviewMetricsDTO `json:"metrics"`
+	ProductsLoaded int `json:"products_loaded"`
+	ProductsTotal  int `json:"products_total"`
+	// ProductsDisabled 是被用户停用的产品数。停用的产品不加载，但**仍在产品
+	// 列表里**（否则没法点回来），所以它既不算 loaded 也不算作废。
+	ProductsDisabled int                         `json:"products_disabled"`
+	Entries          int                         `json:"entries"`
+	Capabilities     int                         `json:"capabilities"`
+	Signals          int                         `json:"signals"`
+	Vulns            int                         `json:"vulns"`
+	Techs            int                         `json:"techs"`
+	Severity         map[string]int              `json:"severity"`
+	Overridden       map[string][]string         `json:"overridden"`
+	Issues           []knowledgeIssueDTO         `json:"issues"`
+	Metrics          knowledgeOverviewMetricsDTO `json:"metrics"`
 }
 
 // knowledgePackDTO 是单个产品的明细。
 type knowledgePackDTO struct {
-	Product   string              `json:"product"`
+	Product string `json:"product"`
+	// Enabled 表示这个产品知识包当前是启用的还是停用的。停用的包不加载：
+	// entries / vulns / severity / overrides 全是空，页面显示「—」。
+	Enabled   bool                `json:"enabled"`
 	Entries   []knowledgeEntryDTO `json:"entries"`
 	Vulns     []knowledgeVulnDTO  `json:"vulns"`
 	Severity  map[string]int      `json:"severity"`
@@ -274,6 +280,11 @@ func knowledgePackProducts(p *surface.Pack) []string {
 	for _, is := range p.Issues {
 		add(is.Product)
 	}
+	// 被停用的产品同样没有利用面（它压根没加载），但它**必须**出现在列表里：
+	// 否则用户关掉一个产品之后就再也点不回来了（页面靠这一行把它点回来）。
+	for _, product := range p.DisabledProducts {
+		add(product)
+	}
 	sort.Strings(out)
 	return out
 }
@@ -285,6 +296,18 @@ func knowledgePackProducts(p *surface.Pack) []string {
 func knowledgeSkippedProducts(p *surface.Pack) map[string]bool {
 	out := map[string]bool{}
 	for _, product := range p.SkippedProducts {
+		out[product] = true
+	}
+	return out
+}
+
+// knowledgeDisabledProducts 取「被用户停用的产品集合」。
+//
+// 口径在 surface 一处（Pack.DisabledProducts，由 Load 填好），与
+// knowledgeSkippedProducts 同一手法：同一个概念不许两处定义。
+func knowledgeDisabledProducts(p *surface.Pack) map[string]bool {
+	out := map[string]bool{}
+	for _, product := range p.DisabledProducts {
 		out[product] = true
 	}
 	return out
@@ -381,9 +404,11 @@ func (s *Server) knowledgeOverview(w http.ResponseWriter, r *http.Request) {
 
 	products := knowledgePackProducts(p)
 	skipped := knowledgeSkippedProducts(p)
+	disabled := knowledgeDisabledProducts(p)
 	loaded := 0
 	for _, name := range products {
-		if !skipped[name] {
+		// 停用的产品不算"已加载"（它没加载），但也不算作废：它是第三种状态。
+		if !skipped[name] && !disabled[name] {
 			loaded++
 		}
 	}
@@ -396,18 +421,19 @@ func (s *Server) knowledgeOverview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, knowledgeOverviewDTO{
-		Layout:         string(p.Layout),
-		ProductsLoaded: loaded,
-		ProductsTotal:  len(products),
-		Entries:        len(p.Entries),
-		Capabilities:   len(p.Capabilities),
-		Signals:        len(p.Signals),
-		Vulns:          len(p.Vulns),
-		Techs:          len(p.Techs),
-		Severity:       knowledgeSeverityCounts(p.Entries),
-		Overridden:     overridden,
-		Issues:         knowledgeIssueDTOs(p.Issues),
-		Metrics:        s.knowledgeOverviewMetrics(),
+		Layout:           string(p.Layout),
+		ProductsLoaded:   loaded,
+		ProductsTotal:    len(products),
+		ProductsDisabled: len(disabled),
+		Entries:          len(p.Entries),
+		Capabilities:     len(p.Capabilities),
+		Signals:          len(p.Signals),
+		Vulns:            len(p.Vulns),
+		Techs:            len(p.Techs),
+		Severity:         knowledgeSeverityCounts(p.Entries),
+		Overridden:       overridden,
+		Issues:           knowledgeIssueDTOs(p.Issues),
+		Metrics:          s.knowledgeOverviewMetrics(),
 	})
 }
 
@@ -421,10 +447,11 @@ func (s *Server) knowledgePacks(w http.ResponseWriter, r *http.Request) {
 
 	products := knowledgePackProducts(p)
 	skipped := knowledgeSkippedProducts(p)
+	disabled := knowledgeDisabledProducts(p)
 	loaded := 0
 	out := make([]knowledgePackDTO, 0, len(products))
 	for _, name := range products {
-		if !skipped[name] {
+		if !skipped[name] && !disabled[name] {
 			loaded++
 		}
 		out = append(out, knowledgePackDTOOf(p, name))
@@ -476,7 +503,9 @@ func knowledgePackDTOOf(p *surface.Pack, product string) knowledgePackDTO {
 		}
 	}
 	return knowledgePackDTO{
-		Product:   product,
+		Product: product,
+		// 停用的产品不加载：enabled=false 时页面把数字列显示成「—」。
+		Enabled:   !p.ProductDisabled(product),
 		Entries:   knowledgeEntryDTOs(entries),
 		Vulns:     knowledgeVulnDTOs(vulns),
 		Severity:  knowledgeSeverityCounts(entries),

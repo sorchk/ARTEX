@@ -278,8 +278,19 @@ func (p *Pack) applyProductVocabularies(root string) error {
 	// 例如产品目录名与 playbook 的 product 字段不一致）整体作废——它的词表
 	// 也不能进包，否则作废的包仍在影响别人。
 	skipped := p.skippedProducts()
+	// 被停用的产品同样不进包：停用 = 用户把这个包关掉了，它的词表覆盖
+	// （capabilities.yaml）也不该生效。位置与作废产品相同，不另开旁路。
+	disabled := p.disabledSet()
+	for product := range disabled {
+		skipped[product] = true
+	}
 	vocabs := make([]*productVocabulary, 0, len(products))
 	for _, product := range products {
+		// 停用的产品整个跳过：不读它的覆盖文件（读坏了还会平白记一条
+		// product_load_failed，把一个被用户关掉的包标红）。
+		if disabled[product] {
+			continue
+		}
 		// 文件不存在＝该产品继承基线：不合并、不记录，读方一律回落基线表。
 		f, err := loadCapabilityOverrides(filepath.Join(root, product, "capabilities.yaml"))
 		switch {

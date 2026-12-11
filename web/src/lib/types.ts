@@ -2395,6 +2395,11 @@ export interface KnowledgeVuln {
 }
 export interface KnowledgePack {
   product: string;
+  /**
+   * enabled=false 表示这个产品知识包**被停用**：它不加载、不参与匹配与计数，
+   * 但仍留在列表里（否则用户停用之后就再也点不回来）。停用行的数字列显示「—」。
+   */
+  enabled: boolean;
   entries: KnowledgeEntry[];
   vulns: KnowledgeVuln[];
   severity: Record<string, number>;
@@ -2420,6 +2425,8 @@ export interface KnowledgeOverview {
   layout: string;
   products_loaded: number;
   products_total: number;
+  /** 被停用的产品数：既不算已加载，也不算作废，是第三种状态。 */
+  products_disabled: number;
   entries: number;
   capabilities: number;
   signals: number;

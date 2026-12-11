@@ -64,6 +64,10 @@ export default function KnowledgePage() {
   // toast 是一次性的、会消失；错误必须留在页面上，直到重试成功。
   // 槽位排在最后（10），既有下标不变。
   const [draftsError, setDraftsError] = React.useState<unknown | null>(null);
+  // 正在切换启用/停用的产品（PLAN-C）：切换中禁掉那一行的开关。
+  // 槽位排在最后（10），既有下标不变——测试垫片按声明顺序接管 useState，
+  // 中间插槽会让后面所有槽位错位。
+  const [togglingProduct, setTogglingProduct] = React.useState<string | null>(null);
 
   // toast 文案是**一次性**提示（不是渲染输出），它需要「此刻」的语言；而错误文案
   // 仍然在渲染期映射（见上面注释）。两者都要求 load 不去依赖 liveT 的**引用**：
@@ -164,6 +168,24 @@ export default function KnowledgePage() {
             setGenerateProduct("");
             setGenerateOpen(true);
           }}
+          // 启用 / 停用：切完重拉整页——概览里的 loaded / disabled 计数和产品列表
+          // 都变了，只改本地那一行会让两个地方显示不同的真相。
+          // 失败只 toast：状态没切成功，页面上的内容仍是上一次的真相，不动它。
+          onToggleEnabled={(product, enabled) => {
+            setTogglingProduct(product);
+            api.knowledgeSetPackEnabled(product, enabled)
+              .then(() => {
+                void load();
+              })
+              .catch((e: unknown) => {
+                const current = liveTRef.current;
+                toast.error(current("knowledge.packs.statusFailed", { message: knowledgeError(e, current) }));
+              })
+              .finally(() => {
+                setTogglingProduct(null);
+              });
+          }}
+          togglingProduct={togglingProduct}
           // 页头「新建知识包」：产品名留空，由用户在弹窗里填 —— 这是新建一个
           // **新**产品知识包的入口（行内「生成」只能重生成已有产品）。
           onCreateNew={() => {

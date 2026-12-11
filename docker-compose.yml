@@ -53,7 +53,18 @@ services:
     restart: unless-stopped
 
   artex:
-    image: ${ARTEX_IMAGE:-ruoji6/artex}:${ARTEX_TAG:-latest}
+    # 派生镜像：在官方发布镜像（BASE_IMAGE）之上补齐 python3 / python3-yaml，
+    # 供漏洞知识包校验器 <PACK_ROOT>/validate.py 运行 —— 官方镜像早于 a5eaf83 时
+    # 不含 python3，知识包草稿校验会统一报「校验器运行环境不可用: 找不到 python3」。
+    # 派生镜像只在本机构建（仓库里没有这个 tag，不会被拉取）；基础镜像仍由
+    # ARTEX_IMAGE / ARTEX_TAG 指定并正常拉取。
+    # 首次 up 会自动构建；升级基础镜像后请执行 `docker compose build artex` 重建。
+    image: ${ARTEX_DERIVED_IMAGE:-artex-deps}:${ARTEX_TAG:-latest}
+    build:
+      context: .
+      dockerfile: Dockerfile.artex-deps
+      args:
+        BASE_IMAGE: ${ARTEX_IMAGE:-ruoji6/artex}:${ARTEX_TAG:-latest}
     depends_on:
       postgres:
         condition: service_healthy

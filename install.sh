@@ -54,6 +54,7 @@ install_docker(){
   fi
 
   pull_docker_images
+  build_derived_images
   info_l "启动服务（${COMPOSE_FILE}）…" "Starting services (${COMPOSE_FILE})..."
   docker compose -f "$COMPOSE_FILE" up -d --remove-orphans
   wait_for_health "$COMPOSE_FILE" || warn_l "服务仍在启动中，请执行 docker compose -f ${COMPOSE_FILE} logs -f artex 观察" \

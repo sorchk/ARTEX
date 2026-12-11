@@ -9,6 +9,12 @@ export const knowledgeMessages = {
   ],
   "knowledge.stats.products": ["知识包（产品）数", "Knowledge packs"],
   "knowledge.stats.productsHint": ["共 {{total}} 个，其中 {{loaded}} 个已加载", "{{loaded}} of {{total}} loaded"],
+  // 停用的产品是**主动**关掉的，不是加载失败：它要单独说，不能混进
+  // 「共 N 个，已加载 M 个」的差额里让人以为坏了。
+  "knowledge.stats.productsHintDisabled": [
+    "共 {{total}} 个，其中 {{loaded}} 个已加载、{{disabled}} 个已停用",
+    "{{loaded}} of {{total}} loaded, {{disabled}} disabled",
+  ],
   "knowledge.stats.entries": ["利用面总数", "Exploit surfaces"],
   "knowledge.stats.capabilities": ["能力词条数", "Capability entries"],
   "knowledge.stats.signals": ["判定信号规则数", "Signal rules"],
@@ -66,6 +72,20 @@ export const knowledgeMessages = {
   "knowledge.packs.moreIssues_other": ["还有 {{count}} 条问题", "{{count}} more issues"],
   "knowledge.packs.loadFailed": ["加载产品列表失败：{{message}}", "Could not load the product list: {{message}}"],
   "knowledge.packs.ok": ["正常", "OK"],
+  // ---- 启用 / 停用（PLAN-C）----
+  // 停用是一等状态：状态列直接说「已停用」，而不是让数字列显示 0（0 会被读成
+  // 「这个产品是空的」，而真相是「它根本没加载」）。
+  "knowledge.packs.disabled": ["已停用", "Disabled"],
+  "knowledge.packs.disabledHint": [
+    "已停用：不加载、不参与匹配与计数。",
+    "Disabled: not loaded, not matched, not counted.",
+  ],
+  "knowledge.packs.enable": ["启用", "Enable"],
+  "knowledge.packs.disable": ["停用", "Disable"],
+  "knowledge.packs.statusFailed": [
+    "切换知识包状态失败：{{message}}",
+    "Could not change the pack status: {{message}}",
+  ],
   // N6（Task 2 复审遗留）：products_loaded === 0 且 products_total > 0 时，若继续画
   // SeverityBar，它只会打出「暂时没有利用面」——而真相是「产品都加载失败了」。
   // 两句都在描述「没有数据」，但一句是真话、一句是假话，所以这个状态必须单独说。
@@ -224,6 +244,12 @@ export const knowledgeMessages = {
   ],
   "knowledge.chat.revalidate": ["校验并把错误发回对话", "Validate and send errors back"],
   "knowledge.chat.sendFailed": ["发送失败：{{message}}", "Could not send: {{message}}"],
+  // 模型选择与停止：与对话页同一口径（overview.change / overview.stopRun）。
+  "knowledge.chat.model": ["模型", "Model"],
+  "knowledge.chat.modelDefault": ["默认配置", "Default profile"],
+  "knowledge.chat.stop": ["停止本次运行", "Stop this run"],
+  "knowledge.chat.stopFailed": ["停止失败：{{message}}", "Could not stop: {{message}}"],
+  "knowledge.chat.modelSwitchFailed": ["切换模型失败：{{message}}", "Could not switch model: {{message}}"],
   // ---- Agent 编辑器「无 shell」开关（Task 7）----
   // 不复用 screen.* 家族：screen 键要同步改 screen-catalog.json + screen-pages.test.cjs。
   "agentNoShell.label": ["无 shell", "No shell"],

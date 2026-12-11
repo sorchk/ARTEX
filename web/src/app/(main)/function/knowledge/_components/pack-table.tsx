@@ -31,10 +31,21 @@ export interface PackTableProps {
   onOpen: (product: string) => void;
   generating: string | null;
   onGenerate: (product: string) => void;
+  /**
+   * 启用 / 停用某个产品知识包。传进来的 enabled 是**目标状态**（不是当前状态）：
+   * 调用方已经知道当前状态，传反了就会出现「点停用结果启用了」这种倒错。
+   */
+  onToggleEnabled?: (product: string, enabled: boolean) => void;
+  /** 正在切换的产品：切换中禁掉那一行的两个按钮（全部禁会让用户以为页面卡死）。 */
+  togglingProduct?: string | null;
 }
 
 // 状态列最多列几条 issue 的 message：再多就会把行高撑到看不出是哪一行。
 const MAX_VISIBLE_ISSUES = 3;
+
+// 「—」：停用的产品没有数据可显示。它是**没有数据**，不是「0 个」，
+// 所以用破折号而不是 0（0 会被读成「这个产品是空的」）。
+const DASH = "—";
 
 // 覆盖能力数：null / 非数组一律 0（不许崩，也不许把 null 说成「1 条」）。
 function overrideCount(pack: KnowledgePack): number {
@@ -55,7 +66,14 @@ function totalOf<T>(value: T[] | null | undefined): number {
   return listOf(value).length;
 }
 
-export function PackTable({ packs, onOpen, generating, onGenerate }: PackTableProps) {
+export function PackTable({
+  packs,
+  onOpen,
+  generating,
+  onGenerate,
+  onToggleEnabled,
+  togglingProduct = null,
+}: PackTableProps) {
   const { t: translate } = useLiveTranslation();
   const rows = listOf(packs);
 
@@ -95,43 +113,81 @@ export function PackTable({ packs, onOpen, generating, onGenerate }: PackTablePr
             {rows.map((pack) => {
               const issues = packIssues(pack);
               const hidden = Math.max(0, issues.length - MAX_VISIBLE_ISSUES);
+              // 停用的包不加载：数字列没有意义，显示「—」。
+              //
+              // 不能显示 0：0 会被读成「这个产品既没有利用面也没有 CVE」，而真相是
+              // 「它根本没被加载」。停用状态要说在状态列，不能靠数字暗示。
+              const enabled = pack.enabled !== false;
+              const toggling = togglingProduct === pack.product;
               return (
                 // 有 issue ⇒ 整行红。无条件加这个类名会让「没问题」也被读成告警，
                 // 所以它必须由 issues.length 决定（反向断言在测试里）。
                 <TableRow key={pack.product} className={issues.length > 0 ? "text-rose-600" : undefined}>
                   <TableCell className="font-medium">{pack.product}</TableCell>
-                  <TableCell className="text-right tabular-nums">{String(totalOf(pack.entries))}</TableCell>
-                  <TableCell className="text-right tabular-nums">{String(totalOf(pack.vulns))}</TableCell>
+                  <TableCell className="text-right tabular-nums">
+                    {enabled ? String(totalOf(pack.entries)) : DASH}
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums">
+                    {enabled ? String(totalOf(pack.vulns)) : DASH}
+                  </TableCell>
                   <TableCell className="whitespace-normal">
                     {/* 传入的是该产品自己的 severity；组件是**同一个** SeverityBar。 */}
-                    <SeverityBar severity={pack.severity ?? {}} />
+                    {enabled ? <SeverityBar severity={pack.severity ?? {}} /> : <span>{DASH}</span>}
                   </TableCell>
-                  <TableCell className="text-right tabular-nums">{String(overrideCount(pack))}</TableCell>
+                  <TableCell className="text-right tabular-nums">
+                    {enabled ? String(overrideCount(pack)) : DASH}
+                  </TableCell>
                   <TableCell className="max-w-80 whitespace-normal">
-                    {issues.length === 0 ? (
-                      // 空白会被读成「没检查」，正常也要有明确的「正常」。
-                      <span className="text-muted-foreground text-xs">{translate("knowledge.packs.ok")}</span>
-                    ) : (
-                      <div className="grid gap-1">
-                        <Badge variant="destructive" className="w-fit">
-                          {translate("knowledge.packs.issueCount", { count: issues.length })}
-                        </Badge>
-                        <ul className="grid gap-0.5 text-xs">
-                          {issues.slice(0, MAX_VISIBLE_ISSUES).map((issue) => (
-                            // key 用 issue 自身的身份（产品 + 文件 + 文案）：数组下标在
-                            // 列表内容变化时会让 React 复用错节点；这里没有唯一 id，
-                            // 三者拼起来足以区分同一产品下的不同 issue。
-                            <li key={`${issue.product}\u0000${issue.ref}\u0000${issue.message}`}>{issue.message}</li>
-                          ))}
-                        </ul>
-                        {hidden > 0 ? (
-                          <span className="text-xs">{translate("knowledge.packs.moreIssues", { count: hidden })}</span>
-                        ) : null}
-                      </div>
-                    )}
+                    {/* 停用是一等状态：状态列必须直接说「已停用」，而不是靠数字暗示。
+                        issue 与停用状态**并存**：状态文件坏了的产品既停用、也有 issue，
+                        只显示其中一个会把另一个事实藏起来。 */}
+                    <div className="grid gap-1">
+                      {!enabled ? (
+                        <>
+                          <Badge variant="secondary" className="w-fit">
+                            {translate("knowledge.packs.disabled")}
+                          </Badge>
+                          <span className="text-xs">{translate("knowledge.packs.disabledHint")}</span>
+                        </>
+                      ) : null}
+                      {issues.length === 0 ? (
+                        // 空白会被读成「没检查」，正常也要有明确的「正常」。
+                        enabled ? (
+                          <span className="text-muted-foreground text-xs">{translate("knowledge.packs.ok")}</span>
+                        ) : null
+                      ) : (
+                        <>
+                          <Badge variant="destructive" className="w-fit">
+                            {translate("knowledge.packs.issueCount", { count: issues.length })}
+                          </Badge>
+                          <ul className="grid gap-0.5 text-xs">
+                            {issues.slice(0, MAX_VISIBLE_ISSUES).map((issue) => (
+                              // key 用 issue 自身的身份（产品 + 文件 + 文案）：数组下标在
+                              // 列表内容变化时会让 React 复用错节点；这里没有唯一 id，
+                              // 三者拼起来足以区分同一产品下的不同 issue。
+                              <li key={`${issue.product}\u0000${issue.ref}\u0000${issue.message}`}>{issue.message}</li>
+                            ))}
+                          </ul>
+                          {hidden > 0 ? (
+                            <span className="text-xs">{translate("knowledge.packs.moreIssues", { count: hidden })}</span>
+                          ) : null}
+                        </>
+                      )}
+                    </div>
                   </TableCell>
                   <TableCell className="text-right">
                     <div className="flex justify-end gap-2">
+                      {onToggleEnabled ? (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          // 只禁正在切换的那一行：全部禁掉会让用户以为整个列表卡死。
+                          disabled={toggling}
+                          onClick={() => onToggleEnabled(pack.product, !enabled)}
+                        >
+                          {enabled ? translate("knowledge.packs.disable") : translate("knowledge.packs.enable")}
+                        </Button>
+                      ) : null}
                       <Button variant="outline" size="sm" onClick={() => onOpen(pack.product)}>
                         {translate("knowledge.packs.view")}
                       </Button>

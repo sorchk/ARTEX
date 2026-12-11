@@ -1,0 +1,29 @@
+# syntax=docker/dockerfile:1
+#
+# ARTEX 派生镜像（方案 B）：在官方发布镜像之上补齐「漏洞知识包校验器」的运行时依赖。
+#
+# 背景：校验器是 <PACK_ROOT>/validate.py（Python 脚本），服务端用 exec.LookPath("python3")
+# 找解释器（server/knowledge_validate.go）。官方镜像早于 a5eaf83 时不含 python3 /
+# python3-yaml，于是知识包草稿校验一律报「校验器运行环境不可用: 找不到 python3」，
+# 报告里看不到任何细节。
+#
+# 本文件只做加法，不改任何业务逻辑：
+#   1) 装 python3 + python3-yaml —— 与仓库 Dockerfile:22-25 完全一致（同一 bookworm 基础层）
+#   2) 带上漏洞知识包（validate.py 等）—— 官方镜像只 COPY skills/，不带 knowledge/
+#
+# 由 docker-compose.yml 的 artex 服务自动构建（pull_policy: build）：
+#   docker compose build artex
+# 手动构建：
+#   docker build -f Dockerfile.artex-deps \
+#     --build-arg BASE_IMAGE=ruoji6/artex:latest -t artex-deps:latest .
+#
+# BASE_IMAGE 指向任意上游 tag / 私有镜像；派生镜像本身只在本机构建，不从仓库拉取。
+ARG BASE_IMAGE=ruoji6/artex:latest
+FROM ${BASE_IMAGE}
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      python3 python3-yaml \
+    && rm -rf /var/lib/apt/lists/*
+
+# 漏洞知识包：/app/knowledge/vuln/validate.py（可用 ARTEX_KNOWLEDGE_DIR 覆盖该路径）
+COPY knowledge/vuln/ /app/knowledge/vuln/

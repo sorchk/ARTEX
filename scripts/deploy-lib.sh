@@ -994,12 +994,64 @@ docker_target_platform(){
   esac
 }
 
+# 列出 compose 中「本地派生镜像」的服务名：build 段带 BASE_IMAGE 构参的服务。
+# 这类镜像（当前只有 artex 的 Dockerfile.artex-deps）只在本机构建，仓库里没有该 tag，
+# 既不能拉取，也不能被 docker compose up 自动刷新 —— 部署流程里必须显式构建。
+compose_derived_services(){
+  local compose_file="${1:-$COMPOSE_FILE}"
+  [ -f "$compose_file" ] || return 0
+  docker compose -f "$compose_file" config 2>/dev/null | awk '
+    /^services:[[:space:]]*$/ { in_svc = 1; next }
+    in_svc && /^[^[:space:]]/ { in_svc = 0; next }
+    in_svc && /^  [A-Za-z0-9_.-]+:[[:space:]]*$/ { svc = $1; sub(/:$/, "", svc); next }
+    in_svc && svc != "" && /^        BASE_IMAGE:[[:space:]]*/ { print svc; svc = "" }
+  ' | awk 'NF && !seen[$0]++'
+}
+
+# 列出需要从仓库拉取的镜像（compose 视角）：
+#   - 普通服务：拉它自己的 image
+#   - 本地派生镜像服务：仓库里没有该 tag，改为拉它的 BASE_IMAGE 基础镜像
+compose_pull_images(){
+  local compose_file="${1:-$COMPOSE_FILE}"
+  [ -f "$compose_file" ] || return 0
+  docker compose -f "$compose_file" config 2>/dev/null | awk '
+    function flush() {
+      if (svc == "") return
+      if (derived == 1 && base != "") { print base; return }
+      if (img != "") print img
+    }
+    /^services:[[:space:]]*$/ { in_svc = 1; next }
+    in_svc && /^[^[:space:]]/ { flush(); in_svc = 0; svc = ""; next }
+    in_svc && /^  [A-Za-z0-9_.-]+:[[:space:]]*$/ {
+      flush(); svc = $1; sub(/:$/, "", svc); derived = 0; img = ""; base = ""; next
+    }
+    in_svc && svc != "" && /^    image:[[:space:]]*/ {
+      img = $0; sub(/^    image:[[:space:]]*/, "", img); gsub(/"/, "", img); next
+    }
+    in_svc && svc != "" && /^        BASE_IMAGE:[[:space:]]*/ {
+      base = $0; sub(/^        BASE_IMAGE:[[:space:]]*/, "", base); gsub(/"/, "", base); derived = 1; next
+    }
+    END { flush() }
+  ' | awk 'NF && !seen[$0]++'
+}
+
+# 构建本地派生镜像（见 compose_derived_services）。只在 apt 层未命中缓存时才会真正联网。
+build_derived_images(){
+  local compose_file="${1:-$COMPOSE_FILE}" svcs
+  [ -f "$compose_file" ] || return 0
+  command -v docker >/dev/null 2>&1 || return 0
+  svcs="$(compose_derived_services "$compose_file")"
+  [ -n "$svcs" ] || return 0
+  info_l "构建本地派生镜像（${svcs}）…" "Building locally derived image(s) (${svcs})..."
+  docker compose -f "$compose_file" build $svcs
+}
+
 # 列出本次部署涉及的全部镜像（compose 服务镜像 + 沙箱镜像），保持顺序去重。
 resolve_deploy_images(){
   local compose_file="${1:-$COMPOSE_FILE}" env_file="${2:-.env}"
   local imgs="" sbx_img pg_img artex_img gw_img artex_tag
   if [ -f "$compose_file" ] && command -v docker >/dev/null 2>&1; then
-    imgs="$(docker compose -f "$compose_file" config --images 2>/dev/null | sed '/^[[:space:]]*$/d' || true)"
+    imgs="$(compose_pull_images "$compose_file")"
   fi
   if [ -z "$imgs" ]; then
     artex_img="$(env_get ARTEX_IMAGE "$env_file")"; [ -n "$artex_img" ] || artex_img="ruoji6/artex"
@@ -1289,6 +1341,7 @@ deploy_with_rollback(){
   local snap_id="${1:-}"
 
   pull_docker_images
+  build_derived_images
   local up_args=(-d --remove-orphans)
   if needs_internal_network_recreate "$COMPOSE_FILE"; then
     info_l "检测到内部网络或 docker-socket-proxy 挂载需要迁移到固定网络 artex-internal，重建服务容器以重新挂载网络（数据卷保持不变）…" \

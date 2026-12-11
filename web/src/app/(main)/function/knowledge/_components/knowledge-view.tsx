@@ -61,6 +61,13 @@ export interface KnowledgeViewProps {
    * 所以它挂在页头（恒可见），而不是挂在任何一个会消失的分支里。
    */
   onCreateNew: () => void;
+  /**
+   * 启用 / 停用一个产品知识包（PLAN-C）。enabled 是**目标状态**。
+   * 不传时列表不显示开关（列表自己降级，不假装能做这件事）。
+   */
+  onToggleEnabled?: (product: string, enabled: boolean) => void;
+  /** 正在切换的产品（切换中禁掉那一行的开关）。 */
+  togglingProduct?: string | null;
 }
 
 // 后端只吐两种布局（surface/packlayer.go 的 LayoutLayered / LayoutLegacy）。
@@ -87,6 +94,8 @@ export function KnowledgeView({
   onGenerate,
   onFillGap,
   onCreateNew,
+  onToggleEnabled,
+  togglingProduct = null,
 }: KnowledgeViewProps) {
   const { t: translate } = useLiveTranslation();
 
@@ -100,6 +109,9 @@ export function KnowledgeView({
   // 打「暂时没有利用面」——而真相是「产品全都加载失败了」。两句都在描述「没有数据」，
   // 一句是真话、一句是假话，所以这个状态必须单独说：红色提示 + 具体 issue 列表。
   const allProductsFailed = overview !== null && overview.products_loaded === 0 && overview.products_total > 0;
+  // 停用的产品数：组件不依赖「上游一定归一化过」（少一个字段就整页崩的代价太大），
+  // 老服务端没有这个字段时按 0 处理（没有停用的产品）。
+  const disabledCount = overview?.products_disabled ?? 0;
   const failureIssues: KnowledgeIssue[] = allProductsFailed ? (overview.issues ?? []) : [];
   const hiddenFailureIssues = Math.max(0, failureIssues.length - MAX_FAILURE_ISSUES);
 
@@ -174,12 +186,24 @@ export function KnowledgeView({
             <StatTile
               label={translate("knowledge.stats.products")}
               value={String(overview.products_loaded)}
-              hint={translate("knowledge.stats.productsHint", {
-                loaded: overview.products_loaded,
-                total: overview.products_total,
-              })}
-              // 有产品包没能加载时，产品数与总数不一致本身就是告警。
-              tone={overview.products_loaded < overview.products_total ? "red" : undefined}
+              // 停用的产品是**主动**关掉的，不是加载失败，所以要单独说，
+              // 不能混进「共 N 个，已加载 M 个」的差额里让人以为坏了。
+              hint={
+                disabledCount > 0
+                  ? translate("knowledge.stats.productsHintDisabled", {
+                      loaded: overview.products_loaded,
+                      total: overview.products_total,
+                      disabled: disabledCount,
+                    })
+                  : translate("knowledge.stats.productsHint", {
+                      loaded: overview.products_loaded,
+                      total: overview.products_total,
+                    })
+              }
+              // 只有「该加载却没加载」才是告警；停用的产品不算。
+              tone={
+                overview.products_loaded < overview.products_total - disabledCount ? "red" : undefined
+              }
             />
             <StatTile label={translate("knowledge.stats.entries")} value={String(overview.entries)} />
             <StatTile label={translate("knowledge.stats.capabilities")} value={String(overview.capabilities)} />
@@ -253,7 +277,14 @@ export function KnowledgeView({
               </AlertDescription>
             </Alert>
           ) : (
-            <PackTable packs={packs} onOpen={onOpen} generating={generating} onGenerate={onGenerate} />
+            <PackTable
+              packs={packs}
+              onOpen={onOpen}
+              generating={generating}
+              onGenerate={onGenerate}
+              onToggleEnabled={onToggleEnabled}
+              togglingProduct={togglingProduct}
+            />
           )}
         </>
       ) : null}

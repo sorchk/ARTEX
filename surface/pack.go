@@ -242,6 +242,17 @@ type Pack struct {
 	// 这是「被作废的产品集合」的**唯一定义**（两种布局都由 Load 填好）：
 	// 调用方直接用它，不要再从 Issues 反推一份（评审 N3）。
 	SkippedProducts []string
+	// DisabledProducts lists the product directories that were switched off
+	// by the user, in ascending name order. 停用的产品**不加载**：利用面、CVE、
+	// tech 规则、能力覆盖与 signal 覆盖一条都不进包。
+	//
+	// 停用不是坏包，所以它不进 SkippedProducts（那边是"被判作废"，页面要标红），
+	// 也不进 Products（那边是"真的加载了"）。它是**第三种**状态：用户主动关掉，
+	// 页面显示「已停用」，还能点回来。
+	//
+	// 这是「被停用的产品集合」的**唯一定义**（只有分层布局才有这个概念：
+	// 老布局没有产品目录）。调用方用 ProductDisabled 问单个产品。
+	DisabledProducts []string
 	// Issues records what was skipped or rejected while loading. A bad
 	// product is one issue, never a failed load.
 	Issues []PackIssue

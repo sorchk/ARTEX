@@ -351,6 +351,12 @@ func (p *Pack) applyProductSignalOverrides(root string) error {
 
 	// 已经作废的产品包不再贡献任何规则：它的 tech / signal 也不该进全局表。
 	skipped := p.skippedProducts()
+	// 停用的产品同理：用户关掉了它，它的 signal 覆盖也不该生效（位置与作废
+	// 产品相同，不另开旁路）。
+	disabled := p.disabledSet()
+	for product := range disabled {
+		skipped[product] = true
+	}
 	for _, product := range products {
 		if skipped[product] {
 			continue

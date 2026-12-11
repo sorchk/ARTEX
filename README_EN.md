@@ -139,6 +139,9 @@ docker compose up -d          # Starts postgres + docker-socket-proxy + artex + 
 
 All images support `linux/amd64` and `linux/arm64`: `ruoji6/artex:<tag>` + `ruoji6/artex-gateway:<tag>` + `ruoji6/artex-sandbox:<tag>` (default `latest`).
 
+> **Derived image (built locally)**: the `artex` service no longer runs the published image directly — `Dockerfile.artex-deps` layers `python3` / `python3-yaml` on top of it, which are the runtime dependencies of the vuln knowledge-pack validator `<PACK_ROOT>/validate.py` (published images older than a5eaf83 ship no python3, so draft validation fails with "validator runtime unavailable: python3 not found"). The derived image uses the local tag `artex-deps:<tag>` (name controlled by `ARTEX_DERIVED_IMAGE` in `.env`) and is **never pulled from a registry**; the base image is still `ARTEX_IMAGE` / `ARTEX_TAG` and is pulled as usual. The first `docker compose up -d` builds it automatically; run `docker compose build artex` to rebuild after the base image changes.
+
+
 #### Memory & Process Protection
 
 - **Compose Container**: `artex` defaults to **4 GiB memory, 512 processes/threads**, with container swap disabled; PostgreSQL is not constrained by these limits. Override via `ARTEX_MEMORY_LIMIT` and `ARTEX_PIDS_LIMIT` in `.env`. On low-memory VPS instances, lower the limit to leave headroom for the host, database, and other services. Recreate the container with `docker compose up -d artex` after editing Compose or `.env` (in-place binary updates do not change container limits).

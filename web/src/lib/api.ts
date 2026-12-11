@@ -409,20 +409,32 @@ const zeroKnowledgeWindow = (): KnowledgeWindowMetrics => ({
 });
 
 // 线上形状：集合字段可能被 Go 序列化成 null，归一化后才当知识包类型用。
-type RawKnowledgeOverview = Omit<KnowledgeOverview, "severity" | "overridden" | "issues" | "metrics"> & {
+type RawKnowledgeOverview = Omit<
+  KnowledgeOverview,
+  "severity" | "overridden" | "issues" | "metrics" | "products_disabled"
+> & {
   severity: Record<string, number> | null;
+  /** 老服务端没有这个字段：缺省 0（没有停用的产品）。 */
+  products_disabled?: number;
   overridden: Record<string, string[] | null> | null;
   issues: KnowledgeIssue[] | null;
   metrics: KnowledgeOverview["metrics"] | null;
 };
 
-type RawKnowledgePacks = Omit<KnowledgePacks, "products"> & { products: KnowledgePack[] | null };
+type RawKnowledgePacks = Omit<KnowledgePacks, "products"> & {
+  products: (Omit<KnowledgePack, "enabled"> & { enabled?: boolean })[] | null;
+};
 
 // 单品明细的线上形状：集合字段可能被 Go 序列化成 null；
 // entry.cves / vuln.affected_versions 是「数据约定」（playbook 里省略键就会是 null）。
 type RawKnowledgeEntry = Omit<KnowledgeEntry, "cves"> & { cves: string[] | null };
 type RawKnowledgeVuln = Omit<KnowledgeVuln, "affected_versions"> & { affected_versions: string[] | null };
-type RawKnowledgePack = Omit<KnowledgePack, "entries" | "vulns" | "severity" | "overrides" | "issues"> & {
+type RawKnowledgePack = Omit<
+  KnowledgePack,
+  "entries" | "vulns" | "severity" | "overrides" | "issues" | "enabled"
+> & {
+  /** 老服务端没有这个字段：缺省一律当启用（停用是显式动作，不能靠猜）。 */
+  enabled?: boolean;
   entries: RawKnowledgeEntry[] | null;
   vulns: RawKnowledgeVuln[] | null;
   severity: Record<string, number> | null;
@@ -1724,6 +1736,10 @@ export const api = {
   pinConversation: (id: number, pinned: boolean) => patch<Conversation>(`/conversations/${id}`, { pinned }),
   updateConversationProfile: (id: number, llm_profile_id: number | null) =>
     patch<{ ok: boolean }>(`/conversations/${id}/profile`, { llm_profile_id }),
+  // 单个会话的当前状态：profile pin（llm_profile_id）与 running。
+  // 抽屉（知识包作者）只握着一个 conversation_id，没有列表可读——靠它显示
+  // 「这个会话现在用哪个模型」。
+  conversation: (id: number) => get<Conversation>(`/conversations/${id}`),
   deleteConversation: (id: number) => del<{ deleted: number }>(`/conversations/${id}`),
   deleteConversations: (ids: number[]) =>
     post<{ items: { id: number; ok: boolean; error?: string }[] }>("/conversations/delete/batch", { ids }),
@@ -2192,6 +2208,8 @@ export const api = {
     get<RawKnowledgeOverview>("/knowledge/overview").then((r) => ({
       ...r,
       severity: r.severity ?? {},
+      // 老服务端没有 products_disabled：缺省 0（没有停用的产品）。
+      products_disabled: r.products_disabled ?? 0,
       // map 的「值」也可能是 null（后端 append([]string(nil), list...) 的结果），
       // 所以每个值都要过 arr()。
       overridden: mapValues(r.overridden),
@@ -2201,11 +2219,28 @@ export const api = {
   knowledgePacks: () =>
     get<RawKnowledgePacks>("/knowledge/packs").then((r) => ({
       ...r,
-      products: arr(r.products),
+      products: arr(r.products).map((p) => ({ ...p, enabled: p.enabled !== false })),
     })),
   knowledgePack: (product: string) =>
     get<RawKnowledgePack>(`/knowledge/packs/${encodeURIComponent(product)}`).then((r) => ({
       ...r,
+      enabled: r.enabled !== false,
+      entries: arr(r.entries).map((e) => ({ ...e, cves: arr(e.cves) })),
+      vulns: arr(r.vulns).map((v) => ({ ...v, affected_versions: arr(v.affected_versions) })),
+      severity: r.severity ?? {},
+      overrides: arr(r.overrides),
+      issues: arr(r.issues),
+    })),
+  /**
+   * 启用 / 停用一个产品知识包。
+   *
+   * 走的是**专用**端点：status.yaml 不在文件读写白名单里，状态只有这一个改法。
+   * 返回值是切换后的产品明细（enabled 已归一化）。
+   */
+  knowledgeSetPackEnabled: (product: string, enabled: boolean) =>
+    put<RawKnowledgePack>(`/knowledge/packs/${encodeURIComponent(product)}/status`, { enabled }).then((r) => ({
+      ...r,
+      enabled: r.enabled !== false,
       entries: arr(r.entries).map((e) => ({ ...e, cves: arr(e.cves) })),
       vulns: arr(r.vulns).map((v) => ({ ...v, affected_versions: arr(v.affected_versions) })),
       severity: r.severity ?? {},

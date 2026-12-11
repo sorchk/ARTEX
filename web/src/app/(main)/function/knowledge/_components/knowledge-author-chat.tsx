@@ -8,12 +8,13 @@ import { MentionTextarea } from "@/components/mention-textarea";
 import { Transcript } from "@/components/transcript";
 import { Alert, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { localizedError } from "@/i18n/errors";
 import { useLiveTranslation } from "@/i18n/use-live-translation";
 import { mergeActivities } from "@/lib/activity-merge";
 import { api } from "@/lib/api";
-import type { Activity, KnowledgeDraft } from "@/lib/types";
+import type { Activity, KnowledgeDraft, LLMProfile } from "@/lib/types";
 
 // 知识包作者会话抽屉（Task 6）：把一份草稿的会话读出来，并且能把校验错误**回灌**进
 // 对话，让作者 agent 接着改草稿。
@@ -67,6 +68,12 @@ export function KnowledgeAuthorChat({ draft, onOpenChange, onValidated }: Knowle
   // 最新 state，用 state 会导致永远 since=0（每拍都把全量当增量重放）。
   const cursorRef = React.useRef(0);
   const [pollEpoch, setPollEpoch] = React.useState(0);
+  // 模型（LLM 配置）选择器的三份状态。可选增强：拉不到配置就退化成「没有选择器」，
+  // 但会话、发送、校验回灌一步都不能受影响。
+  const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
+  const [profileId, setProfileId] = React.useState<number | null>(null);
+  const [switching, setSwitching] = React.useState(false);
+  const [stopping, setStopping] = React.useState(false);
 
   // 换草稿（或关闭）就清场：消息、游标、输入框都归零，避免上一份草稿的内容串到下一份。
   // biome-ignore lint/correctness/useExhaustiveDependencies: 只有换草稿才该清场；setter 是稳定引用，把 conversationId 列进来反而漏掉「同一会话的新草稿」。
@@ -76,6 +83,9 @@ export function KnowledgeAuthorChat({ draft, onOpenChange, onValidated }: Knowle
     setRunning(false);
     setText("");
     setHint(null);
+    // 模型选择同样归零：换草稿就是换一个会话，上一份会话钉的模型不该被带过来。
+    setProfiles([]);
+    setProfileId(null);
   }, [draftId]);
 
   // 首屏 + 增量轮询。一次响应决定下一拍（running=false 就停），所以不是 setInterval。
@@ -110,6 +120,70 @@ export function KnowledgeAuthorChat({ draft, onOpenChange, onValidated }: Knowle
     // 在多语言/热更新下引用会变——带上它只会让轮询被无谓重启（测试垫片下更是每帧
     // 重启，直接把挂载循环打死）。真正要重启的时机只有「换草稿」与「刚发过消息」。
   }, [conversationId, draftId, pollEpoch]);
+
+  // 拉两样东西：**可选项**（LLM 配置列表）与**现值**（这个会话钉的是哪个配置）。
+  // 两个来源都不在会话路径上，任何一个拉不到都只影响选择器的显示，不许影响
+  // 会话本身——所以两处都单独兜住。
+  //
+  // 为什么必须要「现值」：抽屉只握着一个 conversation_id，没有列表可读。不读它，
+  // 选择器就只能猜「当前是默认」，用户在别处（对话页）钉过的模型会被显示成默认，
+  // 用户再点一次「默认」就把别人的选择悄悄抹掉了。
+  React.useEffect(() => {
+    if (conversationId === null) {
+      setProfiles([]);
+      setProfileId(null);
+      return;
+    }
+    let live = true;
+    void (async (): Promise<void> => {
+      try {
+        const list = await api.llmProfiles();
+        if (!live) return;
+        setProfiles(list);
+      } catch {
+        // 没有配置列表就没有选择器（会话照常）。
+      }
+      try {
+        const conv = await api.conversation(conversationId);
+        if (!live) return;
+        setProfileId(conv.llm_profile_id ?? null);
+      } catch {
+        // 读不到现值就先按「默认」显示：用户改了照样会存下去。
+      }
+    })();
+    return () => {
+      live = false;
+    };
+  }, [conversationId]);
+
+  // 切换会话用的模型。写库成功才算数：失败时选择器保持原样，不能出现「界面显示
+  // 新模型、实际还在用旧模型」的错位。
+  const switchProfile = async (next: number | null): Promise<void> => {
+    if (conversationId === null || switching) return;
+    setSwitching(true);
+    try {
+      await api.updateConversationProfile(conversationId, next);
+      setProfileId(next);
+    } catch (error: unknown) {
+      toast.error(translate("knowledge.chat.modelSwitchFailed", { message: localizedError(error, translate) }));
+    } finally {
+      setSwitching(false);
+    }
+  };
+
+  // 停止本次运行：中止这个会话正在跑的那一轮，队列里排着的任务不受影响。
+  // running 会在下一拍轮询时翻 false（与对话页同一口径）。
+  const stop = async (): Promise<void> => {
+    if (conversationId === null || stopping) return;
+    setStopping(true);
+    try {
+      await api.stopConversation(conversationId);
+    } catch (error: unknown) {
+      toast.error(translate("knowledge.chat.stopFailed", { message: localizedError(error, translate) }));
+    } finally {
+      setStopping(false);
+    }
+  };
 
   const send = async (): Promise<void> => {
     const body = text.trim();
@@ -221,6 +295,48 @@ export function KnowledgeAuthorChat({ draft, onOpenChange, onValidated }: Knowle
         <SheetHeader className="border-b">
           <SheetTitle>{translate("knowledge.chat.drawerTitle", { product: draft?.product ?? "" })}</SheetTitle>
           <SheetDescription>{draft?.dir ?? ""}</SheetDescription>
+          {conversationId === null ? null : (
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              {/* 模型选择器：只有存在可选配置时才画。没有配置时抽屉少一块东西，
+                  但会话、发消息、停止都不受影响（那是「可选增强」的原则）。 */}
+              {profiles.length > 0 ? (
+                <>
+                  <label htmlFor="knowledge-chat-model" className="text-muted-foreground text-xs">
+                    {translate("knowledge.chat.model")}
+                  </label>
+                  <NativeSelect
+                    id="knowledge-chat-model"
+                    size="sm"
+                    value={profileId === null ? "" : String(profileId)}
+                    disabled={switching}
+                    onChange={(event) => {
+                      void switchProfile(event.target.value === "" ? null : Number(event.target.value));
+                    }}
+                  >
+                    <NativeSelectOption value="">{translate("knowledge.chat.modelDefault")}</NativeSelectOption>
+                    {/* 会话钉的配置可能已经不在列表里（被删/被改名）。这时不能让它
+                        悄悄显示成「默认」——补一个占位项，用户看得出当前钉的是谁。 */}
+                    {profileId !== null && !profiles.some((profile) => Number(profile.id) === profileId) ? (
+                      <NativeSelectOption value={String(profileId)}>{`#${profileId}`}</NativeSelectOption>
+                    ) : null}
+                    {profiles
+                      .filter((profile) => profile.format !== "jev")
+                      .map((profile) => (
+                        <NativeSelectOption key={profile.id} value={String(profile.id)}>
+                          {`${profile.name} · ${profile.model}`}
+                        </NativeSelectOption>
+                      ))}
+                  </NativeSelect>
+                </>
+              ) : null}
+              {/* 停止：只在这一轮真的在跑的时候出现。没有在跑就没有「停」可言。 */}
+              {running ? (
+                <Button variant="outline" size="sm" onClick={() => void stop()} disabled={stopping}>
+                  {translate("knowledge.chat.stop")}
+                </Button>
+              ) : null}
+            </div>
+          )}
         </SheetHeader>
         {body}
       </SheetContent>

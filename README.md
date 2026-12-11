@@ -141,6 +141,9 @@ docker compose up -d          # 启动 postgres + docker-socket-proxy + artex + 
 ```
 
 镜像均支持 `linux/amd64` 与 `linux/arm64`：`ruoji6/artex:<tag>` + `ruoji6/artex-gateway:<tag>` + `ruoji6/artex-sandbox:<tag>`（默认 `latest`）。
+
+> **派生镜像（本地构建）**：`artex` 服务不再直接用官方镜像，而是在其之上用 `Dockerfile.artex-deps` 补齐 `python3` / `python3-yaml` —— 这是漏洞知识包校验器 `<PACK_ROOT>/validate.py` 的运行时依赖（官方镜像早于 a5eaf83 时不含 python3，知识包草稿校验会报「校验器运行环境不可用: 找不到 python3」）。派生镜像为本地 tag `artex-deps:<tag>`（名字由 `.env` 的 `ARTEX_DERIVED_IMAGE` 控制），**只在本机构建、不会从仓库拉取**；基础镜像仍由 `ARTEX_IMAGE` / `ARTEX_TAG` 指定并正常拉取。首次 `docker compose up -d` 会自动构建；基础镜像升级后执行 `docker compose build artex` 重建。
+
 #### 内存与进程保护
 
 - **Compose 容器**：`artex` 默认最多使用 **4 GiB 内存、512 个进程/线程**，并禁用容器 swap；PostgreSQL 不受这两个上限限制。通过 `.env` 的 `ARTEX_MEMORY_LIMIT`、`ARTEX_PIDS_LIMIT` 调整。小内存 VPS 应调低内存上限，给宿主机、数据库和其他服务留出余量。更新 Compose 或 `.env` 后，运行 `docker compose up -d artex` 重建容器；只热更新程序不会改变容器限制。

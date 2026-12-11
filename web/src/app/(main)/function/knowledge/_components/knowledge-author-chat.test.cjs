@@ -72,6 +72,7 @@ const POLL_WAIT_MS = 1100;
 
 // 组件自身的可写状态：槽位下标 = knowledge-author-chat.tsx 里 hook 的声明顺序
 //   0=messages 1=running 2=text 3=sending 4=validating 5=hint 6=pollEpoch
+//   7=profiles 8=profileId 9=switching 10=stopping
 // refs[0] = cursorRef。
 const chatState = {
   slots: [],
@@ -92,6 +93,12 @@ const chatState = {
     // Transcript 的**默认** detail 取数（接在 task 上，不是会话上）。抽屉一旦没把
     // fetchDetail 传下去，Transcript 就会走这里——所以它必须可记录、可断言为空。
     activityDetail: () => Promise.resolve({ detail: "task-scoped detail" }),
+    // 模型选择与停止所需的四个端点。默认给一份可用的替身：用例要断言「没调」
+    // 的时候才把默认值换成 reject。
+    llmProfiles: () => Promise.resolve([]),
+    conversation: () => Promise.resolve({ id: 7, llm_profile_id: null }),
+    updateConversationProfile: () => Promise.resolve({ ok: true }),
+    stopConversation: () => Promise.resolve({ stopped: true }),
   },
 };
 
@@ -108,6 +115,11 @@ const records = {
   // detail 取数的两条通道：会话级（正确）与 task 级（Transcript 的默认回落，错误）。
   msgDetail: [],
   activityDetail: [],
+  // 模型选择与停止：调用序列（参数本身就是契约）。
+  profiles: [],
+  profileUpdates: [],
+  stops: [],
+  conversations: [],
 };
 
 // react 垫片必须在任何模块 require("react") 之前就位：esModuleInterop 编译出的
@@ -227,6 +239,22 @@ function installStubs() {
         records.activityDetail.push([seq, task]);
         return chatState.api.activityDetail(seq, task);
       },
+      llmProfiles: () => {
+        records.profiles.push(true);
+        return chatState.api.llmProfiles();
+      },
+      conversation: (id) => {
+        records.conversations.push(id);
+        return chatState.api.conversation(id);
+      },
+      updateConversationProfile: (id, profileId) => {
+        records.profileUpdates.push([id, profileId]);
+        return chatState.api.updateConversationProfile(id, profileId);
+      },
+      stopConversation: (id) => {
+        records.stops.push(id);
+        return chatState.api.stopConversation(id);
+      },
     },
   });
 }
@@ -236,6 +264,7 @@ const { KnowledgeAuthorChat } = load(path.join(__dirname, "knowledge-author-chat
 const { Transcript } = load(`${base}/src/components/transcript.tsx`);
 const { MentionTextarea } = load(`${base}/src/components/mention-textarea.tsx`);
 const { Button } = load(`${base}/src/components/ui/button.tsx`);
+const { NativeSelect, NativeSelectOption } = load(`${base}/src/components/ui/native-select.tsx`);
 
 const i18n = createAppI18n();
 async function useLanguage(language) {
@@ -333,6 +362,10 @@ function resetChat() {
   records.openChange = [];
   records.msgDetail = [];
   records.activityDetail = [];
+  records.profiles = [];
+  records.profileUpdates = [];
+  records.stops = [];
+  records.conversations = [];
   jsxLog.length = 0;
   jsxRecording = true;
 }
@@ -385,6 +418,19 @@ function textareaProps() {
   const element = lastOf(MentionTextarea);
   assert.ok(element, "the composer must be rendered");
   return element.props;
+}
+
+// 模型选择器（NativeSelect）的 props：值是字符串（option 的 value），空串=「默认配置」。
+function selectProps() {
+  const element = lastOf(NativeSelect);
+  assert.ok(element, "the model picker must be rendered");
+  return element.props;
+}
+
+function optionLabels() {
+  return jsxLog
+    .filter((element) => element.type === NativeSelectOption)
+    .map((element) => visible(String(element.props.children ?? "")));
 }
 
 // 抽屉标题：Sheet 替身把 SheetTitle 渲染成 `<h2 data-slot="sheet-title">`。
@@ -790,4 +836,141 @@ test("会话抽屉宽度取屏幕的 1/3，而不是固定窄抽屉", async () =
   const className = records.contents.at(-1).className ?? "";
   assert.ok(className.includes("sm:max-w-1/3"), `抽屉宽度必须是屏幕的 1/3，实际: ${className}`);
   assert.ok(!className.includes("sm:max-w-xl"), `旧的固定宽度必须已经去掉，实际: ${className}`);
+});
+
+// ───────────────────────── 模型选择 + 停止本次运行 ─────────────────────────
+//
+// 抽屉手里只有一个 conversation_id：没有列表可读，所以「这个会话现在用哪个模型」
+// 只能靠 GET /api/conversations/{id} 读回来（后端为此新加了端点）。下面两条钉住：
+//
+//   1. **现值必须读回来**。不读的话选择器只能猜「默认」，用户在对话页钉过的模型会被
+//      显示成默认，用户随手点一下「默认」就把别人的选择抹掉了。
+//   2. **切换必须写回**（PATCH /conversations/{id}/profile），且写回失败时**不许**改
+//      界面上的选择——那会造成「界面显示新模型、实际还在用旧模型」的错位。
+//
+// 停止：只有这一轮真的在跑（running=true）时才出现按钮；点击调用
+// POST /conversations/{id}/stop。
+
+// 一份可选的 LLM 配置列表。id 是**字符串**（真实 api 返回的就是字符串），
+// 其中 id=14 是 jev 评审配置——抽屉不该把它当成可切换的对话模型。
+function profileStub(extra = []) {
+  return [
+    { id: "12", name: "gpt-5", model: "gpt-5", format: "openai", is_default: false },
+    { id: "13", name: "claude", model: "claude-opus", format: "anthropic", is_default: false },
+    { id: "14", name: "judge", model: "judge-1", format: "jev", is_default: false },
+    ...extra,
+  ];
+}
+
+test("抽屉显示会话当前钉的模型，并能切换（写回 profile）", async () => {
+  await useLanguage("zh-CN");
+  try {
+    chatState.api.conversationMessages = () => Promise.resolve({ items: [], cursor: 0, running: false });
+    chatState.api.llmProfiles = () => Promise.resolve(profileStub());
+    chatState.api.conversation = () =>
+      Promise.resolve({ id: 7, agent_key: "auto", title: "t", llm_profile_id: 12, created_at: "", updated_at: "" });
+    await mountChat();
+
+    assert.deepEqual(records.conversations, [7], "the drawer reads the conversation state with the numeric id");
+    assert.equal(selectProps().value, "12", "the picker shows the profile the conversation is pinned to");
+    const labels = optionLabels();
+    assert.ok(
+      labels.some((label) => label.includes("gpt-5")),
+      `the pinned profile is listed, got: ${labels}`,
+    );
+    assert.ok(
+      !labels.some((label) => label.includes("judge")),
+      `jev profiles are not offered as choices, got: ${labels}`,
+    );
+
+    await selectProps().onChange({ target: { value: "13" } });
+    await sleep(5);
+    await pump();
+
+    assert.deepEqual(records.profileUpdates, [[7, 13]], "the switch is written back with the numeric profile id");
+    assert.equal(selectProps().value, "13", "the picker reflects the new profile");
+  } finally {
+    await useLanguage("zh-CN");
+  }
+});
+
+test("切换模型失败 ⇒ toast 报错，且选择器保持原值（不许界面与实际错位）", async () => {
+  await useLanguage("zh-CN");
+  try {
+    chatState.api.conversationMessages = () => Promise.resolve({ items: [], cursor: 0, running: false });
+    chatState.api.llmProfiles = () => Promise.resolve(profileStub());
+    chatState.api.conversation = () =>
+      Promise.resolve({ id: 7, agent_key: "auto", title: "t", llm_profile_id: 12, created_at: "", updated_at: "" });
+    chatState.api.updateConversationProfile = () => Promise.reject(new Error("profile is busy"));
+    await mountChat();
+
+    await selectProps().onChange({ target: { value: "13" } });
+    await sleep(5);
+    await pump();
+
+    assert.equal(records.toast.error.length, 1, "exactly one error toast");
+    assert.match(records.toast.error[0], /切换模型失败/, "uses the modelSwitchFailed key");
+    assert.match(records.toast.error[0], /profile is busy/, "carries the failure reason");
+    assert.equal(selectProps().value, "12", "the picker keeps the old profile after a failed switch");
+  } finally {
+    await useLanguage("zh-CN");
+  }
+});
+
+test("没有可选的 LLM 配置 ⇒ 不画选择器，但会话照常（能发消息）", async () => {
+  await useLanguage("zh-CN");
+  try {
+    chatState.api.conversationMessages = () => Promise.resolve({ items: [], cursor: 0, running: false });
+    chatState.api.llmProfiles = () => Promise.resolve([]);
+    chatState.api.conversation = () =>
+      Promise.resolve({ id: 7, agent_key: "auto", title: "t", llm_profile_id: null, created_at: "", updated_at: "" });
+    chatState.api.sendConversationMessage = () => Promise.resolve({ status: "queued" });
+    await mountChat();
+
+    assert.equal(lastOf(NativeSelect), undefined, "no picker without profiles");
+    assert.deepEqual(records.messages, [[7, 0]], "the session still polls");
+
+    textareaProps().onValueChange("still works");
+    await pump();
+    await click("发送");
+    assert.deepEqual(records.sent, [[7, "still works"]], "sending is unaffected by the missing picker");
+  } finally {
+    await useLanguage("zh-CN");
+  }
+});
+
+test("这一轮在跑 ⇒ 出现「停止本次运行」，点击即调用 stopConversation(会话 id)", async () => {
+  await useLanguage("zh-CN");
+  try {
+    chatState.api.conversationMessages = () => Promise.resolve({ items: [], cursor: 0, running: true });
+    chatState.api.llmProfiles = () => Promise.resolve(profileStub());
+    chatState.api.conversation = () =>
+      Promise.resolve({ id: 7, agent_key: "auto", title: "t", llm_profile_id: null, created_at: "", updated_at: "" });
+    chatState.api.stopConversation = () => Promise.resolve({ stopped: true });
+    await mountChat();
+
+    assert.ok(buttonWith("停止本次运行"), "the stop button appears while the run is live");
+
+    await click("停止本次运行");
+    assert.deepEqual(records.stops, [7], "the run of this very conversation is stopped");
+  } finally {
+    await useLanguage("zh-CN");
+  }
+});
+
+test("没有在跑 ⇒ 不出现「停止本次运行」", async () => {
+  await useLanguage("zh-CN");
+  try {
+    chatState.api.conversationMessages = () => Promise.resolve({ items: [], cursor: 0, running: false });
+    chatState.api.llmProfiles = () => Promise.resolve(profileStub());
+    chatState.api.conversation = () =>
+      Promise.resolve({ id: 7, agent_key: "auto", title: "t", llm_profile_id: null, created_at: "", updated_at: "" });
+    await mountChat();
+
+    const found = jsxLog.filter((element) => element.type === Button && element.props.children === "停止本次运行");
+    assert.equal(found.length, 0, "no stop button when nothing is running");
+    assert.deepEqual(records.stops, [], "and nothing was stopped");
+  } finally {
+    await useLanguage("zh-CN");
+  }
 });

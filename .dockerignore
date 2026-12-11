@@ -18,3 +18,14 @@ bench/.env
 bench/scheduler.py
 bench/entrypoint_v2.sh
 bench/seed_v2.sh
+**/__pycache__
+# 本地工具/代理缓存目录（不参与构建上下文，避免把几十 GB 传给 Docker）
+.agents
+.build-cache
+.tooling
+.review-task6
+.tmp
+.superpowers
+.sbsrc
+evidence
+screenshots
