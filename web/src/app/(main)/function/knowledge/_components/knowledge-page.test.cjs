@@ -634,16 +634,13 @@ test("disabled products are counted apart from failed ones and do not flag the c
   await i18n.changeLanguage("en");
   // 3 个产品里 1 个被停用、2 个正常加载：停用是**主动**关掉的，不是加载失败，
   // 所以产品卡不许标红（标红会被读成「这个包坏了」），提示里要单独说出来。
-  const html = render(
-    KnowledgeView,
-    {
-      overview: overviewFixture({ products_loaded: 2, products_total: 3, products_disabled: 1 }),
-      loading: false,
-      error: null,
-      onRetry: noop,
-      ...viewExtras,
-    },
-  );
+  const html = render(KnowledgeView, {
+    overview: overviewFixture({ products_loaded: 2, products_total: 3, products_disabled: 1 }),
+    loading: false,
+    error: null,
+    onRetry: noop,
+    ...viewExtras,
+  });
   const cards = statCards(html);
   assert.equal(cards[0].value, "2");
   assert.doesNotMatch(cards[0].valueClass, /text-rose-600/, cards[0].valueClass);
@@ -652,16 +649,13 @@ test("disabled products are counted apart from failed ones and do not flag the c
 
   // 真有加载失败时仍然标红：停用不许掩盖失败。
   const failed = statCards(
-    render(
-      KnowledgeView,
-      {
-        overview: overviewFixture({ products_loaded: 1, products_total: 3, products_disabled: 1 }),
-        loading: false,
-        error: null,
-        onRetry: noop,
-        ...viewExtras,
-      },
-    ),
+    render(KnowledgeView, {
+      overview: overviewFixture({ products_loaded: 1, products_total: 3, products_disabled: 1 }),
+      loading: false,
+      error: null,
+      onRetry: noop,
+      ...viewExtras,
+    }),
   );
   assert.match(failed[0].valueClass, /text-rose-600/, failed[0].valueClass);
   await i18n.changeLanguage("zh-CN");

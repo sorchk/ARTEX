@@ -12,6 +12,7 @@ import type {
   Agent,
   AgentDetail,
   AgentTrigger,
+  AnnualReport,
   ArchiveBatchItem,
   Asset,
   AssetInterceptRule,
@@ -87,7 +88,6 @@ import type {
   MCPTool,
   MissingSkill,
   ModelTokenStat,
-  AnnualReport,
   NotificationChannel,
   NotificationDelivery,
   NotificationFilter,
@@ -429,10 +429,7 @@ type RawKnowledgePacks = Omit<KnowledgePacks, "products"> & {
 // entry.cves / vuln.affected_versions 是「数据约定」（playbook 里省略键就会是 null）。
 type RawKnowledgeEntry = Omit<KnowledgeEntry, "cves"> & { cves: string[] | null };
 type RawKnowledgeVuln = Omit<KnowledgeVuln, "affected_versions"> & { affected_versions: string[] | null };
-type RawKnowledgePack = Omit<
-  KnowledgePack,
-  "entries" | "vulns" | "severity" | "overrides" | "issues" | "enabled"
-> & {
+type RawKnowledgePack = Omit<KnowledgePack, "entries" | "vulns" | "severity" | "overrides" | "issues" | "enabled"> & {
   /** 老服务端没有这个字段：缺省一律当启用（停用是显式动作，不能靠猜）。 */
   enabled?: boolean;
   entries: RawKnowledgeEntry[] | null;
@@ -644,7 +641,12 @@ export const api = {
     workerCount?: number;
     interceptRules?: AssetInterceptRuleInput[];
     schedule?: ScheduleInput;
-    proxyRoute?: { mode: "inherit" | "direct" | "pool" | "proxy"; proxy_pool_id?: string; proxy_url?: string; note?: string };
+    proxyRoute?: {
+      mode: "inherit" | "direct" | "pool" | "proxy";
+      proxy_pool_id?: string;
+      proxy_url?: string;
+      note?: string;
+    };
   }) =>
     post<Task>("/tasks", {
       name: input.name ?? "",

@@ -201,9 +201,7 @@ export function KnowledgeView({
                     })
               }
               // 只有「该加载却没加载」才是告警；停用的产品不算。
-              tone={
-                overview.products_loaded < overview.products_total - disabledCount ? "red" : undefined
-              }
+              tone={overview.products_loaded < overview.products_total - disabledCount ? "red" : undefined}
             />
             <StatTile label={translate("knowledge.stats.entries")} value={String(overview.entries)} />
             <StatTile label={translate("knowledge.stats.capabilities")} value={String(overview.capabilities)} />

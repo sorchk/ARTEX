@@ -169,7 +169,9 @@ export function PackTable({
                             ))}
                           </ul>
                           {hidden > 0 ? (
-                            <span className="text-xs">{translate("knowledge.packs.moreIssues", { count: hidden })}</span>
+                            <span className="text-xs">
+                              {translate("knowledge.packs.moreIssues", { count: hidden })}
+                            </span>
                           ) : null}
                         </>
                       )}

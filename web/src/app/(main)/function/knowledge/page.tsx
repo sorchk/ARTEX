@@ -173,7 +173,8 @@ export default function KnowledgePage() {
           // 失败只 toast：状态没切成功，页面上的内容仍是上一次的真相，不动它。
           onToggleEnabled={(product, enabled) => {
             setTogglingProduct(product);
-            api.knowledgeSetPackEnabled(product, enabled)
+            api
+              .knowledgeSetPackEnabled(product, enabled)
               .then(() => {
                 void load();
               })

@@ -362,27 +362,23 @@ test("every known knowledge failure rule is matched by status and message", () =
 
 test("the pack status endpoint is a PUT with the target state and normalises the reply", async () => {
   const calls = [];
-  const api = runApi(
-    false,
-    {},
-    async (url, init) => {
-      calls.push({ url, method: init?.method, body: init?.body });
-      return {
-        ok: true,
-        status: 200,
-        // 服务端对停用的产品返回空集合（Go 的 nil slice ⇒ null）。
-        json: async () => ({
-          product: "bladex",
-          enabled: false,
-          entries: null,
-          vulns: null,
-          severity: null,
-          overrides: null,
-          issues: null,
-        }),
-      };
-    },
-  ).api;
+  const api = runApi(false, {}, async (url, init) => {
+    calls.push({ url, method: init?.method, body: init?.body });
+    return {
+      ok: true,
+      status: 200,
+      // 服务端对停用的产品返回空集合（Go 的 nil slice ⇒ null）。
+      json: async () => ({
+        product: "bladex",
+        enabled: false,
+        entries: null,
+        vulns: null,
+        severity: null,
+        overrides: null,
+        issues: null,
+      }),
+    };
+  }).api;
 
   const result = await api.knowledgeSetPackEnabled("bladex", false);
 

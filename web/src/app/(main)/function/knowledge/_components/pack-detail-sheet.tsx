@@ -2,7 +2,7 @@
 
 import * as React from "react";
 
-import { Alert, AlertTitle } from "@/components/ui/alert";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -130,8 +130,17 @@ function AlertFailed({ err }: { err: unknown }) {
 
 function PackDetailBody({ pack, overview }: { pack: KnowledgePack; overview: KnowledgeOverview | null }) {
   const { t: translate } = useLiveTranslation();
+  // 停用的包不加载：抽屉里全是 0 与空列表。不说一声，用户会把「停用」读成
+  // 「这个产品本来就没有利用面」——两句都在描述「没有数据」，一句真一句假。
+  const disabled = pack.enabled === false;
   return (
     <div className="grid gap-3">
+      {disabled ? (
+        <Alert>
+          <AlertTitle>{translate("knowledge.packs.disabled")}</AlertTitle>
+          <AlertDescription>{translate("knowledge.detail.disabledHint")}</AlertDescription>
+        </Alert>
+      ) : null}
       <div className="grid grid-cols-2 gap-2">
         <div className="rounded-lg border p-2">
           <p className="text-muted-foreground text-xs">{translate("knowledge.detail.entries")}</p>

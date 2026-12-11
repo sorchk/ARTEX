@@ -82,10 +82,7 @@ export const knowledgeMessages = {
   ],
   "knowledge.packs.enable": ["启用", "Enable"],
   "knowledge.packs.disable": ["停用", "Disable"],
-  "knowledge.packs.statusFailed": [
-    "切换知识包状态失败：{{message}}",
-    "Could not change the pack status: {{message}}",
-  ],
+  "knowledge.packs.statusFailed": ["切换知识包状态失败：{{message}}", "Could not change the pack status: {{message}}"],
   // N6（Task 2 复审遗留）：products_loaded === 0 且 products_total > 0 时，若继续画
   // SeverityBar，它只会打出「暂时没有利用面」——而真相是「产品都加载失败了」。
   // 两句都在描述「没有数据」，但一句是真话、一句是假话，所以这个状态必须单独说。
@@ -108,6 +105,12 @@ export const knowledgeMessages = {
   "knowledge.detail.overriddenBy_other": ["被 {{count}} 个产品覆盖", "Overridden by {{count}} products"],
   "knowledge.detail.vulnsEmpty": ["还没有 CVE 快照。", "No CVE snapshots yet."],
   "knowledge.detail.entriesEmpty": ["这个产品还没有利用面。", "This product has no exploit surfaces yet."],
+  // 停用的产品在抽屉里全是 0 与空列表：不说明一句，用户会把「停用」读成
+  // 「这个产品本来就没有利用面」。
+  "knowledge.detail.disabledHint": [
+    "该产品知识包已停用：不加载、不参与匹配与计数，下面的数字都是 0。",
+    "This product pack is disabled: not loaded, not matched, not counted — the numbers below are all 0.",
+  ],
   // 表格列头：CVE 快照表的 summary / affected_versions 两列在既有键表里没有对应文案
   // （knowledge.packs.column.* 只覆盖 product/entries/vulns/severity/overrides/status/
   // actions），硬编码中文会被 i18n 守门挡住，所以单独登记。

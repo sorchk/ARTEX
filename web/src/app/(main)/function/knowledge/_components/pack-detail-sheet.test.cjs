@@ -625,6 +625,22 @@ test("every tab trigger is paired with a pane of the same value and entries is t
 // 抽屉宽度：知识包详情一屏要同时放下利用面列表、CVE 表与覆盖能力表，固定窄宽
 // （sm:max-w-xl / 36rem）会把表头挤断。这里钉的是「宽度上限」这个 class——
 // 写回固定像素宽度时这条立刻红。
+test("a disabled product says so in the drawer instead of looking like an empty pack", async () => {
+  await pinned("en", async () => {
+    // 停用的产品不加载：抽屉里会是 0 条利用面、0 个 CVE。不说一声，用户会把
+    // 「停用」读成「这个产品本来就没有利用面」——两句都在描述「没有数据」，
+    // 一句真一句假。
+    const html = await mountSheet("widget", {
+      pack: () => Promise.resolve(packFixture({ enabled: false, entries: [], vulns: [] })),
+    });
+    const text = visible(html);
+    assert.match(text, /Disabled/, text);
+    assert.match(text, /not loaded/, text);
+    // 提示必须在数字**之前**：先说状态，再列（空）内容。
+    assert.ok(text.indexOf("Disabled") < text.indexOf("Surfaces 0"), text);
+  });
+});
+
 test("the drawer takes a third of the screen instead of a fixed narrow width", async () => {
   await pinned("en", async () => {
     await mountSheet("widget");
