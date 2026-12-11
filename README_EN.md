@@ -140,6 +140,8 @@ docker compose up -d          # Starts postgres + docker-socket-proxy + artex + 
 All images support `linux/amd64` and `linux/arm64`: `ruoji6/artex:<tag>` + `ruoji6/artex-gateway:<tag>` + `ruoji6/artex-sandbox:<tag>` (default `latest`).
 
 > **Derived image (built locally)**: the `artex` service no longer runs the published image directly — `Dockerfile.artex-deps` layers `python3` / `python3-yaml` on top of it, which are the runtime dependencies of the vuln knowledge-pack validator `<PACK_ROOT>/validate.py` (published images older than a5eaf83 ship no python3, so draft validation fails with "validator runtime unavailable: python3 not found"). The derived image uses the local tag `artex-deps:<tag>` (name controlled by `ARTEX_DERIVED_IMAGE` in `.env`) and is **never pulled from a registry**; the base image is still `ARTEX_IMAGE` / `ARTEX_TAG` and is pulled as usual. The first `docker compose up -d` builds it automatically; run `docker compose build artex` to rebuild after the base image changes.
+>
+> If `.env` is not filled in yet, `docker compose build artex` aborts during **interpolation** (compose validates the required variables of the whole file: `POSTGRES_PASSWORD` / `ARTEX_DOCKER_PROXY_TOKEN` / `ARTEX_HOST_DATA_DIR`), even though building the derived image needs none of them — use the `.env`-independent script instead: `./scripts/build-derived-image.sh` (also accepts `BASE_IMAGE=... OUT_IMAGE=...` overrides).
 
 
 #### Memory & Process Protection

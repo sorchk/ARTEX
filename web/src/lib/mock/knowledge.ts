@@ -399,14 +399,21 @@ export function createMockKnowledge() {
   // 免得将来某条路径改到导出数据。草稿有状态（新建/校验/采纳/丢弃都会改它），
   // 同样拷一份。
   const packs = structuredClone(seedPacks);
+  // 原始副本：停用会把条目清空（与服务端「不加载」同形），恢复启用要拿它还原。
+  const source = structuredClone(seedPacks);
   const drafts: KnowledgeDraft[] = structuredClone(seedDrafts);
+
+  // 启用 / 停用的口径与线上一致：停用的包不加载（条目、严重度、覆盖都是空），
+  // 但**仍在列表里**（否则停用之后就再也点不回来）。
+  const enabledPacks = () => packs.filter((row) => row.enabled !== false);
+  const disabledCount = () => packs.filter((row) => row.enabled === false).length;
 
   const overview = (): KnowledgeOverview => ({
     layout: "layered",
-    products_loaded: packs.length,
+    products_loaded: enabledPacks().length,
     products_total: packs.length,
-    products_disabled: 0,
-    entries: sumEntries(packs),
+    products_disabled: disabledCount(),
+    entries: sumEntries(enabledPacks()),
     // 能力 / 信号 / 技术指纹的**来源**（曾经这条注释写反了，见终审 M7）：
     //   - capabilities 来自 knowledge/vuln/capabilities.yaml 的 `capabilities:` 条目，
     //   - signals 来自 knowledge/vuln/signals.yaml 的 `caps:` 条目，
@@ -418,11 +425,11 @@ export function createMockKnowledge() {
     // 的假数）；api-knowledge.test.cjs 直读那两个真实文件做外部锚点，任一侧漂移都会红。
     capabilities: CAPABILITY_COUNT,
     signals: SIGNAL_COUNT,
-    vulns: sumVulns(packs),
+    vulns: sumVulns(enabledPacks()),
     techs: TECH_COUNT,
     // overview 的 severity 与 entries 同源（都按 entries 的 severity_hint 数），
     // 所以 sum(severity) === entries 恒成立——与后端 knowledgeSeverityCounts 一致。
-    severity: severityCounts(packs.flatMap((pack) => pack.entries)),
+    severity: severityCounts(enabledPacks().flatMap((pack) => pack.entries)),
     // 人工覆盖例子：key 是**基线能力 id**、value 是覆盖它的**产品名**（可为空数组，
     // 但绝不 null）。与 pack.overrides 同源，故「被 N 个产品覆盖」不会是假陈述。
     overridden: overriddenMap(),
@@ -527,7 +534,11 @@ export function createMockKnowledge() {
     }
 
     if (path === "/knowledge/packs" && method === "GET") {
-      const payload: KnowledgePacks = { loaded: packs.length, total: packs.length, products: packs };
+      const payload: KnowledgePacks = {
+        loaded: enabledPacks().length,
+        total: packs.length,
+        products: packs,
+      };
       return structuredClone(payload);
     }
 
@@ -535,6 +546,36 @@ export function createMockKnowledge() {
       const product = decodeURIComponent(path.slice("/knowledge/packs/".length));
       const pack = packs.find((row) => row.product === product);
       if (!pack) throw new Error(`知识包 ${product} 不存在`);
+      return structuredClone(pack);
+    }
+
+    // 启用 / 停用：服务端只认这一个端点（status.yaml 不在文件读写白名单里）。
+    const statusSeg = path.split("/").filter(Boolean); // ["knowledge","packs","<product>","status"]
+    if (
+      statusSeg[0] === "knowledge" &&
+      statusSeg[1] === "packs" &&
+      statusSeg.length === 4 &&
+      statusSeg[3] === "status" &&
+      method === "PUT"
+    ) {
+      const product = decodeURIComponent(statusSeg[2]);
+      const pack = packs.find((row) => row.product === product);
+      if (!pack) throw new Error(`知识包 ${product} 不存在`);
+      const original = source.find((row) => row.product === product);
+      const enabled = body.enabled === true;
+      if (enabled && original) {
+        pack.entries = structuredClone(original.entries);
+        pack.vulns = structuredClone(original.vulns);
+        pack.severity = structuredClone(original.severity);
+        pack.overrides = structuredClone(original.overrides);
+      } else if (!enabled) {
+        // 停用 = 不加载：条目与计数清空（与服务端同一形状）。
+        pack.entries = [];
+        pack.vulns = [];
+        pack.severity = {};
+        pack.overrides = [];
+      }
+      pack.enabled = enabled;
       return structuredClone(pack);
     }
 

@@ -998,14 +998,24 @@ docker_target_platform(){
 # 这类镜像（当前只有 artex 的 Dockerfile.artex-deps）只在本机构建，仓库里没有该 tag，
 # 既不能拉取，也不能被 docker compose up 自动刷新 —— 部署流程里必须显式构建。
 compose_derived_services(){
-  local compose_file="${1:-$COMPOSE_FILE}"
+  local compose_file="${1:-$COMPOSE_FILE}" svcs=""
   [ -f "$compose_file" ] || return 0
-  docker compose -f "$compose_file" config 2>/dev/null | awk '
+  svcs="$(docker compose -f "$compose_file" config 2>/dev/null | awk '
     /^services:[[:space:]]*$/ { in_svc = 1; next }
     in_svc && /^[^[:space:]]/ { in_svc = 0; next }
     in_svc && /^  [A-Za-z0-9_.-]+:[[:space:]]*$/ { svc = $1; sub(/:$/, "", svc); next }
     in_svc && svc != "" && /^        BASE_IMAGE:[[:space:]]*/ { print svc; svc = "" }
-  ' | awk 'NF && !seen[$0]++'
+  ' | awk 'NF && !seen[$0]++')"
+  if [ -z "$svcs" ]; then
+    # `compose config` 失败多半是 .env 必填变量没补全（插值阶段就挂了），
+    # 而构建派生镜像本身不需要那些变量 —— 退回到静态识别：compose 文件里
+    # 引用 Dockerfile.artex-deps 的服务就是本地派生镜像服务。
+    svcs="$(awk '
+      /^  [A-Za-z0-9_.-]+:[[:space:]]*$/ { svc = $1; sub(/:$/, "", svc); next }
+      /dockerfile:[[:space:]]*Dockerfile\.artex-deps/ { if (svc != "") print svc }
+    ' "$compose_file" | awk 'NF && !seen[$0]++')"
+  fi
+  printf '%s\n' "$svcs" | awk 'NF && !seen[$0]++'
 }
 
 # 列出需要从仓库拉取的镜像（compose 视角）：
@@ -1043,7 +1053,18 @@ build_derived_images(){
   svcs="$(compose_derived_services "$compose_file")"
   [ -n "$svcs" ] || return 0
   info_l "构建本地派生镜像（${svcs}）…" "Building locally derived image(s) (${svcs})..."
-  docker compose -f "$compose_file" build $svcs
+  if docker compose -f "$compose_file" build $svcs; then
+    return 0
+  fi
+  # compose build 失败最常见的原因是 .env 的必填变量没补全（插值阶段就挂），
+  # 而构建派生镜像本身不需要那些变量 —— 退回到不依赖 compose 插值的构建脚本。
+  if [ -x ./scripts/build-derived-image.sh ]; then
+    warn_l "compose build 失败，改用 scripts/build-derived-image.sh（不依赖 .env 插值）" \
+           "compose build failed; falling back to scripts/build-derived-image.sh (no .env interpolation)"
+    ./scripts/build-derived-image.sh
+    return $?
+  fi
+  return 1
 }
 
 # 列出本次部署涉及的全部镜像（compose 服务镜像 + 沙箱镜像），保持顺序去重。

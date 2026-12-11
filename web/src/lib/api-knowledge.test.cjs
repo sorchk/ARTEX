@@ -360,6 +360,78 @@ test("every known knowledge failure rule is matched by status and message", () =
 // 所以**所有会改状态的用例都在自建草稿上做**，种子草稿（一条 validated、一条
 // editing）只读。这样随机打乱顺序也不会让「两种徽章都在」的断言失真。
 
+test("the pack status endpoint is a PUT with the target state and normalises the reply", async () => {
+  const calls = [];
+  const api = runApi(
+    false,
+    {},
+    async (url, init) => {
+      calls.push({ url, method: init?.method, body: init?.body });
+      return {
+        ok: true,
+        status: 200,
+        // 服务端对停用的产品返回空集合（Go 的 nil slice ⇒ null）。
+        json: async () => ({
+          product: "bladex",
+          enabled: false,
+          entries: null,
+          vulns: null,
+          severity: null,
+          overrides: null,
+          issues: null,
+        }),
+      };
+    },
+  ).api;
+
+  const result = await api.knowledgeSetPackEnabled("bladex", false);
+
+  // 路径 / 方法 / 请求体三样都要对：写错方法会让服务端 405，写错路径会静默失败。
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, "PUT");
+  assert.match(calls[0].url, /\/api\/knowledge\/packs\/bladex\/status$/);
+  assert.deepEqual(JSON.parse(calls[0].body), { enabled: false });
+
+  // 归一化：enabled 原样带回来，集合字段不许是 null（页面会崩）。
+  assert.equal(result.enabled, false);
+  assert.deepEqual(hostArray(result.entries), []);
+  assert.deepEqual(hostArray(result.vulns), []);
+  assert.deepEqual(hostArray(result.overrides), []);
+  assert.deepEqual(hostArray(result.issues), []);
+  assert.deepEqual(hostObject(result.severity), {});
+});
+
+test("demo knowledge packs can be disabled and enabled again", async () => {
+  const api = client(true);
+  const before = await api.knowledgePacks();
+  const target = hostArray(before.products)[0];
+  const product = target.product;
+
+  // 停用：条目清空（与线上一致：不加载），但**仍在列表里**（否则点不回来）。
+  const disabled = await api.knowledgeSetPackEnabled(product, false);
+  assert.equal(disabled.enabled, false);
+  assert.deepEqual(hostArray(disabled.entries), []);
+
+  const afterDisable = hostArray((await api.knowledgePacks()).products);
+  const listed = afterDisable.find((pack) => pack.product === product);
+  assert.ok(listed, "停用的产品必须仍在列表里");
+  assert.equal(listed.enabled, false);
+  assert.deepEqual(hostArray(listed.entries), []);
+
+  // 概览：loaded 少一个、disabled 多一个。
+  const overview = await api.knowledgeOverview();
+  assert.equal(overview.products_disabled, 1);
+  assert.equal(overview.products_loaded, before.loaded - 1);
+
+  // 恢复启用：内容回来。
+  const enabled = await api.knowledgeSetPackEnabled(product, true);
+  assert.equal(enabled.enabled, true);
+  assert.ok(hostArray(enabled.entries).length > 0, "恢复启用后条目必须回来");
+  const overview2 = await api.knowledgeOverview();
+  assert.equal(overview2.products_disabled, 0);
+  assert.equal(overview2.products_loaded, before.loaded);
+});
+
 test("demo knowledge overview loads products and both metric windows", async () => {
   const api = client(true);
   const overview = await api.knowledgeOverview();
