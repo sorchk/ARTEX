@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1598,5 +1599,210 @@ func TestValidatorRuntimeIssueIsEmptyWhenPythonPresent(t *testing.T) {
 	}
 	if issue := validatorRuntimeIssue(); issue != "" {
 		t.Fatalf("validatorRuntimeIssue = %q, want empty when python3 exists", issue)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 校验器与知识包的版本错位（2026-12-11 线上故障的直接原因）。
+//
+// 线上现象：草稿点「校验」⇒ 报告里是
+//
+//	校验器用法/环境错误（退出码 2）：… usage: validate.py [-h] [--dir DIR] [--strict] ;
+//	validate.py: error: unrecognized arguments: --base /tmp/artex-knowledge-stage-xxx
+//
+// 根因：服务端固定传 --base（分层校验口径），而**运行实例里的** validate.py
+// 还是 2026-12-08 之前的旧版（只认 --dir/--strict）。二进制会被 selfupdate 换
+// 新，知识包里的 validate.py 是数据、不会被换 ⇒ 两层版本错位。
+//
+// 更危险的是：旧校验器**去掉 --base 就能跑**，而它对着分层暂存包看不到本次
+// 草稿 ⇒「零产品零错误」地假通过。所以正确口径是：**能力对不上就明确报错，
+// 绝不放行**。
+// ---------------------------------------------------------------------------
+
+// 旧版校验器：只有 --dir/--strict，不认识 --base（2026-12-08 之前的形态）。
+const fakeValidatorLegacyScript = `#!/usr/bin/env python3
+import argparse, sys
+ap = argparse.ArgumentParser(description="旧版校验器")
+ap.add_argument("--dir", default="knowledge/vuln")
+ap.add_argument("--strict", action="store_true")
+args = ap.parse_args()
+sys.stdout.write("WARN  legacy/playbook.yaml: 一点小提示\n")
+sys.exit(0)
+`
+
+// 新版校验器：认识 --base（2026-12-08 起的形态）。
+const fakeValidatorLayeredScript = `#!/usr/bin/env python3
+import argparse, os, sys
+ap = argparse.ArgumentParser(description="分层校验器")
+ap.add_argument("--dir", default="knowledge/vuln")
+ap.add_argument("--base", default=None)
+ap.add_argument("--layout", choices=["auto", "legacy", "layered"], default="auto")
+ap.add_argument("--strict", action="store_true")
+args = ap.parse_args()
+root = args.dir
+if os.path.isdir(root):
+    for name in sorted(os.listdir(root)):
+        p = os.path.join(root, name)
+        if os.path.isdir(p) and os.path.exists(os.path.join(p, "playbook.yaml")):
+            sys.stdout.write("WARN  %s/playbook.yaml: 一点小提示\n" % name)
+sys.exit(0)
+`
+
+// TestValidatorCapabilityProbeDetectsLayeredSupport 守住探测本身：
+// 旧版脚本被判成「可判定但不支持分层」，新版被判成「支持分层」。
+func TestValidatorCapabilityProbeDetectsLayeredSupport(t *testing.T) {
+	dir := t.TempDir()
+
+	legacy := writeFakeValidator(t, dir, fakeValidatorLegacyScript)
+	cap := validatorCapabilityFor(legacy)
+	if !cap.conclusive {
+		t.Fatalf("legacy probe not conclusive: %+v", cap)
+	}
+	if cap.layered {
+		t.Fatalf("legacy probe says layered=true, want false (%+v)", cap)
+	}
+	if !slices.Contains(cap.args, "--dir") {
+		t.Fatalf("args = %v, want it to carry the declared flags", cap.args)
+	}
+
+	layered := writeFakeValidator(t, filepath.Join(dir, "new"), fakeValidatorLayeredScript)
+	cap = validatorCapabilityFor(layered)
+	if !cap.conclusive {
+		t.Fatalf("layered probe not conclusive: %+v", cap)
+	}
+	if !cap.layered {
+		t.Fatalf("layered probe says layered=false, want true (%+v)", cap)
+	}
+}
+
+// TestValidatorCapabilityProbeIgnoresUnhelpfulValidator 守住「探针不误伤」：
+// 脚本里没有 argparse 声明（老式脚本、或者压根不是 argparse）时，探测结论必须
+// **不可信**（conclusive=false）——不能凭猜就断言它不支持分层。
+func TestValidatorCapabilityProbeIgnoresUnhelpfulValidator(t *testing.T) {
+	dir := t.TempDir()
+	script := `#!/usr/bin/env python3
+import sys
+sys.stdout.write("这不是 argparse 脚本\n")
+sys.exit(0)
+`
+	p := writeFakeValidator(t, dir, script)
+	cap := validatorCapabilityFor(p)
+	if cap.conclusive {
+		t.Fatalf("probe must not be conclusive for a non-argparse validator: %+v", cap)
+	}
+	if issue := validatorCapabilityIssue(p); issue != "" {
+		t.Fatalf("validatorCapabilityIssue = %q, want empty (probe was inconclusive)", issue)
+	}
+}
+
+// TestValidatorCapabilityProbeDoesNotExecuteTheValidator 守住「探测不执行脚本」：
+// 校验器是包里的第三方内容，服务端不该为了「看一眼参数」去跑它；而且仓库的
+// 测试假校验器有的会 sleep/fork，跑一次 --help 会把「超时/杀进程组」那条路的
+// 语义搅乱。
+func TestValidatorCapabilityProbeDoesNotExecuteTheValidator(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "executed.marker")
+	script := "#!/usr/bin/env python3\nimport sys, os\n" +
+		"open(" + strconv.Quote(marker) + ", " + strconv.Quote("w") + ").close()\n" +
+		"sys.exit(0)\n"
+	p := writeFakeValidator(t, dir, script)
+	validatorCapabilityFor(p)
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatalf("probe executed the validator script (marker created) — it must only read the source")
+	}
+}
+
+// TestValidatorCapabilityIssueNamesTheStaleValidator 守住「版本错位 ⇒ 给出可照做
+// 的提示」：提示必须点名校验器路径、说出「旧」，并给出修法（更新哪个文件）。
+func TestValidatorCapabilityIssueNamesTheStaleValidator(t *testing.T) {
+	dir := t.TempDir()
+	p := writeFakeValidator(t, dir, fakeValidatorLegacyScript)
+	issue := validatorCapabilityIssue(p)
+	if issue == "" {
+		t.Fatalf("validatorCapabilityIssue = %q, want an issue for a legacy validator", issue)
+	}
+	for _, want := range []string{p, "过旧", "--base", "knowledge/vuln/validate.py"} {
+		if !strings.Contains(issue, want) {
+			t.Fatalf("issue = %q, want it to mention %q", issue, want)
+		}
+	}
+}
+
+// TestValidateDraftRejectsStaleValidator 守住「旧校验器 ⇒ 明确报错，且**不**
+// 假通过」：接口必须返回 503 + 说清原因，绝不能返回 200/ok=true。
+//
+// 这是本次线上故障的核心防线：旧校验器去掉 --base 就能跑，对着分层暂存包
+// 会「零产品零错误」⇒ 报告说通过，实际根本没校验本次草稿。
+func TestValidateDraftRejectsStaleValidator(t *testing.T) {
+	h, tok, packRoot, _ := validateTestEnv(t)
+	writeFakeValidator(t, packRoot, fakeValidatorLegacyScript)
+
+	id, draftDir := createDraftViaHTTP(t, h, tok, "vstale")
+	writeDraftPlaybook(t, draftDir, "vstale")
+
+	code, body := draftDo(t, h, tok, "POST", "/api/knowledge/drafts/"+id+"/validate", nil)
+	if code != 503 {
+		t.Fatalf("validate: status = %d, want 503 (body %s)", code, body)
+	}
+	if !strings.Contains(string(body), "过旧") {
+		t.Fatalf("body = %s, want it to explain the validator is too old", body)
+	}
+	// 草稿行**不能**被置成 validated：没校验过就不许有「通过」的报告。
+	stored := findDraftByID(t, h, tok, id)
+	if stored.Status == "validated" {
+		t.Fatalf("draft status = %q, want not validated (the stale validator never checked it)", stored.Status)
+	}
+}
+
+// TestValidateDraftRunsWithLayeredValidator 守住「能力对得上 ⇒ 正常校验」：
+// 新版校验器（含 --base）必须照常跑完并按产品过滤 warning。
+func TestValidateDraftRunsWithLayeredValidator(t *testing.T) {
+	h, tok, packRoot, _ := validateTestEnv(t)
+	writeFakeValidator(t, packRoot, fakeValidatorLayeredScript)
+
+	id, draftDir := createDraftViaHTTP(t, h, tok, "vlayered")
+	writeDraftPlaybook(t, draftDir, "vlayered")
+
+	code, body := draftDo(t, h, tok, "POST", "/api/knowledge/drafts/"+id+"/validate", nil)
+	if code != 200 {
+		t.Fatalf("validate: status = %d, want 200 (body %s)", code, body)
+	}
+	var res validationResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		t.Fatalf("decode validation result: %v (body %s)", err, body)
+	}
+	if !res.OK {
+		t.Fatalf("ok = false, want true (body %s)", body)
+	}
+	if !strings.Contains(res.Output+strings.Join(res.Warnings, "\n"), "vlayered") {
+		t.Fatalf("report = %+v, want the product's warning to survive filtering", res)
+	}
+}
+
+// TestArgparseUnknownArgsPicksTheOffendingFlag 守住「argparse 报错 ⇒ 点名参数」：
+// 用户看到的错误必须说清是哪个参数不被认识，而不是一段天书。
+func TestArgparseUnknownArgsPicksTheOffendingFlag(t *testing.T) {
+	out := "usage: validate.py [-h] [--dir DIR] [--strict]\n" +
+		"validate.py: error: unrecognized arguments: --base /tmp/artex-knowledge-stage-123\n"
+	got := argparseUnknownArgs(out)
+	if len(got) != 1 || got[0] != "--base" {
+		t.Fatalf("argparseUnknownArgs = %v, want [--base]", got)
+	}
+	if argparseUnknownArgs("完全不是 argparse 的输出") != nil {
+		t.Fatalf("argparseUnknownArgs must return nil for unrelated output")
+	}
+}
+
+// TestExplainValidationFailureNamesUnknownArgument 守住「失败原因要可照做」：
+// 退出码 2 且校验器说「不认识 --base」时，原因里必须点名 --base。
+func TestExplainValidationFailureNamesUnknownArgument(t *testing.T) {
+	res := validationResult{
+		ExitCode: validatorUsageExitCode,
+		Output: "usage: validate.py [-h] [--dir DIR] [--strict]\n" +
+			"validate.py: error: unrecognized arguments: --base /tmp/x\n",
+	}
+	reason := explainValidationFailure(res, "")
+	if !strings.Contains(reason, "--base") {
+		t.Fatalf("reason = %q, want it to name the offending argument", reason)
 	}
 }

@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -58,6 +60,32 @@ const (
 	// validatorRuntimeHealthyTTL 是「服务端跑得起校验器」这个预检结论的缓存时长。
 	validatorRuntimeHealthyTTL = time.Minute
 )
+
+// validatorCapability 是「校验器脚本支持哪些命令行参数」的探测结论。
+//
+// 为什么要有它：服务端与校验器分处两层，**版本会错位**——服务端二进制会被
+// 自更新换新（selfupdate 只换可执行文件），而知识包里的 validate.py 是**数据**，
+// 不会被换。于是新服务端（认识 --base/--layout）可能对上旧校验器（只认识
+// --dir/--strict），argparse 直接 exit 2，界面上只剩一句「用法/环境错误」。
+//
+// 探测结论有三种，不能混为一谈：
+//
+//   - conclusive=false：探测本身不可信（脚本里没有 argparse 声明，或读不到）。
+//     此时**按老办法跑**，让运行期错误自己说话——不能因为一个探针失败就把校验
+//     功能整体打死。
+//   - conclusive=true 且 layered=false：脚本确实有 argparse 声明，但里面没有
+//     --base ⇒ 它**不认识**分层校验参数。此时**拒绝校验**：旧校验器对着分层
+//     暂存包会去读根层的 playbooks/、vulns/，根本看不到本次草稿的
+//     <product>/playbook.yaml ⇒ 「零产品零错误」的假通过比报错更危险。
+//   - conclusive=true 且 layered=true：脚本认识分层校验参数，可以正常跑。
+type validatorCapability struct {
+	// conclusive 为真表示探测拿到了可信的结论（脚本里确实有 argparse 声明）。
+	conclusive bool
+	// layered 为真表示校验器认识 --base/--layout（能按分层布局校验）。
+	layered bool
+	// args 是探测到的参数名列表（给人看的，失败时为空）。
+	args []string
+}
 
 // adoptableFileNames 是采纳时允许从草稿目录拷进产品目录的文件白名单。
 // 与知识包作者工具 knowledge_draft_write 保持一致；出现白名单之外的文件名 ⇒
@@ -132,6 +160,150 @@ func validatorPythonBin() string {
 		return "python3"
 	}
 	return "/usr/bin/python3"
+}
+
+// validatorCapabilityProbe 缓存「校验器脚本支持哪些参数」的探测结论。
+//
+// 缓存键含路径 + 大小 + 修改时间：包里的 validate.py 被换掉（更新知识包）后，
+// 结论必须跟着失效，否则「换新校验器就好了」这条最直接的修法会被缓存挡住。
+var validatorCapabilityProbe struct {
+	mu      sync.Mutex
+	path    string
+	size    int64
+	modTime time.Time
+	result  validatorCapability
+	valid   bool
+}
+
+// validatorCapabilityFor 探测校验器脚本的命令行契约（缓存）。
+//
+// 探测手段是**静态读脚本源码**：找出 argparse 的 `add_argument("…")` 声明，
+// 看里面有没有 "--base"。于是「脚本认不认识 --base」变成一次文本判定。
+//
+// 为什么用静态探测而不是跑一次 `--help`：
+//
+//  1. **不执行**包里的脚本。校验器是数据（agent 可写目录之外的包，但仍是
+//     第三方内容），服务端没必要为了「看一眼用法」去执行它；而且校验器可能有
+//     副作用（跑一次就睡 5 秒、fork 孙进程——仓库自己的测试假校验器就是
+//     这样的），跑一次 --help 会把「超时/杀进程组」那条路的语义搅乱。
+//  2. 静态读不依赖脚本「配合」：脚本不支持 --help、或者压根不是 argparse
+//     脚本时，结论就是**不可信**（conclusive=false），调用方按老办法跑——
+//     **不能**因为一个探针失败就把校验功能整体打死。
+//
+// 判定口径：
+//   - 找到 add_argument 声明且里面有 "--base" ⇒ 支持分层校验（layered=true）。
+//   - 找到 add_argument 声明但**没有** "--base" ⇒ 旧版（conclusive=true,
+//     layered=false）⇒ 明确拒绝（见 validatorCapabilityIssue）。
+//   - 一条 add_argument 声明都找不到 ⇒ 不可信（conclusive=false）⇒ 不拦，
+//     交给运行期的 argparse 报错兜底。
+func validatorCapabilityFor(validator string) validatorCapability {
+	info, err := os.Stat(validator)
+	if err != nil {
+		return validatorCapability{}
+	}
+	validatorCapabilityProbe.mu.Lock()
+	defer validatorCapabilityProbe.mu.Unlock()
+	if validatorCapabilityProbe.valid &&
+		validatorCapabilityProbe.path == validator &&
+		validatorCapabilityProbe.size == info.Size() &&
+		validatorCapabilityProbe.modTime.Equal(info.ModTime()) {
+		return validatorCapabilityProbe.result
+	}
+	result := probeValidatorCapability(validator)
+	validatorCapabilityProbe.path = validator
+	validatorCapabilityProbe.size = info.Size()
+	validatorCapabilityProbe.modTime = info.ModTime()
+	validatorCapabilityProbe.result = result
+	validatorCapabilityProbe.valid = true
+	return result
+}
+
+// validatorSourceLimit 是探测时读入脚本源码的大小上限：校验器脚本是几 KB 的
+// Python 文件，1 MiB 足够；超了就不信这个脚本（结论不可信 ⇒ 不拦）。
+const validatorSourceLimit = 1 << 20
+
+// addArgumentPattern 匹配 argparse 的参数声明：`add_argument("--base", …)`。
+//
+// 允许 `(` 与参数名之间有换行与空白（仓库里的真实校验器就是这么写的：
+// `ap.add_argument(\n    "--base",\n    default=None,`）。
+var addArgumentPattern = regexp.MustCompile(`add_argument\(\s*['"](--[^'"]+)['"]`)
+
+// probeValidatorCapability 静态读脚本源码并解读它的参数声明。
+func probeValidatorCapability(validator string) validatorCapability {
+	data, err := os.ReadFile(validator)
+	if err != nil || len(data) == 0 || len(data) > validatorSourceLimit {
+		return validatorCapability{}
+	}
+	matches := addArgumentPattern.FindAllSubmatch(data, -1)
+	if len(matches) == 0 {
+		// 没有 argparse 声明 ⇒ 判不出它认不认识 --base ⇒ 不可信。
+		return validatorCapability{}
+	}
+	var args []string
+	layered := false
+	for _, m := range matches {
+		name := string(m[1])
+		args = append(args, name)
+		if name == "--base" {
+			layered = true
+		}
+	}
+	return validatorCapability{
+		conclusive: true,
+		layered:    layered,
+		args:       args,
+	}
+}
+
+// validatorCapabilityIssue 返回「校验器与知识包版本错位」的可照做提示；没问题时
+// 返回空串。
+//
+// 触发条件只有一个：探测结论**可信**（脚本里确实有 argparse 声明）且声明里
+// 没有 --base —— 即包里的校验器是**不认识分层校验参数**的旧版。
+//
+// 为什么必须在这里拦下来（而不是让 argparse 自己报错）：
+//
+//  1. argparse 的原话（"unrecognized arguments: --base"）对人没有可操作性；
+//     它只说明「版本对不上」，不说「该换哪个文件、换到哪」。
+//  2. 更要命的是：**去掉 --base 就能跑**的旧校验器对着暂存包会**假通过**。
+//     暂存包是分层布局（<product>/playbook.yaml），旧校验器只认老单包布局
+//     （playbooks/ + vulns/），它看到的是包里原封不动的旧文件，**根本看不到本次
+//     草稿** ⇒「零产品零错误」。这比报错危险得多：报告说通过了，实际没校验。
+//
+// 所以口径是：**能力对不上就明确报错，绝不放行**。探测不可信（conclusive=false）
+// 时**不拦**——探针失败不等于校验器不行，不能因为探针坏了就把校验功能打死。
+func validatorCapabilityIssue(validator string) string {
+	cap := validatorCapabilityFor(validator)
+	if !cap.conclusive || cap.layered {
+		return ""
+	}
+	return staleValidatorNotice(validator, cap.args)
+}
+
+// staleValidatorNotice 是「包里的校验器过旧、不认识分层校验参数」的可照做提示。
+//
+// 这段话是**同一个事实的两个入口**共用的一份文案：
+//   - 预检发现（探测到参数声明里没有 --base）⇒ 压根不跑校验器，直接报这句；
+//   - 运行期发现（校验器自己 exit 2 并说「unrecognized arguments: --base」）⇒
+//     校验器已经跑过了，报告里补这句。
+//
+// 两条路径必须说同一件事，否则用户会看到两种口径的「版本错位」。
+func staleValidatorNotice(validator string, knownArgs []string) string {
+	usage := "（未能读取其参数声明）"
+	if len(knownArgs) > 0 {
+		usage = "已声明的参数：" + strings.Join(knownArgs, "、")
+	}
+	return fmt.Sprintf(
+		"知识包里的校验器过旧，不支持分层校验（不认识 --base），已拒绝校验。\n"+
+			"校验器：%s\n"+
+			"当前能力：%s\n"+
+			"为什么必须停下来：服务端把草稿覆盖到暂存包的**分层布局**"+
+			"（<product>/playbook.yaml）之后再校验，旧校验器只认老单包布局"+
+			"（playbooks/ + vulns/），它看不到本次草稿，会「零产品零错误」地假通过。\n"+
+			"怎么修：把该文件更新成支持 --base 的版本"+
+			"（仓库规范源是 knowledge/vuln/validate.py，技能目录里的副本是它的同步副本）；"+
+			"若它在镜像里，重建派生镜像（Dockerfile.artex-deps 会把 knowledge/vuln/ 装进镜像）后重新部署，再校验一次。",
+		validator, usage)
 }
 
 // validatorRuntimeProbe 缓存「服务端跑得起校验器」这个预检结论。
@@ -406,6 +578,13 @@ func explainValidationFailure(res validationResult, notice string) string {
 		reason = fmt.Sprintf("校验器异常退出（退出码 %d）", res.ExitCode)
 	case res.ExitCode == validatorUsageExitCode:
 		reason = fmt.Sprintf("校验器用法/环境错误（退出码 %d）", res.ExitCode)
+		// argparse 的「不认识这个参数」是版本错位最常见的形态：服务端固定传
+		// --base，包里的校验器若还是旧版就会这样报。把参数名挑出来，用户才
+		// 知道是「校验器太旧」而不是「包写错了」。
+		if args := argparseUnknownArgs(res.Output); len(args) > 0 {
+			reason = fmt.Sprintf("校验器用法/环境错误（退出码 %d）：校验器不认识参数 %s",
+				res.ExitCode, strings.Join(args, "、"))
+		}
 	case res.ExitCode != 0:
 		reason = fmt.Sprintf("校验器以退出码 %d 结束，但没有输出错误明细", res.ExitCode)
 	default:
@@ -423,6 +602,30 @@ func explainValidationFailure(res validationResult, notice string) string {
 		return reason
 	}
 	return reason + "：" + strings.Join(details, "；")
+}
+
+// argparseUnknownArgs 从 argparse 的报错里挑出「它不认识」的参数名。
+//
+// argparse 的形态是 `prog: error: unrecognized arguments: --base /tmp/xxx`。
+// 认出它就能把「用法错误」翻译成「版本错位，参数不认识」。
+func argparseUnknownArgs(output string) []string {
+	const marker = "unrecognized arguments:"
+	idx := strings.Index(output, marker)
+	if idx < 0 {
+		return nil
+	}
+	rest := output[idx+len(marker):]
+	if nl := strings.IndexAny(rest, "\r\n"); nl >= 0 {
+		rest = rest[:nl]
+	}
+	fields := strings.Fields(rest)
+	var out []string
+	for _, f := range fields {
+		if strings.HasPrefix(f, "-") {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 // summarizeValidatorOutput 从校验器输出里摘出**最有信息量的几行**当细节。
@@ -526,6 +729,15 @@ func (s *Server) knowledgeDraftValidate(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, 400, "草稿缺少 playbook.yaml：无法校验（没有 playbook.yaml 的产品目录不会被校验器识别）")
 		return
 	}
+	// **校验器与知识包的版本要对得上**：服务端固定传 --base（分层校验口径），
+	// 包里的校验器若还是不认识 --base 的旧版，argparse 会直接 exit 2，界面上
+	// 只剩一句「用法/环境错误」。更糟的是：旧校验器对着分层暂存包根本看不到
+	// 本次草稿的 <product>/playbook.yaml ⇒「零产品零错误」的假通过。
+	// 所以这里在跑之前就把版本错位挑明，而不是等 argparse 报天书。
+	if issue := validatorCapabilityIssue(validator); issue != "" {
+		writeErr(w, 503, issue)
+		return
+	}
 
 	stageDir, fingerprint, err := stageKnowledgePack(packRoot, dr.Product, draftDir)
 	if err != nil {
@@ -553,6 +765,14 @@ func (s *Server) knowledgeDraftValidate(w http.ResponseWriter, r *http.Request) 
 		res.Errors = append(res.Errors,
 			"提示：校验器需要 PyYAML 才能运行，请在服务端安装它"+
 				"（Debian/Ubuntu：apt install python3-yaml；或 pip install pyyaml）")
+	}
+	// 运行期才发现「不认识 --base」⇒ 预检当时没能判定（探针不可信），
+	// 但校验器自己说清楚了。此时补同一份「校验器过旧」的提示，两条路径口径一致。
+	//
+	// 只认 --base：服务端只传这一个新参数（--dir/--strict 旧版也认），所以
+	// 「不认识 --base」精确地等价于「校验器过旧」；别的参数名一律不算。
+	if !res.OK && res.ExitCode == validatorUsageExitCode && slices.Contains(argparseUnknownArgs(rawText), "--base") {
+		res.Errors = append(res.Errors, staleValidatorNotice(validator, nil))
 	}
 	// notice（超时/取消/用法错误）排在输出最前面。
 	if notice != "" {

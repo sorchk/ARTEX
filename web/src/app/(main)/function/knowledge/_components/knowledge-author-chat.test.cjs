@@ -834,8 +834,19 @@ test("会话抽屉宽度取屏幕的 1/3，而不是固定窄抽屉", async () =
   // 挂载会渲染多帧（轮询 effect），所以按「至少渲染过一次」+ 取**最后一帧**断言。
   assert.ok(records.contents.length >= 1, "the drawer renders a sheet content");
   const className = records.contents.at(-1).className ?? "";
-  assert.ok(className.includes("sm:max-w-1/3"), `抽屉宽度必须是屏幕的 1/3，实际: ${className}`);
+  // 必须是 important（`!`）：SheetContent 底类里的
+  // `data-[side=right]:sm:max-w-sm`（24rem）与 `data-[side=right]:w-3/4`
+  // 特异性都高于普通 sm:max-w-1/3，不压过它们抽屉就还是 384px（实测过）。
+  assert.ok(
+    className.includes("sm:max-w-1/3!"),
+    `抽屉宽度必须是屏幕的 1/3（important 的 max-width），实际: ${className}`,
+  );
+  assert.ok(className.includes("sm:w-1/3!"), `抽屉自身的宽度也必须是 1/3，不只是上限，实际: ${className}`);
   assert.ok(!className.includes("sm:max-w-xl"), `旧的固定宽度必须已经去掉，实际: ${className}`);
+  assert.ok(
+    !/(^|\s)sm:max-w-1\/3(\s|$)/.test(className),
+    `非 important 的 sm:max-w-1/3 会被底类静默盖掉，实际: ${className}`,
+  );
 });
 
 // ───────────────────────── 模型选择 + 停止本次运行 ─────────────────────────

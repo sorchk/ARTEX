@@ -290,8 +290,12 @@ export function KnowledgeAuthorChat({ draft, onOpenChange, onValidated }: Knowle
   return (
     <Sheet open={draft !== null} onOpenChange={onOpenChange}>
       {/* 与知识包详情抽屉同宽（屏幕的 1/3，sm 以上）：聊天里的 diff/文件卡片
-          在 36rem 宽下几乎每行都要折行，读起来断断续续。sm 以下仍然全宽。 */}
-      <SheetContent side="right" className="flex w-full flex-col gap-0 p-0 sm:max-w-1/3">
+          在 36rem 宽下几乎每行都要折行，读起来断断续续。
+
+          同样必须写 `!`：SheetContent 底类里的 `data-[side=right]:sm:max-w-sm`
+          （24rem）特异性高于普通 sm:max-w-1/3，不压过它抽屉就还是 384px。
+          sm 以下仍然全宽。 */}
+      <SheetContent side="right" className="flex w-full! flex-col gap-0 p-0 sm:w-1/3! sm:max-w-1/3!">
         <SheetHeader className="border-b">
           <SheetTitle>{translate("knowledge.chat.drawerTitle", { product: draft?.product ?? "" })}</SheetTitle>
           <SheetDescription>{draft?.dir ?? ""}</SheetDescription>

@@ -95,9 +95,18 @@ export function PackDetailSheet({ product, onOpenChange }: PackDetailSheetProps)
   return (
     <Sheet open onOpenChange={onOpenChange}>
       {/* 宽度取屏幕的 1/3（sm 以上）：知识包里一屏要放利用面列表 + CVE 表 +
-          覆盖能力表，sm:max-w-xl（36rem）那点宽度会把表头挤成两行、卡片文字
-          断成竖排。sm 以下仍然全宽。 */}
-      <SheetContent side="right" className="w-full sm:max-w-1/3">
+          覆盖能力表，36rem 那种窄宽度会把表头挤成两行、卡片文字断成竖排。
+
+          为什么必须写 `!`（important）：SheetContent 的底类里有
+          `data-[side=right]:sm:max-w-sm`（24rem）和 `data-[side=right]:w-3/4`。
+          带 data 变体的选择器特异性比普通 `sm:max-w-1/3` 高，所以**只写
+          sm:max-w-1/3 是无效的**——抽屉仍然只有 384px（这正是之前「怎么改都
+          不变宽」的原因）。important 的声明不受特异性影响，能稳稳压过底类那两
+          条。同项目其它抽屉（任务分类、命令、资产）也是用 `sm:w-…!` 这种写法
+          覆盖底类的。
+
+          sm 以下仍然全宽：w-full! 覆盖底类的 w-3/4。 */}
+      <SheetContent side="right" className="w-full! sm:w-1/3! sm:max-w-1/3!">
         <SheetHeader>
           <SheetTitle>{product}</SheetTitle>
           <SheetDescription>{translate("knowledge.description")}</SheetDescription>

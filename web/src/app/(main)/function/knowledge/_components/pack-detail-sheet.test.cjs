@@ -646,7 +646,22 @@ test("the drawer takes a third of the screen instead of a fixed narrow width", a
     await mountSheet("widget");
     assert.equal(sheetRecords.contents.length, 1, "an open drawer renders exactly one sheet content");
     const className = sheetRecords.contents[0].className ?? "";
-    assert.ok(className.includes("sm:max-w-1/3"), `the drawer must take a third of the screen; got: ${className}`);
+    // 必须是 important（`!`）：SheetContent 底类里的
+    // `data-[side=right]:sm:max-w-sm`（24rem）与 `data-[side=right]:w-3/4`
+    // 特异性都高于普通 sm:max-w-1/3，只写 sm:max-w-1/3 抽屉仍然是 384px
+    // （实测过）。所以这里钉的是**带 ! 的那两条**。
+    assert.ok(
+      className.includes("sm:max-w-1/3!"),
+      `the drawer must take a third of the screen via an important max-width; got: ${className}`,
+    );
+    assert.ok(
+      className.includes("sm:w-1/3!"),
+      `the drawer width itself must be a third, not just its cap; got: ${className}`,
+    );
     assert.ok(!className.includes("sm:max-w-xl"), `the old fixed width must be gone; got: ${className}`);
+    assert.ok(
+      !/(^|\s)sm:max-w-1\/3(\s|$)/.test(className),
+      `a non-important sm:max-w-1/3 is silently overridden by the base sheet class; got: ${className}`,
+    );
   });
 });
