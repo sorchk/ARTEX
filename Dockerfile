@@ -14,8 +14,14 @@ FROM debian:bookworm-slim
 ARG TARGETARCH
 # 主服务镜像只保留运行 ARTEX Go 控制面所需的最小基础依赖；
 # 渗透工具链与 Playwright/Chromium 已拆入独立沙箱镜像（Dockerfile.sandbox）。
+#
+# python3 + python3-yaml 是**漏洞知识包校验器**的运行时依赖：
+# 校验器是 <PACK_ROOT>/validate.py（Python 脚本），缺 python3 它压根起不来，
+# 缺 PyYAML 它会打印「需要 PyYAML」并以退出码 2 结束 —— 两种情况在报告里都只
+# 表现为一句没有细节的「校验未通过」。装上它们，校验才能在容器里真的跑起来。
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl tzdata \
+      python3 python3-yaml \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 ENV TZ=Asia/Shanghai

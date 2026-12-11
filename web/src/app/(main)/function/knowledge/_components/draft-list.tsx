@@ -39,6 +39,11 @@ import type { KnowledgeDraft, KnowledgeValidationResult } from "@/lib/types";
 //    警告另列一栏。并且 **ok=false 但 errors 为空是可能的**（校验器非零退出却没
 //    产出错误行，res.OK = len(errors)==0 && exit_code==0）——那时不能渲染
 //    「校验未通过：0 个错误」，要单独说「校验器没有给出具体错误」。
+//    后端（新版）会把失败原因提升成一条 error 填进 errors，所以正常情况下
+//    errors 一定非空；但**旧服务端**仍可能给空数组，这里两件事都要做：
+//    ① 空数组时照样渲染原因（退出码 + 校验器输出）；② 无论有没有 errors，
+//    都把 report.output（校验器原文：超时提示、退出码 2 的环境问题、汇总行）
+//    渲染出来——那才是「为什么失败」的真身，丢掉它就只剩一句没有细节的断言。
 // 3. **采纳的 backup 可能是空串**。后端只在产品目录已存在时才备份，所以
 //    「备份在 {{backup}}」在 backup==="" 时会渲染成一句残句，改用 adoptedSimple。
 //
@@ -297,6 +302,11 @@ function ValidationReport({ report }: { report: KnowledgeValidationResult }) {
   const { t: translate } = useLiveTranslation();
   const errors = Array.isArray(report.errors) ? report.errors : [];
   const warnings = Array.isArray(report.warnings) ? report.warnings : [];
+  // report.output 是校验器的**原文**（去掉 ERROR/WARN 行之后的剩余部分）：
+  // 超时提示、退出码 2 的环境问题（缺 PyYAML 时校验器打印的原文）、汇总行都在
+  // 里面。它才是「为什么失败」的真身，必须渲染出来。
+  const output = typeof report.output === "string" ? report.output.trim() : "";
+  const exitCode = typeof report.exit_code === "number" ? report.exit_code : null;
   // 三态用变量拆开：ok / 失败但没细则 / 失败带错误列表。三者文案完全不同，
   // 尤其「失败但没有可显示的错误」不能渲染成一片空白（用户会以为校验通过了），
   // 也不能渲染成「0 个错误」。
@@ -307,6 +317,14 @@ function ValidationReport({ report }: { report: KnowledgeValidationResult }) {
     verdict = (
       <Alert variant="destructive">
         <AlertTitle>{translate("knowledge.drafts.validateFailedNoDetail")}</AlertTitle>
+        <AlertDescription>
+          {/* 没有错误明细时，退出码 + 校验器原文就是全部原因，必须显示出来，
+              否则用户看到的仍是一句「没有给出具体错误」的空话。 */}
+          <div className="grid gap-1 text-xs">
+            {exitCode === null ? null : <p>{translate("knowledge.drafts.validateExitCode", { code: exitCode })}</p>}
+            {output === "" ? null : <p className="whitespace-pre-wrap">{output}</p>}
+          </div>
+        </AlertDescription>
       </Alert>
     );
   } else {
@@ -315,13 +333,18 @@ function ValidationReport({ report }: { report: KnowledgeValidationResult }) {
         {/* 传 count：这条键是复数键（基键 + _one + _other）。 */}
         <AlertTitle>{translate("knowledge.drafts.validateFailed", { count: errors.length })}</AlertTitle>
         <AlertDescription>
-          <ul className="grid gap-0.5 text-xs">
-            {errors.map((message, index) => (
-              // 校验器的错误行没有唯一 id，可能重复（同一句话报两次），
-              // 所以下标参与 key：纯内容 key 会在重复时报冲突。
-              <li key={`${index}:${message}`}>{message}</li>
-            ))}
-          </ul>
+          <div className="grid gap-1">
+            {exitCode === null ? null : (
+              <p className="text-xs">{translate("knowledge.drafts.validateExitCode", { code: exitCode })}</p>
+            )}
+            <ul className="grid gap-0.5 text-xs">
+              {errors.map((message, index) => (
+                // 校验器的错误行没有唯一 id，可能重复（同一句话报两次），
+                // 所以下标参与 key：纯内容 key 会在重复时报冲突。
+                <li key={`${index}:${message}`}>{message}</li>
+              ))}
+            </ul>
+          </div>
         </AlertDescription>
       </Alert>
     );
@@ -340,6 +363,19 @@ function ValidationReport({ report }: { report: KnowledgeValidationResult }) {
           </ul>
         </div>
       )}
+      {/* 校验器原文：折叠起来但**在**页面上。它常是唯一能解释失败的东西
+          （退出码 2 的环境提示、汇总行、被截断前的最后几行）。 */}
+      {output === "" ? null : (
+        <details className="text-muted-foreground text-xs">
+          <summary className="cursor-pointer">{translate("knowledge.drafts.validateOutputTitle")}</summary>
+          <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded border p-2 text-[11px]">
+            {output}
+          </pre>
+        </details>
+      )}
+      {report.truncated ? (
+        <p className="text-amber-600 text-xs">{translate("knowledge.drafts.validateTruncated")}</p>
+      ) : null}
     </div>
   );
 }

@@ -1431,3 +1431,172 @@ func TestSkillDocDoesNotPromiseSkillCopyValidator(t *testing.T) {
 		t.Fatalf("服务端校验段又许诺了「技能内的只读副本」（resolveValidator 只读 <PACK_ROOT>/validate.py）：\n%s", para)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// 失败必须带原因：校验器非零退出却没打 ERROR 行时，errors 不能是空的。
+//
+// 这是线上「校验未通过（校验器没有给出具体错误）」的那条路的根因：
+// knowledge/vuln/validate.py 在**环境不满足**时打印一行说明（缺 PyYAML 时是
+// 「需要 PyYAML: pip install pyyaml」）后 exit 2 —— 它不打 ERROR 行，服务端
+// 于是拿不到任何 error，前端只剩一句没有细节的断言。
+// ---------------------------------------------------------------------------
+
+// 假校验器：环境问题（缺 PyYAML 的真实口径），打印说明后以 2 退出。
+const fakeValidatorEnvFailScript = `#!/usr/bin/env python3
+import sys
+sys.stderr.write("需要 PyYAML: pip install pyyaml\n")
+sys.exit(2)
+`
+
+// 假校验器：非零退出但一条 ERROR 行都不打。
+const fakeValidatorSilentFailScript = `#!/usr/bin/env python3
+import sys
+sys.stdout.write("校验开始\n")
+sys.exit(1)
+`
+
+// 假校验器：输出超过服务端的 64 KiB 上限（触发截断）后以 1 退出。
+const fakeValidatorNoisyScript = `#!/usr/bin/env python3
+import sys
+line = "x" * 1024 + "\n"
+for _ in range(80):
+    sys.stdout.write(line)
+sys.stdout.flush()
+sys.exit(1)
+`
+
+// TestValidateDraftExplainsEnvironmentFailure 守住「退出码 2 ⇒ 报告里必须能
+// 看到原因」：校验器没打 ERROR 行，但服务端必须把退出码与校验器的原话
+// 提升成一条 error（前端会把它显示出来）。
+func TestValidateDraftExplainsEnvironmentFailure(t *testing.T) {
+	h, tok, packRoot, _ := validateTestEnv(t)
+	writeFakeValidator(t, packRoot, fakeValidatorEnvFailScript)
+
+	id, draftDir := createDraftViaHTTP(t, h, tok, "venvfail")
+	writeDraftPlaybook(t, draftDir, "venvfail")
+
+	code, body := draftDo(t, h, tok, "POST", "/api/knowledge/drafts/"+id+"/validate", nil)
+	if code != 200 {
+		t.Fatalf("validate: status = %d, want 200 (body %s)", code, body)
+	}
+	var res validationResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		t.Fatalf("decode validation result: %v (body %s)", err, body)
+	}
+	if res.OK {
+		t.Fatalf("ok = true, want false (body %s)", body)
+	}
+	if res.ExitCode != 2 {
+		t.Fatalf("exit_code = %d, want 2 (body %s)", res.ExitCode, body)
+	}
+	if len(res.Errors) == 0 {
+		t.Fatalf("errors is empty, want the failure reason (body %s)", body)
+	}
+	joined := strings.Join(res.Errors, "\n")
+	if !strings.Contains(joined, "退出码 2") {
+		t.Fatalf("errors = %q, want it to name 退出码 2", joined)
+	}
+	if !strings.Contains(joined, "PyYAML") {
+		t.Fatalf("errors = %q, want it to carry the validator's own complaint (PyYAML)", joined)
+	}
+	// 原始输出也要留着（前端会展示它）。
+	if !strings.Contains(res.Output, "PyYAML") {
+		t.Fatalf("output = %q, want it to carry the validator's own complaint", res.Output)
+	}
+}
+
+// TestValidateDraftExplainsFailureWithoutErrorLines 守住「非零退出但没打
+// ERROR 行 ⇒ errors 不能是空的」。
+func TestValidateDraftExplainsFailureWithoutErrorLines(t *testing.T) {
+	h, tok, packRoot, _ := validateTestEnv(t)
+	writeFakeValidator(t, packRoot, fakeValidatorSilentFailScript)
+
+	id, draftDir := createDraftViaHTTP(t, h, tok, "vsilent")
+	writeDraftPlaybook(t, draftDir, "vsilent")
+
+	code, body := draftDo(t, h, tok, "POST", "/api/knowledge/drafts/"+id+"/validate", nil)
+	if code != 200 {
+		t.Fatalf("validate: status = %d, want 200 (body %s)", code, body)
+	}
+	var res validationResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		t.Fatalf("decode validation result: %v (body %s)", err, body)
+	}
+	if res.OK {
+		t.Fatalf("ok = true, want false (body %s)", body)
+	}
+	if len(res.Errors) == 0 {
+		t.Fatalf("errors is empty, want a synthesized reason (body %s)", body)
+	}
+	joined := strings.Join(res.Errors, "\n")
+	if !strings.Contains(joined, "退出码 1") {
+		t.Fatalf("errors = %q, want it to name 退出码 1", joined)
+	}
+}
+
+// TestValidateDraftFlagsTruncatedOutput 守住「输出被截断 ⇒ 必须说清楚」：
+// validate.py 先打 WARN 再打 ERROR，输出超过 64 KiB 时后面的 ERROR 行会整段
+// 丢掉 ⇒ 报告里必须显式提示「明细可能不完整」，不能让人误读成「没问题」。
+func TestValidateDraftFlagsTruncatedOutput(t *testing.T) {
+	h, tok, packRoot, _ := validateTestEnv(t)
+	writeFakeValidator(t, packRoot, fakeValidatorNoisyScript)
+
+	id, draftDir := createDraftViaHTTP(t, h, tok, "vtruncated")
+	writeDraftPlaybook(t, draftDir, "vtruncated")
+
+	code, body := draftDo(t, h, tok, "POST", "/api/knowledge/drafts/"+id+"/validate", nil)
+	if code != 200 {
+		t.Fatalf("validate: status = %d, want 200 (body %s)", code, body)
+	}
+	var res validationResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		t.Fatalf("decode validation result: %v (body %s)", err, body)
+	}
+	if !res.Truncated {
+		t.Fatalf("truncated = false, want true (body %s)", body)
+	}
+	joined := strings.Join(res.Errors, "\n")
+	if !strings.Contains(joined, "截断") {
+		t.Fatalf("errors = %q, want it to mention 截断", joined)
+	}
+}
+
+// TestValidateDraftTimeoutExplainsReason 守住「超时 ⇒ 报告里说清楚是超时」：
+// 超时的 notice 之前只躺在 Output 里，现在必须也进 errors（前端把 errors
+// 当成「失败原因」渲染）。
+func TestValidateDraftTimeoutExplainsReason(t *testing.T) {
+	s, h, tok, packRoot := validateServerEnv(t)
+	writeFakeValidator(t, packRoot, fakeValidatorSleepScript)
+	s.validatorTimeoutOverride = 1 * time.Second
+	t.Cleanup(func() { s.validatorTimeoutOverride = 0 })
+
+	id, draftDir := createDraftViaHTTP(t, h, tok, "vtimeoutreason")
+	writeDraftPlaybook(t, draftDir, "vtimeoutreason")
+
+	code, body := draftDo(t, h, tok, "POST", "/api/knowledge/drafts/"+id+"/validate", nil)
+	if code != 200 {
+		t.Fatalf("validate: status = %d, want 200 (body %s)", code, body)
+	}
+	var res validationResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		t.Fatalf("decode validation result: %v (body %s)", err, body)
+	}
+	if res.OK {
+		t.Fatalf("ok = true, want false on timeout (body %s)", body)
+	}
+	joined := strings.Join(res.Errors, "\n")
+	if !strings.Contains(joined, "超时") {
+		t.Fatalf("errors = %q, want it to mention 超时", joined)
+	}
+}
+
+// TestValidatorRuntimeIssueIsEmptyWhenPythonPresent 守住「环境预检不误伤」：
+// 机器上有 python3 时，预检必须放行（否则会把所有校验打成 503）。
+func TestValidatorRuntimeIssueIsEmptyWhenPythonPresent(t *testing.T) {
+	if !validatorPythonAvailable() {
+		t.Skipf("本机没有 python3，跳过（该用例要求有 python3）")
+	}
+	if issue := validatorRuntimeIssue(); issue != "" {
+		t.Fatalf("validatorRuntimeIssue = %q, want empty when python3 exists", issue)
+	}
+}

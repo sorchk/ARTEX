@@ -511,6 +511,47 @@ test("校验 ok=false 且 errors 为空 ⇒ 说「校验器没有给出具体错
   }
 });
 
+test("校验 ok=false 且 errors 为空 ⇒ 除提示外还显示退出码与校验器原文（不再只有一句空话）", async () => {
+  await useLanguage("zh-CN");
+  try {
+    listState.api.knowledgeValidateDraft = () =>
+      Promise.resolve({
+        ok: false,
+        exit_code: 2,
+        errors: [],
+        warnings: [],
+        output: "需要 PyYAML: pip install pyyaml",
+        truncated: false,
+      });
+    await mountList();
+    await click(buttonWith("校验"));
+
+    const text = visible(listState.html);
+    assert.ok(text.includes("校验未通过（校验器没有给出具体错误）"), "still explains the empty-error failure");
+    assert.ok(text.includes("退出码：2"), "the exit code is shown (it is the only machine-readable reason)");
+    assert.ok(text.includes("需要 PyYAML"), "the validator's own complaint is shown verbatim");
+    assert.ok(!text.includes("0 个错误"), "must not claim zero errors");
+  } finally {
+    await useLanguage("zh-CN");
+  }
+});
+
+test("校验输出被截断 ⇒ 页面提示「明细可能不完整」，不让人误读成没问题", async () => {
+  await useLanguage("zh-CN");
+  try {
+    listState.api.knowledgeValidateDraft = () =>
+      Promise.resolve({ ok: false, exit_code: 1, errors: [], warnings: [], output: "", truncated: true });
+    await mountList();
+    await click(buttonWith("校验"));
+
+    const text = visible(listState.html);
+    assert.ok(text.includes("截断"), "the truncation is called out");
+    assert.ok(text.includes("不完整"), "and says the details may be incomplete");
+  } finally {
+    await useLanguage("zh-CN");
+  }
+});
+
 test("校验抛异常 ⇒ toast 报 validateFailedToast（带 message），且不刷新列表", async () => {
   await useLanguage("zh-CN");
   try {

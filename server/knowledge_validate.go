@@ -55,6 +55,8 @@ const (
 	// validatorWaitDelay 是 cmd.Wait 的额外等待上限：管道被孙进程攥住时，
 	// 超时后最多再等这么久就强行收尾并让 Wait 返回。
 	validatorWaitDelay = 2 * time.Second
+	// validatorRuntimeHealthyTTL 是「服务端跑得起校验器」这个预检结论的缓存时长。
+	validatorRuntimeHealthyTTL = time.Minute
 )
 
 // adoptableFileNames 是采纳时允许从草稿目录拷进产品目录的文件白名单。
@@ -130,6 +132,83 @@ func validatorPythonBin() string {
 		return "python3"
 	}
 	return "/usr/bin/python3"
+}
+
+// validatorRuntimeProbe 缓存「服务端跑得起校验器」这个预检结论。
+var validatorRuntimeProbe struct {
+	mu          sync.Mutex
+	healthyAt   time.Time
+	yamlMissing bool
+	yamlChecked time.Time
+}
+
+// validatorRuntimeIssue 报告服务端**跑不起校验器**的原因；空串＝环境可用。
+//
+// 校验器是 Python 脚本（<PACK_ROOT>/validate.py）：没有 python3 时它压根起不来，
+// 报告里就只剩一句「校验器没有给出具体错误」，用户完全无从下手。运行镜像
+// （debian:bookworm-slim）默认不带 python3 ⇒ 这不是假想场景。
+//
+// 这里**只**查 python3 本身，不查 PyYAML：PyYAML 缺失时校验器自己会打印
+// 「需要 PyYAML: pip install pyyaml」并 exit 2，那条原文会进报告，由
+// explainValidationFailure 兜住；在服务端硬查 PyYAML 会把「环境少个包」变成
+// 「校验功能直接不可用」，而那句原文已经够用户照着装了。
+// （PyYAML 只在**已经失败且退出码是 2**时由 validatorPyYAMLMissing 补一句
+// 安装提示，那属于「锦上添花的解释」，不属于准入条件。）
+//
+// 结论为「可用」时缓存 validatorRuntimeHealthyTTL（省掉每次校验的 LookPath）；
+// 结论为「不可用」时**不缓存** ⇒ 用户刚装好 python3 就能立刻重试，不用等。
+func validatorRuntimeIssue() string {
+	validatorRuntimeProbe.mu.Lock()
+	defer validatorRuntimeProbe.mu.Unlock()
+	if !validatorRuntimeProbe.healthyAt.IsZero() &&
+		time.Since(validatorRuntimeProbe.healthyAt) < validatorRuntimeHealthyTTL {
+		return ""
+	}
+	if !validatorPythonAvailable() {
+		return "找不到 python3：校验器是 Python 脚本（<PACK_ROOT>/validate.py），" +
+			"请在服务端安装 python3 与 PyYAML（Debian/Ubuntu：apt install python3 python3-yaml）"
+	}
+	validatorRuntimeProbe.healthyAt = time.Now()
+	return ""
+}
+
+// validatorPythonAvailable 报告 python3 是否真的可用：PATH 上有，或者
+// /usr/bin/python3 在且可执行。
+func validatorPythonAvailable() bool {
+	if _, err := exec.LookPath("python3"); err == nil {
+		return true
+	}
+	info, err := os.Stat("/usr/bin/python3")
+	if err != nil || info.IsDir() {
+		return false
+	}
+	return info.Mode().Perm()&0o111 != 0
+}
+
+// validatorPyYAMLMissing 报告校验器用的那个 python3 能不能 import yaml。
+//
+// 用途只有一个：校验失败且退出码是 2 时补一句可操作的提示。退出码 2 是校验器
+// 的「用法/环境错误」口径，而**缺 PyYAML** 是它最常见的原因（validate.py 打印
+// 「需要 PyYAML: pip install pyyaml」后 exit 2，既不打 ERROR 行也不打 WARN 行）。
+//
+// 这里**不**拿它当准入条件：缺 PyYAML 不该让整个校验功能变成不可用，校验器自己
+// 的话已经够用户照着装；只有退出码 2 时才用它把话补全。
+//
+// 结论缓存 validatorRuntimeHealthyTTL：装好 PyYAML 后最多等一分钟就能生效。
+func validatorPyYAMLMissing() bool {
+	validatorRuntimeProbe.mu.Lock()
+	defer validatorRuntimeProbe.mu.Unlock()
+	if !validatorRuntimeProbe.yamlChecked.IsZero() &&
+		time.Since(validatorRuntimeProbe.yamlChecked) < validatorRuntimeHealthyTTL {
+		return validatorRuntimeProbe.yamlMissing
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, validatorPythonBin(), "-c", "import yaml")
+	missing := cmd.Run() != nil
+	validatorRuntimeProbe.yamlMissing = missing
+	validatorRuntimeProbe.yamlChecked = time.Now()
+	return missing
 }
 
 // boundedBuffer 是一个有上限的输出缓冲区：写到上限就停止接收并记下 truncated，
@@ -240,6 +319,14 @@ func runValidator(ctx context.Context, validator, stageDir string, timeout time.
 		if runErr != nil {
 			if errors.As(runErr, &ee) {
 				exitCode = ee.ExitCode()
+				if exitCode < 0 {
+					// ExitCode() 在「进程被信号杀死」时返回 -1：这不是校验器
+					// 自己报出来的退出码，而是进程被外部干掉（最常见：被系统
+					// 的 OOM killer 杀掉，或被 supervisor 杀掉）。没有这句
+					// 提示的话，报告里就只剩「退出码 -1」一个谜。
+					notice = "校验器被信号终止（退出码 -1）：进程可能被系统 OOM 杀掉或被外部中断，" +
+						"请检查服务端内存与运行环境。"
+				}
 			} else {
 				exitCode = -1
 				notice = "校验器启动失败：" + runErr.Error()
@@ -299,8 +386,75 @@ func filterValidatorOutput(text, product string) (errorsOut, warningsOut []strin
 	return errorsOut, warningsOut, strings.Join(plainLines, "\n")
 }
 
-// warningBelongsToProduct 报告一条警告是不是本次草稿产品的。
+// explainValidationFailure 在「校验没通过、但校验器没产出任何 ERROR 行」时，
+// 拼出一条**能照着改**的原因。
 //
+// 为什么必须有这一步：前端只渲染 errors，errors 为空 ⇒ 界面上只剩「校验器没有
+// 给出具体错误」这句话，而真实原因（超时 / 被信号杀掉 / 退出码 2 的环境问题 /
+// PyYAML 缺失的原文）其实躺在 Output 里没人看。
+//
+// 覆盖的真实场景：
+//   - 退出码 2：校验器的「用法/环境错误」。最常见的是缺 PyYAML ——
+//     knowledge/vuln/validate.py 会打印「需要 PyYAML: pip install pyyaml」后
+//     exit 2，既不是 0 也不是 1，且**没有 ERROR 行**。
+//   - 退出码 -1：超时、被取消、被信号终止（OOM）。
+//   - 其它非零退出码：校验器自己说了不算，但没打出 ERROR 行。
+func explainValidationFailure(res validationResult, notice string) string {
+	reason := ""
+	switch {
+	case res.ExitCode < 0:
+		reason = fmt.Sprintf("校验器异常退出（退出码 %d）", res.ExitCode)
+	case res.ExitCode == validatorUsageExitCode:
+		reason = fmt.Sprintf("校验器用法/环境错误（退出码 %d）", res.ExitCode)
+	case res.ExitCode != 0:
+		reason = fmt.Sprintf("校验器以退出码 %d 结束，但没有输出错误明细", res.ExitCode)
+	default:
+		reason = "校验器没有通过"
+	}
+	// 细节 = notice（超时/取消/用法错误的原话）+ 输出尾部几行。
+	var details []string
+	if strings.TrimSpace(notice) != "" {
+		details = append(details, strings.TrimSpace(notice))
+	}
+	if tail := summarizeValidatorOutput(res.Output); tail != "" {
+		details = append(details, tail)
+	}
+	if len(details) == 0 {
+		return reason
+	}
+	return reason + "：" + strings.Join(details, "；")
+}
+
+// summarizeValidatorOutput 从校验器输出里摘出**最有信息量的几行**当细节。
+//
+// 只取尾部几行：validate.py 的顺序是「先 WARN 后 ERROR」，尾部才是结论；
+// 头部通常是一堆环境信息（python 版本、路径）。每行截断、总量截断，避免把
+// 整份输出塞进一条错误里。
+func summarizeValidatorOutput(output string) string {
+	lines := strings.Split(output, "\n")
+	var picked []string
+	for i := len(lines) - 1; i >= 0 && len(picked) < 3; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		picked = append([]string{line}, picked...)
+	}
+	const maxLine = 200
+	for i, line := range picked {
+		if len(line) > maxLine {
+			picked[i] = line[:maxLine] + "…"
+		}
+	}
+	detail := strings.Join(picked, "；")
+	const maxDetail = 500
+	if len(detail) > maxDetail {
+		detail = detail[:maxDetail] + "…"
+	}
+	return detail
+}
+
+// warningBelongsToProduct 报告一条警告是不是本次草稿产品的。
 // where = 冒号前的路径或产品名（`log4j2/playbook.yaml`、`log4j2`、
 // `log4j2/playbook.yaml#entries[0]`）。属于本产品 ⇔ where 的第一段等于产品名。
 func warningBelongsToProduct(msg, product string) bool {
@@ -353,6 +507,13 @@ func (s *Server) knowledgeDraftValidate(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, 503, err.Error())
 		return
 	}
+	// 校验器是 Python 脚本：环境不全（没有 python3）时它压根跑不起来，而
+	// 「跑不起来」在报告里只是一句没有细节的失败。先查环境，给一句能照做的
+	// 提示（503 ⇒ 前端 toast 直接把这句话显示出来）。
+	if issue := validatorRuntimeIssue(); issue != "" {
+		writeErr(w, 503, "校验器运行环境不可用："+issue)
+		return
+	}
 	// 草稿目录必须落在 <PACK_ROOT>/.drafts/<product> 之下（归属守卫）。
 	draftDir, err := s.resolveDraftDir(packRoot, dr)
 	if err != nil {
@@ -377,12 +538,33 @@ func (s *Server) knowledgeDraftValidate(w http.ResponseWriter, r *http.Request) 
 	res.Fingerprint = fingerprint
 	// 过滤输出：只关心本次草稿产品的噪音警告。
 	res.Errors, res.Warnings, res.Output = filterValidatorOutput(rawText, dr.Product)
+	// 过滤之后 errors 变了 ⇒ ok 要按过滤后的口径重算。
+	res.OK = len(res.Errors) == 0 && res.ExitCode == 0
+	// **失败必须有原因**：校验器非零退出却没产出 ERROR 行时（缺 PyYAML ⇒
+	// exit 2、被信号杀掉、超时、输出被截断……），errors 会是空的 ⇒ 前端只剩
+	// 一句「校验器没有给出具体错误」。这里把原因提升成一条 error，让界面上
+	// 出现的是**能照着改**的话。
+	if !res.OK && len(res.Errors) == 0 {
+		res.Errors = append(res.Errors, explainValidationFailure(res, notice))
+	}
+	// 退出码 2 是校验器的「用法/环境错误」口径，缺 PyYAML 是它最常见的原因：
+	// 补一句能照着装的提示（不装的话用户只能自己猜）。
+	if !res.OK && res.ExitCode == validatorUsageExitCode && validatorPyYAMLMissing() {
+		res.Errors = append(res.Errors,
+			"提示：校验器需要 PyYAML 才能运行，请在服务端安装它"+
+				"（Debian/Ubuntu：apt install python3-yaml；或 pip install pyyaml）")
+	}
 	// notice（超时/取消/用法错误）排在输出最前面。
 	if notice != "" {
 		res.Output = notice + "\n" + res.Output
 	}
-	// 过滤之后 errors 变了 ⇒ ok 要按过滤后的口径重算。
-	res.OK = len(res.Errors) == 0 && res.ExitCode == 0
+	// 输出被截断 ⇒ 校验器后面打的 ERROR 行可能整段丢了（validate.py 是先打
+	// WARN 再打 ERROR），必须说清楚，否则「没错误」会被误读成「没问题」。
+	if !res.OK && res.Truncated {
+		res.Errors = append(res.Errors, fmt.Sprintf(
+			"校验器输出超过 %d KiB 被截断，错误明细可能不完整（完整输出请看服务端日志）",
+			validatorOutputLimit/1024))
+	}
 
 	blob, err := json.Marshal(res)
 	if err != nil {

@@ -188,6 +188,15 @@ export const knowledgeMessages = {
     "校验未通过（校验器没有给出具体错误）",
     "Validation failed (the validator reported no details)",
   ],
+  // 失败原因的两块拼图：退出码（-1=超时/被杀、2=用法/环境错）与校验器原文
+  // （缺 PyYAML 时校验器打印的「需要 PyYAML: pip install pyyaml」就在里面）。
+  // 没有它们，「没有给出具体错误」就只是一句没有信息量的断言。
+  "knowledge.drafts.validateExitCode": ["退出码：{{code}}", "Exit code: {{code}}"],
+  "knowledge.drafts.validateOutputTitle": ["校验器输出", "Validator output"],
+  "knowledge.drafts.validateTruncated": [
+    "校验器输出被截断，错误明细可能不完整。",
+    "The validator output was truncated; error details may be incomplete.",
+  ],
   "knowledge.drafts.warnings": ["{{count}} 条警告", "{{count}} warnings"],
   "knowledge.drafts.warnings_one": ["{{count}} 条警告", "{{count}} warning"],
   "knowledge.drafts.warnings_other": ["{{count}} 条警告", "{{count}} warnings"],
